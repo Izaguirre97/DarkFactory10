@@ -1,0 +1,1 @@
+{"method": "POST", "path": "/releases", "headers": {"Authorization": "Bearer feed-tok"}, "body": {"package": "pkg-00", "version": "9.9.9", "day": 0}, "unique_header": "Idempotency-Key"}

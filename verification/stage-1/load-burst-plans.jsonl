@@ -1,0 +1,1 @@
+{"method": "POST", "path": "/plans", "headers": {"Authorization": "Bearer ops-tok"}, "body": {"day": 0, "slots": 1000}, "unique_header": "Idempotency-Key"}
