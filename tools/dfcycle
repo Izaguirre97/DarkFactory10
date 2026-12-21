@@ -1,0 +1,1526 @@
+#!/usr/bin/env python3
+"""dfcycle read [N] [--folder DIR] --cmd 'SIM {url} {case}' --cases DIR_OR_GLOB --base-env K=V [--default-env K=V]
+             [--direction max|min] [--jobs J] [--idea TEXT] [--family LABEL] [--auto [--min-gain G]]
+             [--serve auto|host|container] [--start 'CMD'] [--host-env K=V] [--base-rev REV | --rebase]
+             [--limit SECONDS] [--max 600] [--lock] [--state DIR] [--notebook FILE] [--guard FILE] [--ends ISO]
+             [--tuning DIR_OR_GLOB] [--on tuning] [--case-tolerance T] [--seen OBSERVATION]
+dfcycle keep [N] [--folder DIR] [--guard-serve container|host]      dfcycle drop [N] [--folder DIR] [--why TEXT]
+dfcycle summary [N] [--folder DIR]     dfcycle guard [N] [--folder DIR]     dfcycle limit [N] [--folder DIR]
+dfcycle method                         (the auditor's method in the quality lane: read it before the first change)
+dfcycle observe [N] [--folder DIR] --at 'CASE, STEP' --trace FILE --better 'SOURCE: WHAT IT DID' --says 'WHERE LOST'
+The fast quality reading the auditor explores the quality lane with (MODELO_V12 R-19, R-27), in a copy of its own:
+change, read, keep or drop, one notebook line. It is not gate evidence: the quality tool (dfquality) on the product as graded stays the measurement a READY and an AUDIT quote.
+
+  read     serves the working folder (stage N of the repository, or --folder: any copy) and plays every case of
+           --cases in the default mode, J at a time, each case on its own service. Prints one line:
+             READING mean M (kept K, delta D) | case score ... | valid v/n | slowest S s | W s
+           The per-case figure is the quality tool's SCORE (share of the gap from base to bound, 0..100, a case
+           under base 0) when the command reports a bound; without bounds it is the value and the mean of values.
+           The reading waits for keep or drop; a reading left undecided is written to the notebook as dropped by
+           the next read. Options given once are kept for the folder (config.json in the state folder): later
+           readings need only --idea and --family.
+  serving  host: no container. From the folder's Dockerfile when it is a plain interpreter image (one FROM
+           python:X.Y, with pythonX.Y on this machine; only ENV, WORKDIR, COPY, EXPOSE, RUN mkdir, CMD): the
+           COPY lines are laid out under a temporary root, ENV values that are absolute paths point into it,
+           PORT is a free local port and CMD runs there. Or --start 'CMD' (from the product's run notes; run in a
+           copy of the folder with PORT set; {port} and {tmp} are replaced; --host-env adds K=V).
+           container: the serving tool (dfserve), J warm containers per mode, cases one after another on each.
+           auto (default): host when the Dockerfile allows it or --start is given, else container.
+           Ready when DF_SERVE_PROBE (default /health) answers 200 ("none": when the port accepts a connection).
+  base     the base-mode value of each case is measured once and kept on disk per case content and product-base
+           snapshot (the folder as it was at the first reading, or its content at --base-rev REV). --rebase takes
+           the snapshot again from the folder as it is now. keep plays the cheapest case in the base mode of
+           the folder being kept and refuses when it differs from the kept value (then: read --rebase).
+  --limit  seconds: a reported max_latency_s over it is a NOTE in a reading (cases played at once on a busy
+           machine: not a judgement); the guard judges the limits.
+  --lock   take the machine lock for the reading: one class-3 take per case and mode (default: no lock; readings of
+           several seats may overlap). A seat's take lasts at most DF_LOCK_TAKE_MAX (60) seconds; a case cut at the
+           end of its take is invalid, "cut at the end of its take: not measured".
+  keep/limit  each guard line is its own take of the machine lock, never the whole keep: a `tests` line class 3 (at
+           most a minute for a seat; a line cut at the end of its take leaves the reading waiting, not kept and not
+           dropped), a `limit` line class 1.
+  cases    --cases are the validation cases: the ones a change is decided on. --tuning names the cases a seat
+           tunes on; a case in both sets is refused. `read --on tuning` plays the tuning set: it decides nothing and
+           writes no notebook line; it is compared with the tuning reading taken with the folder as kept (or the
+           first one). Fewer than DF_CYCLE_MIN_CASES (6) cases is a WARN: use six or more validation cases of the
+           default size, since a few cases, or small ones, swing more than a small gain.
+  PAIRED   after a kept reading: the gain of each case against the kept reading (same case content), their mean,
+           the standard error over cases and the sign count; a NOTE when the mean is inside twice the standard error.
+  RULE     the tool decides, the same for every seat: keep when the mean paired gain is above --min-gain (default
+           DF_CYCLE_MIN_GAIN, 0.5) and above twice its standard error over cases (DF_CYCLE_SE_FACTOR, 2), and no case is worse by more than --case-tolerance (default DF_CYCLE_CASE_TOLERANCE, 5 points; for
+           values without bounds, percent of the kept value) after weighting its drop by its share of the base
+           value times the number of cases (a case of average size weighs 1; a tiny case cannot veto). The first
+           reading is the starting point. Then the guard. The notebook line names the rule that decided.
+  observe  registers an observation: a step you reproduced. --at names the case and the step; --trace is the file
+           with the decision as the code made it at that step (the candidates and their values, what was chosen,
+           what became of each choice and why) next to the better answer (ten
+           lines or more; the tool keeps a copy); --better names the better plan (the reference, the base mode,
+           another play) and what it did at that step that the product did not; --says is the point of the
+           product's own decision where that was lost: never a candidate, valued low, chosen and not carried
+           out, carried out without effect (each eight words or more).
+           It prints the observation's id (O1, O2, ...) and writes a line in the notebook.
+  queue    the shortfalls being worked, ranked by value lost (dfcycle method, step 3). `queue --add 'TEXT'` adds an
+           entry at the end (--first: on top); `queue --close E2 --seen O5` closes one on an observation registered
+           after its last reading (FIXED when a form of it was kept, else REFUTED); three forms dropped in a row
+           PARK it; `queue` prints it. Every reading after the starting point names its entry with --entry E<n>,
+           one of the two highest still open.
+  --seen   the observation an experiment starts from: its id, then anything to add ('O2: the second form fixes
+           the case that lost'). Every reading after the starting point needs it (not --on tuning); it goes into
+           the notebook line. After three readings dropped in a row the next reading needs an observation
+           registered after them: another step, another case, or the dropped change traced on the case it lost.
+  --auto   decide at once: keep (rule, then guard) or drop.
+  keep     the guard, under the machine lock: every line of the guard file must exit 0, and the file must hold at
+           least one `limit` line and one `tests` line. Lines:  limit NAME: COMMAND   |   tests NAME: COMMAND
+           {url} in a command is the folder served by the serving tool as graded (--guard-serve host: as read
+           serves it); {folder} the folder. A limit line re-checks the stated limits at their upper bound: the
+           limit tool on the folder (`limit stated: dflimit N --folder {folder}`: declared resources, declared
+           bounds, a margin; exit 3 = the machine was busy, not judged); a
+           tests line runs the stage's tests. A stage with no stated limit says so: `limit none: true`.
+           Refused (exit 1, the reading is written as dropped, naming what failed) when the rule says drop, a
+           tests line fails, a case of the reading was invalid, the folder changed since the reading, or the base
+           mode moved. A limit line that fails is run on the product-base snapshot too: when the base fails it as
+           well, it was failing before this change (or the machine is busy) and is not held against it (the
+           notebook line says so); when the base passes, the reading is not kept yet and still waits: `dfcycle
+           limit` measures the limit lines alone, and `keep` again runs only what has not passed.
+           A change kept while a limit line failed on the base too is kept with that limit UNVERIFIED: every
+           summary says so until `dfcycle limit`, run with the machine quiet on the product as kept, passes (then
+           the notebook gets a "limit verified" line) or shows that a kept change broke it.
+           A guard file that is missing or incomplete is exit 2 and the reading still waits.
+           DF_CYCLE_LIMIT_TRIES (default 1): times a failing limit line is tried before it counts as failed (an
+           operator's setting for a machine busy with other work; 1 is the strict reading).
+           Kept: the reading becomes the one later readings are compared with.
+  notebook one line per decided reading, appended to plan/stage-N-notebook.md of the repository (--notebook FILE,
+           or notebook.md in the state folder for a copy outside a repository):
+             - TIME | IDEA | FAMILY | BEFORE -> AFTER (DELTA) | kept|dropped (why) | per-case figures | W s
+           The file is the auditor's to commit. The first reading (no kept one before it) is the starting point,
+           not an experiment.
+  summary  SUMMARY experiments E (kept K, dropped D) families F (names) best gain G (idea) | M min since the
+           lane's first reading (the first notebook line) | L min left before Stage ends
+           FLOOR met|not met: E of DF_CYCLE_MIN_EXPERIMENTS (8) experiments, F of DF_CYCLE_MIN_FAMILIES (3) families.
+           The floor is not the end: the lane ends when the cycle tool closes it or by the clock. In its last DF_CYCLE_CLOSE_MIN (8) minutes (a sixth of a shorter lane) CLOSING
+           says so: no new change, the last kept change goes to the builder as a patch (DONE says the same once the queue is worked out). After a drop, FAMILY counts the forms tried of
+           that family; after three drops in a row, STUCK sends you back to observing.
+           Stage ends comes from the status file as the gate tool reads it (--ends ISO for a copy without one).
+           read, keep and drop print these two lines too.
+  guard    prints the guard file's path and lines, and what is missing.
+  lane     in the stages of the quality lane (3 and 4, MODELO_V12 R-27) the cycle tool closes the lane once the floor
+           is met (DF_CYCLE_MIN_EXPERIMENTS and DF_CYCLE_MIN_FAMILIES) and none of the last 3 experiments won above
+           the threshold (kept with a gain over 0.5), at the closing reserve (DF_CLOSE_RESERVE_MIN, 40, minutes
+           before Stage ends), or, in stage 3 after its first PASS, at the 3:4 cut (R-26): the PASS plus 3/7 of what
+           Run ends leaves beyond stage 4's held minutes (265) and the close (40), never past Run ends less stage 4's
+           hard floor (190 min) and the close: summary prints "LANE closed: WHY", the lane's receipt (<git dir>/df/lane/stage-N.json)
+           says closed and read refuses a new reading (read --on tuning still plays). The improvements already
+           measured go on through the improvement tool (dfimprove).
+State (base values, the waiting and the kept reading, options): <git dir>/df/cycle/stage-N for a repository's
+stage folder, else DIR/../.cycle-NAME next to the folder (--state DIR)."""
+import argparse, concurrent.futures as cf, hashlib, importlib.machinery, importlib.util, json, os, queue, re
+import shlex, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import die, short
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_ld = importlib.machinery.SourceFileLoader("_quality", os.path.join(HERE, "dfquality"))
+Q = importlib.util.module_from_spec(importlib.util.spec_from_loader("_quality", _ld)); _ld.exec_module(Q)
+KEPT_OPTS = ("cmd", "cases", "tuning", "reference", "min_gain", "case_tolerance", "base_env", "default_env", "direction", "jobs", "serve", "start", "host_env", "limit",
+             "max", "notebook", "guard", "ends", "guard_serve")
+JUNK = ("__pycache__", ".git", ".pytest_cache", "node_modules")
+METHOD = """METHOD of the quality lane, for the auditor in a copy of its own (the tool applies steps 4 to 8; steps 1 to 3 are yours)
+1. Observe before you change anything. An observation is a step you reproduced, never a guess from reading
+   the code or a figure from a table. It sets two decisions side by side at one step of one case: what the
+   product decided and what a better plan did there (your reference; else
+   the base mode where it does better, or any play that lost less at that step). Start at the steps with the
+   largest gap. Replay the case up to the step and print the product's decision as the code made it: the
+   candidates and their values, what was chosen, what became of each choice and why. Then take the most
+   valuable things the better plan did and the product did not, and follow each
+   through the product's own decision: was it ever a candidate, how was it valued, was it chosen, was it
+   carried out, did it take effect, and at which of those points was it lost. That point is the observation:
+   register it (dfcycle observe --at 'CASE, STEP' --trace FILE --better 'SOURCE: WHAT IT DID THERE'
+   --says 'WHERE THE PRODUCT LOST IT'). Include steps where the simpler base mode does better than the
+   default mode: each one is a place where added logic loses.
+2. Name shortfalls of structure before values. A value (a weight, a threshold, a span) rarely pays more than a
+   point or two; a shortfall of structure can pay many. Ask of each costly step, at each point of the decision:
+   - candidates: what was never considered at all;
+   - valuation: what was considered and valued below what was taken, and on what the value rests;
+   - choice and execution: what was chosen and then not carried out, or carried out without effect;
+   - fallbacks: which secondary path answered instead of the main one, and how often;
+   - accounting: what the product counts as done that later answers show did not happen;
+   - inputs: which information the requests carry that the product never reads;
+   - constants: which fixed bound, cap or budget shaped the answer (try it both ways, and without it);
+   - ties: which tie was broken by accident (an identifier, an insertion order).
+3. One change per reading. --seen names the observation it comes from (O1, O2, ...). A lesson carried from an
+   earlier stage is a candidate like any other: it needs its observation here too.
+   The queue. Shortfalls are worked from a queue ranked by value lost: the ranked shortfalls of your diagnosis,
+   in its order, else the ones your observations name (dfcycle queue --add 'TEXT').
+   Take them top-down: each reading names its entry (--entry E1), one of the two highest still open. An entry
+   leaves the queue FIXED (a kept change, then an observation on the kept product showing that what the entry
+   names is no longer lost), REFUTED (an observation showing the entry wrong) or PARKED (three forms dropped
+   in a row). A kept change that recovers a small part of the value the entry names leaves it open: the
+   next form goes after the rest. What an observation on the kept product shows on top joins the queue
+   (--add 'TEXT' --first).
+4. The tool decides keep or drop, the same way for every seat; nothing is kept outside it.
+5. A dropped reading is information. PAIRED shows which cases gained and which lost: the next form of the idea
+   fixes what lost. A family is left only after three forms, or when an observation shows it cannot pay.
+6. After each kept change, observe again on the new product: the costliest steps have moved, and an idea that
+   was neutral on the weaker product can pay now (and one that paid can have become neutral).
+7. The lane ends when the cycle tool closes it or by the clock, never because ideas ran out: with no idea left, go back to step 1 on another
+   case. The floor of experiments and families is a floor. Any box of time is used whole: what is handed in
+   early is time not spent on step 1.
+8. A kept change passed the guard: the stated limits at their upper bound and the stage's tests.
+9. A kept change reaches the product only as a patch: write it in your audit folder (audit/stage-N/patches/, named
+   after its shortfall, D3.patch), commit it alone, measure it with the improvement tool (dfimprove measure N --patch
+   PATH) and hand one that wins to the Builder in a NOTE. You never change the stage folder.
+DIAGNOSIS (yours, as the seat that owns the measure; it answers steps 1 and 2)
+- a reference that plays the same cases knowing the whole case, valid under every rule, and loses clearly less
+  than the product (one that loses about the same teaches nothing: improve it first);
+- per case: the product's figure, the reference's, the distance;
+- the loss ledger. On the steps with the largest gap, each thing the reference did and the product did not
+  is followed through the product's own decision (instrument a copy of the product; never change it) and
+  put in one class, by the point where the product lost it: never a candidate; a candidate valued below
+  what was taken; chosen and not carried out; carried out without effect; answered
+  by a fallback instead of the main path; done, but steps later. Per class: how often, the value lost, and
+  two traced examples (case, step, the lines of the trace);
+- the candidate shortfalls of structure: the classes of the ledger ranked by value lost, each with the code
+  path that produces it and the questions of step 2 it answers (the diagnosis names the cause, never the fix);
+- how to run the reference and the ledger on a case of one's own.
+A first version (reference, table) comes early; the ledger follows and is the part that pays."""
+LINE = re.compile(r"^- (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) \| (.*?) \| (.*?) \| (\S+) -> (\S+)(?: \(([^)]*)\))? \| (kept|dropped)\b([^|]*)(?:\|.*)?$")
+
+
+# ---------------------------------------------------------------- arguments, places
+def parse_args():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit(0 if len(sys.argv) > 1 else 2)
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("action", choices=["read", "keep", "drop", "summary", "guard", "limit", "method", "observe", "queue"])
+    ap.add_argument("stage", nargs="?", type=int)
+    ap.add_argument("--folder"); ap.add_argument("--cmd"); ap.add_argument("--cases")
+    ap.add_argument("--base-env", action="append", dest="base_env"); ap.add_argument("--default-env", action="append", dest="default_env")
+    ap.add_argument("--host-env", action="append", dest="host_env")
+    ap.add_argument("--direction", choices=["max", "min"]); ap.add_argument("--jobs", type=int)
+    ap.add_argument("--idea"); ap.add_argument("--entry"); ap.add_argument("--add"); ap.add_argument("--close"); ap.add_argument("--first", action="store_true"); ap.add_argument("--seen"); ap.add_argument("--at"); ap.add_argument("--trace"); ap.add_argument("--says"); ap.add_argument("--better"); ap.add_argument("--family"); ap.add_argument("--why")
+    ap.add_argument("--auto", action="store_true"); ap.add_argument("--min-gain", type=float, dest="min_gain")
+    ap.add_argument("--reference")
+    ap.add_argument("--case-tolerance", type=float, dest="case_tolerance"); ap.add_argument("--tuning")
+    ap.add_argument("--on", choices=["validation", "tuning"], default="validation")
+    ap.add_argument("--serve", choices=["auto", "host", "container"]); ap.add_argument("--start")
+    ap.add_argument("--guard-serve", choices=["container", "host"], dest="guard_serve")
+    ap.add_argument("--base-rev", dest="base_rev"); ap.add_argument("--rebase", action="store_true")
+    ap.add_argument("--limit", type=float); ap.add_argument("--max", type=int); ap.add_argument("--lock", action="store_true")
+    ap.add_argument("--state"); ap.add_argument("--notebook"); ap.add_argument("--guard"); ap.add_argument("--ends")
+    return ap.parse_args()
+
+
+class Place:
+    """Where one stage's cycles live: the folder read, the repository (or None), the state folder, the files."""
+    def __init__(self, a):
+        repo = None
+        start = a.folder or os.environ.get("DF_REPO") or "."
+        rc, top = L.git_try(start if os.path.isdir(start) else ".", "rev-parse", "--show-toplevel")
+        if rc == 0 and top.strip():
+            repo = top.strip()
+        if a.folder:
+            self.folder = os.path.realpath(a.folder)
+        elif a.stage is not None and repo:
+            self.folder = os.path.join(repo, f"stage-{a.stage}")
+        else:
+            die("name the stage (inside the repository) or give --folder DIR", 2)
+        if not os.path.isdir(self.folder):
+            die(f"no folder {self.folder}", 2)
+        m = re.fullmatch(r"stage-(\d+)", os.path.basename(self.folder))
+        self.n = a.stage if a.stage is not None else (int(m.group(1)) if m else None)
+        own = bool(repo and m and os.path.dirname(self.folder) == os.path.realpath(repo))
+        self.repo = repo if own else None      # the stage folder of a repository: notebook and guard in plan/
+        self.clock_repo = repo
+        if self.clock_repo is None and os.environ.get("DF_REPO"):   # a copy outside the repository: the seat's repository keeps the clock
+            rc, top = L.git_try(os.environ["DF_REPO"], "rev-parse", "--show-toplevel")
+            self.clock_repo = top.strip() if rc == 0 and top.strip() else None
+        if self.n is None and self.clock_repo:
+            try:
+                self.n = L.open_stage(self.clock_repo)
+            except Exception:  # noqa: BLE001
+                self.n = None
+        if a.state:
+            self.state = os.path.realpath(a.state)
+        elif own:
+            rc, g = L.git_try(repo, "rev-parse", "--absolute-git-dir")
+            self.state = os.path.join(g.strip(), "df", "cycle", os.path.basename(self.folder))
+        else:
+            self.state = os.path.join(os.path.dirname(self.folder), ".cycle-" + os.path.basename(self.folder))
+        os.makedirs(self.state, exist_ok=True)
+        if not own and self.clock_repo and self.n is not None:
+            register_place(self.clock_repo, self.n, self.state)
+        self.cfg = load(os.path.join(self.state, "config.json")) or {}
+        for k in KEPT_OPTS:
+            v = getattr(a, k, None)
+            if v not in (None, [], False):
+                self.cfg[k] = v
+        save(os.path.join(self.state, "config.json"), self.cfg)
+        plan = os.path.join(repo, "plan") if own else None
+        name = f"stage-{self.n}" if self.n is not None else os.path.basename(self.folder)
+        self.notebook = os.path.realpath(self.cfg["notebook"]) if self.cfg.get("notebook") else (
+            os.path.join(plan, f"{name}-notebook.md") if plan else os.path.join(self.state, "notebook.md"))
+        self.guard = os.path.realpath(self.cfg["guard"]) if self.cfg.get("guard") else (
+            os.path.join(plan, f"{name}-guard.txt") if plan else os.path.join(self.state, "guard.txt"))
+
+    def path(self, name):
+        return os.path.join(self.state, name)
+
+
+def register_place(repo, n, state):
+    """A copy's state folder, recorded for stage n in the repository's git dir (df/cycle/places-stage-n.json), so that
+    the phase's hold and the lead's watch count readings taken on a copy too. Never stops the tool."""
+    try:
+        rc, g = L.git_try(repo, "rev-parse", "--absolute-git-dir")
+        if rc != 0:
+            return
+        f = os.path.join(g.strip(), "df", "cycle", f"places-stage-{int(n)}.json")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        have = load(f) or []
+        if state not in have:
+            save(f, have + [state])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save(path, doc):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, path)
+
+
+def tree_hash(folder):
+    """Content hash of a folder (names and bytes), junk folders and the tests folder left out."""
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in JUNK and not (root == folder and d == "tests"))
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            h.update(os.path.relpath(p, folder).encode() + b"\0")
+            with open(p, "rb") as fh:
+                h.update(hashlib.sha256(fh.read()).digest())
+    return h.hexdigest()
+
+
+def copy_folder(src, dst):
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*JUNK), symlinks=True)
+
+
+# ---------------------------------------------------------------- serving
+def host_plan(folder):
+    """({"argv", "env", "workdir", "copies", "dirs"}, None) when the Dockerfile is a plain interpreter image this
+    machine can run without a container, else (None, reason)."""
+    try:
+        text = open(os.path.join(folder, "Dockerfile"), encoding="utf-8").read()
+    except OSError:
+        return None, "no Dockerfile"
+    text = re.sub(r"\\\s*\n", " ", text)
+    plan = {"argv": None, "env": {}, "workdir": "/", "copies": [], "dirs": []}
+    froms = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        op, _, rest = line.partition(" ")
+        op, rest = op.upper(), rest.strip()
+        if op == "FROM":
+            froms += 1
+            m = re.match(r"^(?:\S+/)?python:(\d+\.\d+)", rest)
+            if not m:
+                return None, f"base image {short(rest, 40)} is not a plain interpreter image known here"
+            plan["python"] = shutil.which("python" + m.group(1))
+            if not plan["python"]:
+                return None, f"no python{m.group(1)} on this machine"
+        elif op == "ENV":
+            pairs = re.findall(r"(\w+)=(\"[^\"]*\"|\S+)", rest)
+            if not pairs:
+                k, _, v = rest.partition(" ")
+                pairs = [(k, v.strip())]
+            for k, v in pairs:
+                plan["env"][k] = v.strip('"')
+        elif op == "WORKDIR":
+            plan["workdir"] = os.path.normpath(os.path.join(plan["workdir"], rest))
+        elif op == "COPY":
+            parts = shlex.split(rest)
+            if any(p.startswith("--") for p in parts) or len(parts) < 2:
+                return None, "a COPY with options"
+            plan["copies"].append((parts[:-1], parts[-1], plan["workdir"]))
+        elif op == "RUN":
+            m = re.fullmatch(r"mkdir(?:\s+-p)?((?:\s+/[\w./-]+)+)", rest)
+            if not m:
+                return None, f"a build step ({short(rest, 40)})"
+            plan["dirs"] += m.group(1).split()
+        elif op in ("CMD", "ENTRYPOINT"):
+            try:
+                argv = json.loads(rest) if rest.startswith("[") else shlex.split(rest)
+            except ValueError:
+                return None, "a CMD that cannot be read"
+            plan["argv"] = argv if op == "CMD" and not plan["argv"] or op == "ENTRYPOINT" else plan["argv"] + argv
+        elif op not in ("EXPOSE", "LABEL", "VOLUME", "USER", "STOPSIGNAL", "HEALTHCHECK"):
+            return None, f"instruction {op}"
+    if froms != 1 or not plan["argv"]:
+        return None, "not one FROM and one CMD"
+    if plan["argv"][0] in ("python", "python3"):
+        plan["argv"][0] = plan["python"]
+    elif not shutil.which(plan["argv"][0]):
+        return None, f"no {short(plan['argv'][0], 30)} on this machine"
+    return plan, None
+
+
+def lay_out(plan, folder, root):
+    """The image's files under root, as the COPY lines place them."""
+    inside = lambda p: os.path.join(root, os.path.normpath("/" + p).lstrip("/"))
+    for d in plan["dirs"]:
+        os.makedirs(inside(d), exist_ok=True)
+    for srcs, dst, wd in plan["copies"]:
+        target = inside(os.path.join(wd, dst))
+        for s in srcs:
+            src = os.path.normpath(os.path.join(folder, s))
+            if not (src + os.sep).startswith(folder + os.sep) and src != folder:
+                raise RuntimeError(f"COPY source outside the folder: {s}")
+            if os.path.isdir(src):
+                shutil.copytree(src, target, ignore=shutil.ignore_patterns(*JUNK), dirs_exist_ok=True, symlinks=True)
+            else:
+                to = os.path.join(target, os.path.basename(src)) if dst.endswith("/") or len(srcs) > 1 or os.path.isdir(target) else target
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                shutil.copy2(src, to)
+    os.makedirs(inside(plan["workdir"]), exist_ok=True)
+    return inside
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
+    return p
+
+
+def env_pairs(items):
+    d = {}
+    for e in items or []:
+        k, sep, v = e.partition("=")
+        if not sep or not k:
+            die(f"an environment setting is K=V (got {short(e, 40)})", 2)
+        d[k] = v
+    return d
+
+
+class Host:
+    """One service process per play, no container."""
+    kind = "host"
+
+    def __init__(self, cfg, tmp):
+        self.cfg, self.tmp, self.count = cfg, tmp, 0
+        self.images = {}
+
+    def image(self, folder):
+        """Per source folder: (argv, env, cwd maker). Laid out once; each play gets its own data folders."""
+        if folder in self.images:
+            return self.images[folder]
+        root = tempfile.mkdtemp(prefix="img-", dir=self.tmp)
+        if self.cfg.get("start"):
+            copy_folder(folder, os.path.join(root, "src"))
+            img = {"shell": self.cfg["start"], "cwd": os.path.join(root, "src"), "env": {}, "paths": {}}
+        else:
+            plan, why = host_plan(folder)
+            if not plan:
+                raise RuntimeError(f"cannot serve without a container: {why}")
+            inside = lay_out(plan, folder, root)
+            paths = {k: v for k, v in plan["env"].items() if v.startswith("/")}
+            img = {"argv": plan["argv"], "cwd": inside(plan["workdir"]), "paths": paths,
+                   "env": {k: v for k, v in plan["env"].items() if k not in paths}}
+        self.images[folder] = img
+        return img
+
+    def start(self, folder, mode_env):
+        img = self.image(folder)
+        self.count += 1
+        tmp = tempfile.mkdtemp(prefix="run-", dir=self.tmp)
+        port = free_port()
+        env = dict(os.environ, **img["env"])
+        for k, v in img["paths"].items():      # a path of the image: this play's own folder
+            env[k] = os.path.join(tmp, v.strip("/").replace("/", "_") or "root")
+            os.makedirs(env[k], exist_ok=True)
+        env.update(env_pairs(self.cfg.get("host_env")))
+        env.update(mode_env)
+        env.update(PORT=str(port), PYTHONDONTWRITEBYTECODE="1")
+        log = open(os.path.join(tmp, "service.log"), "w")
+        if "shell" in img:
+            cmd = ["sh", "-c", img["shell"].replace("{port}", str(port)).replace("{tmp}", shlex.quote(tmp))]
+        else:
+            cmd = img["argv"]
+        p = subprocess.Popen(cmd, cwd=img["cwd"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        url = f"http://127.0.0.1:{port}"
+        probe = (os.environ.get("DF_SERVE_PROBE", "") or "/health").strip()
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            if p.poll() is not None:
+                log.flush()
+                tail = short(open(log.name, errors="replace").read()[-300:], 200)
+                self.stop((p, tmp, log))
+                raise RuntimeError(f"the service stopped at start (exit {p.returncode}): {tail}")
+            try:
+                if probe.startswith("/"):
+                    if urllib.request.urlopen(url + probe, timeout=1).status == 200:
+                        return url, (p, tmp, log)
+                else:
+                    socket.create_connection(("127.0.0.1", port), 0.3).close()
+                    return url, (p, tmp, log)
+            except Exception:  # noqa: BLE001
+                time.sleep(0.05)
+        self.stop((p, tmp, log))
+        raise RuntimeError("the service was not ready within 60 s")
+
+    def stop(self, handle):
+        p, tmp, log = handle
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait(); log.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    def close(self):
+        pass
+
+
+class Containers:
+    """Warm containers from the serving tool: up to J per (folder, mode), a play borrows one."""
+    kind = "container"
+
+    def __init__(self, cfg, jobs):
+        self.jobs, self.pools, self.names, self.made = jobs, {}, [], {}
+        import threading
+        self.mu = threading.Lock()
+
+    def start(self, folder, mode_env):
+        key = (folder, tuple(sorted(mode_env.items())))
+        with self.mu:
+            pool = self.pools.setdefault(key, queue.Queue())
+            make = self.made.get(key, 0) < self.jobs and pool.empty()
+            if make:
+                self.made[key] = self.made.get(key, 0) + 1
+        if make:
+            cmd = [os.path.join(HERE, "dfserve"), folder, "--seat", "cycle"]
+            for k, v in mode_env.items():
+                cmd += ["--env", f"{k}={v}"]
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            first = next((l for l in p.stdout.splitlines() if l.startswith("STATUS")), "")
+            parts = first.split()
+            if "name" in parts:
+                with self.mu:
+                    self.names.append(parts[parts.index("name") + 1])
+            if "url" not in parts:
+                with self.mu:
+                    self.made[key] -= 1
+                raise RuntimeError(f"the serving tool: {short(first or p.stderr or 'no STATUS line', 200)}")
+            return parts[parts.index("url") + 1], (pool, parts[parts.index("url") + 1])
+        url = pool.get()
+        return url, (pool, url)
+
+    def stop(self, handle):
+        handle[0].put(handle[1])
+
+    def close(self):
+        for n in self.names:
+            subprocess.run([os.path.join(HERE, "dfserve"), "--stop", n], capture_output=True)
+
+
+def server_for(cfg, folder, tmp, jobs, want=None):
+    want = want or cfg.get("serve") or "auto"
+    if want in ("auto", "host"):
+        if cfg.get("start") or host_plan(folder)[0]:
+            return Host(cfg, tmp), None
+        if want == "host":
+            die(f"--serve host: {host_plan(folder)[1]}; give --start 'CMD' from the product's run notes", 2)
+        return Containers(cfg, jobs), host_plan(folder)[1]
+    return Containers(cfg, jobs), None
+
+
+# ---------------------------------------------------------------- playing
+TAKES = {"read": False}   # read --lock: one class-3 take of the machine lock per case
+
+
+def take(cmd, klass, label, mx):
+    """(command, cap) of one take of the machine lock for CMD, asked with the tool's witness (MODELO_V12 §11.45):
+    class 3, at most DF_LOCK_TAKE_MAX (60 s) for any take (A5, D1, §11.31); cap is the take's seconds. The command is
+    a seat's line, never the tool itself: it gets no inside witness. Inside a take already held: (cmd, None)."""
+    if L.lock_held():
+        return cmd, None
+    mx = float(mx)
+    if klass == 3:
+        mx = min(mx, L.take_max())
+    return L.KIT.lock_argv(klass, label, mx, "dfcycle", inside=False) + cmd, mx
+
+
+def play(server, cfg, folder, case, mode):
+    """One case in one mode on its own service: the quality command's result plus wall seconds."""
+    t0 = time.time()
+    mode_env = env_pairs(cfg.get("base_env") if mode == "base" else cfg.get("default_env"))
+    try:
+        url, handle = server.start(folder, mode_env)
+    except RuntimeError as e:
+        return {"value": None, "valid": False, "max_latency_s": None, "bound": None, "reason": str(e), "seconds": 0}
+    try:
+        cmd = cfg["cmd"].replace("{url}", shlex.quote(url)).replace("{case}", shlex.quote(case))
+        full, cut_at = take(["sh", "-c", cmd], 3, f"cycle read {os.path.basename(case)} {mode}", cfg.get("max") or 600) \
+            if TAKES["read"] else (["sh", "-c", cmd], None)
+        try:
+            p = subprocess.run(full, capture_output=True, text=True, timeout=(cfg.get("max") or 600) + 30,
+                               env=dict(os.environ, DF_QUALITY_MODE=mode, DF_CYCLE="1"), pass_fds=L.KIT.fds(full))
+        except subprocess.TimeoutExpired:
+            return {"value": None, "valid": False, "max_latency_s": None, "bound": None,
+                    "reason": f"no result in {cfg.get('max') or 600} s", "seconds": round(time.time() - t0, 1)}
+        if p.returncode == 124 and cut_at is not None:
+            r = {"value": None, "valid": False, "max_latency_s": None, "bound": None,
+                 "reason": f"cut at the end of its take ({cut_at:g} s): not measured"}
+        elif p.returncode:
+            text = (p.stderr or p.stdout).strip()
+            r = {"value": None, "valid": False, "max_latency_s": None, "bound": None,
+                 "reason": f"command exit {p.returncode}: " + short(text.splitlines()[-1] if text else "", 120)}
+        else:
+            value, valid, lat, reason, bound = Q.parse_result(p.stdout)
+            r = {"value": value, "valid": valid, "max_latency_s": lat, "reason": reason, "bound": bound}
+        r["seconds"] = round(time.time() - t0, 1)
+        return r
+    finally:
+        server.stop(handle)
+
+
+def base_snapshot(P, a):
+    """(key, source folder) of the product-base snapshot the base values belong to; made at the first reading."""
+    cfg = P.cfg
+    key = cfg.get("base_key")
+    if a.base_rev or a.rebase or not key or not os.path.isdir(P.path(f"base-src/{key}")):
+        tmp = tempfile.mkdtemp(prefix="snap-", dir=P.state)
+        src = os.path.join(tmp, "src")
+        if a.base_rev:
+            if not P.clock_repo:
+                die("--base-rev needs the folder inside a repository", 2)
+            rel = os.path.relpath(P.folder, os.path.realpath(P.clock_repo))
+            ar = subprocess.Popen(["git", "-C", P.clock_repo, "archive", a.base_rev, rel], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            os.makedirs(os.path.join(tmp, "x"))
+            tar = subprocess.run(["tar", "-x", "-C", os.path.join(tmp, "x")], stdin=ar.stdout)
+            if ar.wait() or tar.returncode:
+                shutil.rmtree(tmp, ignore_errors=True)
+                die(f"no folder {rel} at revision {short(a.base_rev, 40)}", 2)
+            os.rename(os.path.join(tmp, "x", rel), src)
+        else:
+            copy_folder(P.folder, src)
+        key = tree_hash(src)[:16]
+        dst = P.path(f"base-src/{key}")
+        if not os.path.isdir(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.rename(src, dst)
+        shutil.rmtree(tmp, ignore_errors=True)
+        cfg["base_key"] = key
+        save(P.path("config.json"), cfg)
+    return key, P.path(f"base-src/{key}")
+
+
+def base_id(cfg, case_sha):
+    return hashlib.sha256(json.dumps([case_sha, cfg["cmd"], sorted(cfg.get("base_env") or []), cfg.get("direction")]).encode()).hexdigest()[:24]
+
+
+def figure(rows, direction):
+    """(mean, kind): the quality tool's score mean when every case has a bound, else the mean of the values."""
+    if all(r["default"].get("bound") is not None or r["base"].get("bound") is not None for r in rows):
+        counted = []
+        for r in rows:
+            b, d = r["base"], r["default"]
+            bound = d.get("bound") if d.get("bound") is not None else b.get("bound")
+            s = Q.score_of(b.get("value"), d.get("value"), bound, direction)
+            if not d["valid"] or d.get("value") is None:
+                s = 0.0
+            r["score"] = None if s == Q.NOGAP else s
+            if s != Q.NOGAP:
+                counted.append(s)
+        if counted and all(s is not None for s in counted):
+            return sum(counted) / len(counted), "score"
+        return None, "score"
+    for r in rows:
+        r["score"] = r["default"].get("value")
+    vals = [r["score"] for r in rows if r["score"] is not None]
+    return (sum(vals) / len(vals) if vals else None), "value"
+
+
+def gain(now, before, kind, direction):
+    """Signed so that more is better."""
+    if now is None or before is None:
+        return None
+    return now - before if kind == "score" or direction == "max" else before - now
+
+
+def paired(r, kept):
+    """The reading against the kept one, case by case (same case content, a figure in both): gains signed so that
+    more is better, their mean, the standard error over cases, the sign count, and the worst case's drop weighted
+    by its share of the base value (times the number of cases: a case of average size weighs 1)."""
+    per, base = {}, {}
+    for name, c in r["cases"].items():
+        k = (kept or {}).get("cases", {}).get(name)
+        if not k or k.get("sha256") != c.get("sha256") or c.get("score") is None or k.get("score") is None:
+            continue
+        g = gain(c["score"], k["score"], r["kind"], r["direction"])
+        if r["kind"] != "score":                 # values have no common scale: percent of the kept value
+            g = 100.0 * g / abs(k["score"]) if k["score"] else 0.0
+        per[name], base[name] = g, abs(c.get("base") or 0.0)
+    n = len(per)
+    if not n:
+        return None
+    mean = sum(per.values()) / n
+    se = (sum((g - mean) ** 2 for g in per.values()) / (n - 1)) ** 0.5 / n ** 0.5 if n > 1 else None
+    total = sum(base.values())
+    weight = {k: (base[k] / total * n if total else 1.0) for k in per}
+    worst = max(per, key=lambda k: max(0.0, -per[k]) * weight[k])
+    return {"n": n, "mean": mean, "se": se, "better": sum(1 for g in per.values() if g > 0),
+            "worse": sum(1 for g in per.values() if g < 0), "per": per, "weight": weight,
+            "worst": worst, "worst_drop": max(0.0, -per[worst]) * weight[worst]}
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def min_gain(cfg):
+    """--min-gain, else DF_CYCLE_MIN_GAIN (default 0.5): the least mean paired gain a reading keeps."""
+    if cfg.get("min_gain") is not None:
+        return cfg["min_gain"]
+    try:
+        return float(os.environ.get("DF_CYCLE_MIN_GAIN", "") or 0.5)
+    except ValueError:
+        return 0.5
+
+
+def target_line(cfg, rows):
+    """With --reference FILE (JSON: case file name -> the reference's value on that case, as the Auditor publishes it):
+    the share of the gap from base to reference the product closes, per case and on average. None without one."""
+    ref = cfg.get("reference")
+    if not ref:
+        return None
+    vals = load(ref)
+    if not isinstance(vals, dict):
+        return f"TARGET reference {ref} not readable (JSON: case file name -> value)"
+    per, sh = [], []
+    for x in rows:
+        rv, b, d = vals.get(x["name"]), x["base"].get("value"), x["default"].get("value")
+        if rv is None or b is None or d is None or rv == b:
+            continue
+        c = 100.0 * ((b - d) / (b - rv) if cfg.get("direction") == "min" else (d - b) / (rv - b))
+        per.append(f"{os.path.splitext(x['name'])[0]} {c:.0f}%"); sh.append(c)
+    if not sh:
+        return f"TARGET reference {os.path.basename(ref)}: no case of this reading has a reference value"
+    return (f"TARGET gap closed {sum(sh) / len(sh):.0f}% of base to the Auditor's reference over {len(sh)} case(s) | " + " ".join(per)
+            + " | where the rest is lost: observe a case against the reference (dfcycle observe)")
+
+
+def case_tolerance(cfg):
+    if cfg.get("case_tolerance") is not None:
+        return cfg["case_tolerance"]
+    try:
+        return float(os.environ.get("DF_CYCLE_CASE_TOLERANCE", "") or 5.0)
+    except ValueError:
+        return 5.0
+
+
+def rule(r, cfg):
+    """(keep?, text): the arithmetic rule that decides a reading. The guard comes after it."""
+    unit = "" if r["kind"] == "score" else " %"
+    if not r.get("valid") or r.get("mean") is None:
+        return False, "a case was invalid"
+    if r.get("before") is None:
+        return True, "starting point"
+    pr = r.get("paired")
+    if not pr:
+        return False, "no case in common with the kept reading"
+    mg, tol = min_gain(cfg), case_tolerance(cfg)
+    k = env_float("DF_CYCLE_SE_FACTOR", 2.0)
+    if pr.get("se") is not None and k > 0:
+        mg = max(mg, k * pr["se"])     # a gain inside twice its standard error is not told from noise
+    stats = (f"mean paired gain {signed(pr['mean'])}{unit} over {pr['n']} case(s), {pr['better']} better {pr['worse']} worse"
+             + (f", se {pr['se']:.2f}" if pr.get("se") is not None else ""))
+    if not pr["mean"] > mg:
+        return False, f"{stats}: not above {mg:g}"
+    if pr["worst_drop"] > tol:
+        return False, (f"{stats}; case {pr['worst']} worse by {-pr['per'][pr['worst']]:.2f}{unit}, {pr['worst_drop']:.2f} weighted by its "
+                       f"base share (tolerance {tol:g})")
+    return True, stats
+
+
+def num(x, kind="score"):
+    if x is None:
+        return "-"
+    return f"{x:.2f}" if kind == "score" else f"{x:.6g}"
+
+
+def signed(x, kind="score"):
+    return "-" if x is None else ("+" if x >= 0 else "") + num(x, kind)
+
+
+def clean(text, n=80):
+    return short(str(text or "").replace("|", "/"), n) or "-"
+
+
+# ---------------------------------------------------------------- notebook
+def note(P, r, decision, why=""):
+    """One line per decided reading."""
+    new = not os.path.exists(P.notebook)
+    os.makedirs(os.path.dirname(P.notebook), exist_ok=True)
+    cases = "; ".join(f"{n} {num(c.get('score'), r['kind'])}" + ("" if c.get("valid") else " invalid") for n, c in r["cases"].items())
+    g = gain(r["mean"], r.get("before"), r["kind"], r["direction"])
+    idea = clean(r.get("idea"), 120) + (f" [seen {clean(r['seen'], 300)}]" if r.get("seen") else "")
+    line = (f"- {r['at']} | {idea} | {clean(r.get('family'), 30)} | {num(r.get('before'), r['kind'])} -> "
+            f"{num(r['mean'], r['kind'])}" + (f" ({signed(g, r['kind'])})" if g is not None else "")
+            + f" | {decision}" + (f" ({clean(why, 240)})" if why else "") + f" | {cases} | {r.get('wall_s', 0):.0f} s")
+    with open(P.notebook, "a", encoding="utf-8") as f:
+        if new:
+            f.write(f"# Notebook{'' if P.n is None else ' stage %d' % P.n}: one line per reading\n\n"
+                    "time | idea | family | before -> after (gain) | kept or dropped | per case | reading time\n\n")
+        f.write(line + "\n")
+    print(f"NOTEBOOK {P.notebook}")
+    print(f"LINE {line}")
+
+
+def notebook_rows(P):
+    rows = []
+    try:
+        text = open(P.notebook, encoding="utf-8").read()
+    except OSError:
+        return rows
+    for l in text.splitlines():
+        m = LINE.match(l.strip())
+        if m:
+            at, idea, family, before, after, g, decision, why = m.groups()
+            try:
+                t = L._utc_epoch(at[:10], at[11:16], at[17:19])
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                gv = float(g) if g not in (None, "-") else None
+            except ValueError:
+                gv = None
+            rows.append({"t": t, "idea": idea, "family": family, "start": before == "-", "gain": gv, "decision": decision})
+    return rows
+
+
+def env_int(name, default):
+    try:
+        v = int(os.environ.get(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def phase_clock(P):
+    """(end epoch or None, what ends there): --ends, else Stage ends."""
+    ends, what = None, "Stage ends"
+    if P.cfg.get("ends"):
+        m = re.match(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::(\d\d))?Z?$", P.cfg["ends"].strip())
+        ends = L._utc_epoch(m.group(1), m.group(2), m.group(3)) if m else None
+    if ends is None and P.clock_repo and P.n is not None:
+        try:   # the v11 phase of the builder is retired (MODELO_V12 §11.51 G-C (10)): Stage ends is the clock
+            ends = L.stage_ends(P.clock_repo, P.n)
+        except Exception:  # noqa: BLE001  the clock informs, it never stops the tool
+            ends = None
+    return ends, what
+
+
+OVER = ("the lane's clock is over ({ago} min ago, {at}): no new observation or reading. Your one step now: a patch already measured "
+        "that wins goes to the Builder in a NOTE (dfimprove status N); with none, a NOTE to the lead that says so with the "
+        "summary line; a reading not decided is dropped (dfcycle drop N)")
+
+
+HAND = ("Write it as a patch in your audit folder (audit/stage-N/patches/, named after its shortfall), commit it alone as the "
+        "auditor, measure it with the improvement tool (dfimprove measure N --patch PATH) and hand one that wins to the Builder in "
+        "a NOTE; with nothing kept, or no win, a NOTE to the lead that says so with this summary")
+
+
+def over_refusal(P):
+    """Past the lane's clock a new observation or reading is refused: the next step is the auditor's NOTE."""
+    if os.environ.get("DF_CYCLE_AFTER_CLOCK") == "1":
+        return
+    ends, _ = phase_clock(P)
+    t = L.now()
+    if ends is not None and t > ends:
+        die(OVER.format(ago=int(round((t - ends) / 60)), at=L.iso(ends)), 1)
+
+
+def lane_close(P, ex=None, fams=None):
+    """MODELO_V12 R-27: in the stages of the quality lane (3 and 4) the cycle tool closes the lane, writing it in the
+    lane's signal receipt, once the floor of v11 is met (DF_CYCLE_MIN_EXPERIMENTS, 8, experiments and
+    DF_CYCLE_MIN_FAMILIES, 3, families) and none of the last 3 experiments won above the threshold (kept with a gain
+    over 0.5), counted over every measurement of the stage's lane (all the cycle tool's places and the improvement
+    tool's gain receipts, _dflib.lane_stagnation, §11.52 g), or once the closing reserve before Stage ends is reached. Returns the reason, or None while it is open.
+    Elsewhere (stages 1 and 2, a copy with no repository) None. Never raises."""
+    try:
+        if not P.clock_repo or P.n is None or int(P.n) not in L.LANE_STAGES:
+            return None
+        sig = L.lane_signal(P.clock_repo, P.n)
+        if sig and sig.get("state") == "closed":
+            return sig.get("reason") or "closed"
+        # the stagnation is measured over every measurement of the stage's lane (§11.52 g): every place of the cycle
+        # tool and the improvement tool's gain receipts, not this place's notebook alone
+        reason = L.lane_stagnation(P.clock_repo, P.n)
+        if reason is None:
+            se, cut = L.stage_ends(P.clock_repo, P.n), L.lane_cut(P.clock_repo, P.n)
+            if se is not None and L.now() >= se - L.lane_reserve_s():
+                reason = f"the closing reserve: {int(L.lane_reserve_s() / 60)} min before Stage ends {L.iso(se)}"
+            elif cut is not None and L.now() >= cut:   # R-26, §11.38: the lane of stage 3 is cut after its PASS by the 3:4 rule
+                reason = (f"the 3:4 cut of stage 3's lane after its PASS at {L.iso(cut)} (stage 4 keeps its share and its floor of "
+                          f"{L.LANE_STAGE4_FLOOR} min)")
+        L.write_lane_signal(P.clock_repo, P.n, "closed" if reason else "active", reason)
+        return reason
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def lane_refusal(P):
+    """Once the lane is closed (R-27) no new reading: the improvements already measured go on through the gate."""
+    why = lane_close(P)
+    if why:
+        die(f"the quality lane of stage {P.n} is closed ({why}): no new reading; the improvements already measured go on "
+            f"through the improvement tool (dfimprove status {P.n})", 1)
+
+
+def summary_lines(P):
+    rows = notebook_rows(P)
+    ex = [r for r in rows if not r["start"]]
+    kept = [r for r in ex if r["decision"] == "kept"]
+    fams = sorted({r["family"] for r in ex if r["family"] != "-"})
+    best = max((r for r in kept if r["gain"] is not None), key=lambda r: r["gain"], default=None)
+    t = L.now()
+    since = f"{int(round(max(0, t - rows[0]['t']) / 60))} min since the lane's first reading" if rows else "the lane has no reading yet"
+    ends, what = phase_clock(P)
+    if ends is None:
+        left = "Stage ends not known"
+    elif ends >= t:
+        left = f"{int(round((ends - t) / 60))} min left before {what} ({L.iso(ends)})"
+    else:
+        left = f"{what} {'passed ' if what == 'Stage ends' else ''}{int(round((t - ends) / 60))} min ago ({L.iso(ends)})".replace("the phase ends ", "the phase ended ")
+    ne, nf = env_int("DF_CYCLE_MIN_EXPERIMENTS", 8), env_int("DF_CYCLE_MIN_FAMILIES", 3)
+    enough = len(ex) >= ne and len(fams) >= nf
+    out = [f"SUMMARY experiments {len(ex)} (kept {len(kept)}, dropped {len(ex) - len(kept)}) families {len(fams)}"
+           + (f" ({', '.join(fams)})" if fams else "") + " best gain "
+           + (f"{signed(best['gain'])} ({short(best['idea'], 80)})" if best else "none") + f" | {since} | {left}",
+           f"FLOOR {'met' if enough else 'not met'}: {len(ex)} of {ne} experiments, {len(fams)} of {nf} families"
+           + ("; the floor is not the end: the work ends when the queue is worked out (DONE) or by the clock (CLOSING); go on until one says so"
+              if ends is None or ends >= t else "; the lane's clock is over: hand over")]
+    close = env_int("DF_CYCLE_CLOSE_MIN", 8)
+    if ends is not None and rows and ends > rows[0]["t"]:      # a short phase closes in a sixth of its length, never under 3 min
+        close = min(close, max(3, int(round((ends - rows[0]["t"]) / 360))))
+    closing = ends is not None and ends >= t and (ends - t) / 60 <= close
+    if closing:
+        out[1] = out[1].split("; the floor is not the end")[0] + "; the lane is closing"
+        out.append(f"CLOSING hand over your last kept change now: no new change. {HAND} "
+                   f"({int(round((ends - t) / 60))} min of the lane left)")
+    if not closing and (ends is None or ends >= t) and work_done(P, len(ex), len(fams)):
+        out[1] = out[1].split("; the floor is not the end")[0] + "; the queue is worked out"
+        out.append("DONE the queue is worked out (every entry FIXED, REFUTED or PARKED, the floor met): hand over your last kept change "
+                   f"now, no new change. {HAND}. A new observation that "
+                   "names a loss not in the queue reopens the work: add it first (dfcycle queue --add)")
+    if ends is not None and t > ends:
+        out.append("OVER " + OVER.format(ago=int(round((t - ends) / 60)), at=L.iso(ends)))
+    lane = lane_close(P, ex, fams)
+    if lane:
+        out.append(f"LANE closed: {lane}. No new reading in stage {P.n}; the improvements already measured go on through the "
+                   f"improvement tool (dfimprove status {P.n})")
+    kept_now = load(P.path("kept.json")) or {}
+    if kept_now.get("limit_unverified"):
+        out.append("LIMIT unverified: " + ", ".join(kept_now["limit_unverified"]) + " failed on the product as kept and on the product base "
+                   "too (a busy machine, or a base at its edge), so no kept change has passed it. Run `dfcycle limit` with the machine "
+                   "quiet before you write the patch: a kept product that fails where the base passes is not ready, and the READY gate asks for a "
+                   "passing run of the limit tool on the revision whatever the base does")
+    if ex and ex[-1]["decision"] == "dropped" and not closing:
+        fam = ex[-1]["family"]
+        forms = [r for r in ex if r["family"] == fam]
+        if fam != "-" and len(forms) < 3 and not any(r["decision"] == "kept" for r in forms):
+            out.append(f"FAMILY {fam}: {len(forms)} form(s) tried, none kept. Before leaving it, try another form: PAIRED shows "
+                       "which cases lost, and the next form fixes what lost there (a form that gains on most cases is close)")
+        run = 0
+        for r in reversed(ex):
+            if r["decision"] != "dropped":
+                break
+            run += 1
+        if run >= 3:
+            pass
+        out.extend(queue_lines(P))
+        if run >= 3:
+            out.append(f"STUCK {run} dropped in a row: stop changing and observe again (dfcycle method, steps 1 and 2). The next "
+                       "reading needs a new observation: another step, another case, or the dropped change traced on the case it lost")
+    return out
+
+
+def work_done(P, experiments, families):
+    """The work of the stage's quality is done: the floor of experiments and families met, an observation, and a queue
+    with entries, none of them open."""
+    q = queue_state(P)
+    obs = len(load(P.path("observations.json")) or [])
+    return (experiments >= env_int("DF_CYCLE_MIN_EXPERIMENTS", 8) and families >= env_int("DF_CYCLE_MIN_FAMILIES", 3)
+            and obs >= 1 and q and all(e["state"] != "open" for e in q))
+
+
+# ---------------------------------------------------------------- observations
+def queue_state(P):
+    """The queue's entries in order, each with its forms, state (open, FIXED, REFUTED, PARKED) and whether a form was kept."""
+    q = load(P.path("queue.json")) or []
+    ex = [r for r in notebook_rows(P) if not r["start"]]
+    for e in q:
+        forms = [r for r in ex if re.search(r"\[seen E%d:" % e["id"], r["idea"])]
+        e["forms"] = len(forms); e["kept"] = any(r["decision"] == "kept" for r in forms)
+        e["last"] = forms[-1]["t"] if forms else 0
+        e["state"] = e.get("closed") or ("PARKED" if len(forms) >= 3 and all(r["decision"] == "dropped" for r in forms[-3:]) else "open")
+    return q
+
+
+def queue_lines(P):
+    out = []
+    for e in queue_state(P):
+        out.append(f"QUEUE E{e['id']} {e['state']}: {e['text']} ({e['forms']} form(s)" + (", one kept" if e["kept"] else "") + ")"
+                   + (" - kept, still open: an observation on the kept product shows whether what it names is gone (dfcycle queue --close "
+                      f"E{e['id']} --seen O<n>) or where the rest is lost (the next form)" if e["kept"] and e["state"] == "open" else ""))
+    return out
+
+
+def entry_gate(P, entry):
+    q = queue_state(P)
+    how = ("dfcycle queue --add 'TEXT' adds an entry: the ranked shortfalls of your diagnosis, in its order, "
+           "else the ones your observations name, largest value lost first (dfcycle method, step 3)")
+    if not q:
+        die("an experiment works an entry of the queue, and the queue is empty. " + how, 2)
+    m = re.match(r"^E(\d+)$", (entry or "").strip())
+    opened = [e for e in q if e["state"] == "open"]
+    if not opened:
+        die("every entry of the queue is FIXED, REFUTED or PARKED: observe again and add what it shows. " + how, 2)
+    top = opened[:2]
+    if not m or not any(e["id"] == int(m.group(1)) for e in top):
+        die("--entry names the entry this reading works, one of the two highest still open: "
+            + "; ".join(f"E{e['id']} {e['text']}" for e in top) + ". Another one waits until these are FIXED, REFUTED or PARKED "
+            "(dfcycle queue --close E<n> --seen O<n>; --add 'TEXT' --first puts a larger one on top)", 2)
+    return f"E{int(m.group(1))}"
+
+
+def do_queue(P, a):
+    q = load(P.path("queue.json")) or []
+    obs = load(P.path("observations.json")) or []
+    if a.add:
+        if len(a.add.split()) < 6:
+            die("--add states the shortfall and the value it loses (six words or more)", 2)
+        e = {"id": max([x["id"] for x in q], default=0) + 1, "text": clean(a.add, 200), "t": L.now()}
+        if a.first:
+            q.insert(0, e)
+        else:
+            q.append(e)
+        save(P.path("queue.json"), q)
+    elif a.close:
+        m = re.match(r"^E(\d+)$", a.close.strip()); mo = re.match(r"^\s*O(\d+)\b", a.seen or "")
+        st = {e["id"]: e for e in queue_state(P)}
+        if not m or int(m.group(1)) not in st:
+            die("--close names an entry of the queue (E1, E2, ...)", 2)
+        e = st[int(m.group(1))]
+        o = next((o for o in obs if mo and o["id"] == int(mo.group(1))), None)
+        if not o or o["t"] <= e["last"]:
+            die(f"closing E{e['id']} needs --seen O<n>: an observation registered after the entry's last reading, on the product as "
+                "kept, showing that what the entry names is no longer lost (FIXED) or never was (REFUTED)", 2)
+        for x in q:
+            if x["id"] == e["id"]:
+                x["closed"] = "FIXED" if e["kept"] else "REFUTED"; x["closed_by"] = f"O{o['id']}"
+        save(P.path("queue.json"), q)
+        with open(P.notebook, "a", encoding="utf-8") as f:
+            f.write(f"  queue E{e['id']} {'FIXED' if e['kept'] else 'REFUTED'} by O{o['id']} | {e['text']}\n")
+    print("STATUS ok queue")
+    for l in queue_lines(P) or ["QUEUE empty: dfcycle queue --add 'TEXT' (dfcycle method, step 3)"]:
+        print(l)
+
+
+def seen_gate(P, seen):
+    """The text for the notebook, or exit 2: an experiment names a registered observation; after three drops in
+    a row, after a kept change, or after three readings on the same observation it needs a new one."""
+    obs = load(P.path("observations.json")) or []
+    m = re.match(r"^\s*O(\d+)\b[:,.]?\s*(.*)$", seen or "", re.S)
+    how = ("dfcycle observe --at 'CASE, STEP' --trace FILE --better 'SOURCE: what it did there' --says 'where the product lost it' "
+           "registers one (a step you reproduced: dfcycle method, step 1)")
+    if not m or not any(o["id"] == int(m.group(1)) for o in obs):
+        die("an experiment starts from an observation: --seen 'O<number> ...' names a registered one"
+            + (f" (registered: {', '.join('O%d' % o['id'] for o in obs)})" if obs else " (none is registered yet)") + ". " + how, 2)
+    ex = [r for r in notebook_rows(P) if not r["start"]]
+    run = []
+    for r in reversed(ex):
+        if r["decision"] != "dropped":
+            break
+        run.append(r)
+    if len(run) >= 3 and not any(o["t"] > run[0]["t"] for o in obs):
+        die(f"{len(run)} readings dropped in a row since the last observation: the next reading needs a new one (another step, "
+            "another case, or the dropped change traced on the case it lost). " + how, 2)
+    kept = [r for r in ex if r["decision"] == "kept"]
+    if kept and not any(o["t"] > kept[-1]["t"] for o in obs):
+        die("a change was kept since the last observation: the costliest steps have moved, so the next reading needs an "
+            "observation made on the product as kept (dfcycle method, step 6). " + how, 2)
+    o = next(o for o in obs if o["id"] == int(m.group(1)))
+    used = sum(1 for r in ex if re.search(r"\[seen (?:E\d+: )?O%d\b" % o["id"], r.get("idea", "")))
+    if used >= 3:
+        die(f"O{o['id']} already carried {used} readings: a fourth change needs a new observation (another step, another case, "
+            "or the last change traced where it lost). " + how, 2)
+    return f"O{o['id']} {o['at']}: {o['says']}" + (f"; {m.group(2).strip()}" if m.group(2).strip() else "")
+
+
+def do_observe(P, a):
+    over_refusal(P)
+    if not a.at or not a.trace or not a.says or not a.better:
+        die("observe needs --at 'CASE, STEP', --trace FILE, --better 'SOURCE: what the better plan did at that step' and "
+            "--says 'the point of the product's decision where that was lost'", 2)
+    try:
+        text = open(a.trace, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        die(f"trace file not read: {e}", 2)
+    lines = [l for l in text.splitlines() if l.strip()]
+    if len(lines) < 10:
+        die(f"the trace has {len(lines)} line(s): print the decision at that step as the code made it (the candidates and their "
+            "values, what was chosen, what became of each choice and why) next to the better answer", 2)
+    if len(a.better.split()) < 8:
+        die("--better names the better plan (the reference, the base mode, another play) and what it did at that step that the "
+            "product did not (eight words or more)", 2)
+    if len(a.says.split()) < 8:
+        die("--says states at which point of its own decision the product lost what the better plan did: never a candidate, "
+            "valued low, chosen and not carried out, carried out without effect (eight words or more)", 2)
+    obs = load(P.path("observations.json")) or []
+    k = len(obs) + 1
+    with open(P.path(f"observation-{k}.txt"), "w", encoding="utf-8") as f:
+        f.write(text)
+    obs.append({"id": k, "t": L.now(), "at": clean(a.at, 80), "says": clean(a.says, 240), "better": clean(a.better, 240), "trace": os.path.realpath(a.trace),
+                "lines": len(lines)})
+    save(P.path("observations.json"), obs)
+    os.makedirs(os.path.dirname(P.notebook), exist_ok=True)
+    with open(P.notebook, "a", encoding="utf-8") as f:
+        f.write(f"  observation O{k} {L.iso(L.now())} | {clean(a.at, 80)} | better: {clean(a.better, 240)} | lost: {clean(a.says, 240)} | trace {len(lines)} lines\n")
+    print(f"OBSERVATION O{k} registered: {clean(a.at, 80)} | {clean(a.says, 240)}")
+    print(f"NEXT name the shortfall it shows (dfcycle method, step 2), make one change, then dfcycle read --seen 'O{k} ...'")
+
+
+# ---------------------------------------------------------------- actions
+def do_read(P, a):
+    cfg = P.cfg
+    over_refusal(P)
+    if a.on != "tuning":
+        lane_refusal(P)
+    if not cfg.get("cmd") or not cfg.get("cases"):
+        die("the first reading needs --cmd and --cases (kept afterwards)", 2)
+    if not cfg.get("base_env"):
+        die("no base mode: --base-env K=V selects it (the base comes from the product, as in the quality tool)", 2)
+    if sorted(cfg.get("base_env")) == sorted(cfg.get("default_env") or []):
+        die("no base mode: base and default have the same environment", 2)
+    cfg.setdefault("direction", "max")
+    cases = Q.case_files(cfg["cases"])
+    if not cases:
+        die(f"no case files match {cfg['cases']}", 2)
+    tuning = a.on == "tuning"
+    if cfg.get("tuning"):
+        tfiles = Q.case_files(cfg["tuning"])
+        th = {Q.sha(t): t for t in tfiles}
+        same = [f"{c} = {th[Q.sha(c)]}" for c in cases if Q.sha(c) in th]
+        if same:
+            die("validation cases coincide with tuning cases: a change is decided on cases it was not tuned on", 2, overlap=same)
+        if tuning:
+            cases = tfiles
+    if tuning and not cfg.get("tuning"):
+        die("--on tuning needs --tuning DIR_OR_GLOB (kept afterwards)", 2)
+    if not cases:
+        die(f"no tuning case files match {cfg['tuning']}", 2)
+    jobs = max(1, cfg.get("jobs") or max(1, (os.cpu_count() or 2) // 2))
+    if not tuning and load(P.path("kept.json")) and os.environ.get("DF_CYCLE_SEEN", "") != "off":
+        en = entry_gate(P, a.entry)
+        a.seen = en + ": " + seen_gate(P, a.seen)
+    old = None if tuning else load(P.path("pending.json"))
+    if old:                                   # a reading nobody decided: it was not kept
+        note(P, old, "dropped", "undecided" + (f"; {old['last_guard']}" if old.get("last_guard") else ""))
+        os.remove(P.path("pending.json"))
+    t0 = time.time()
+    key, base_src = base_snapshot(P, a)
+    store_path = P.path(f"base-{key}.json")
+    store = load(store_path) or {}
+    shas = {c: Q.sha(c) for c in cases}
+    tmp = tempfile.mkdtemp(prefix="dfcycle-")
+    server, why_not_host = server_for(cfg, P.folder, tmp, jobs)
+    need = [c for c in cases if base_id(cfg, shas[c]) not in store]
+    try:
+        with cf.ThreadPoolExecutor(jobs) as ex:
+            order = sorted(cases, key=lambda c: -(store.get(base_id(cfg, shas[c])) or {}).get("seconds", 1e9))
+            fb = {c: ex.submit(play, server, cfg, base_src, c, "base") for c in order if c in need}
+            fd = {c: ex.submit(play, server, cfg, P.folder, c, "default") for c in order}
+            rows = []
+            for c in cases:
+                if c in fb:
+                    b = fb[c].result()
+                    if b["valid"] and b["value"] is not None:   # only a good base value is worth keeping
+                        store[base_id(cfg, shas[c])] = b
+                        save(store_path, store)
+                else:
+                    b = store[base_id(cfg, shas[c])]
+                rows.append({"case": c, "name": os.path.basename(c), "base": b, "default": fd[c].result()})
+    finally:
+        server.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    mean, kind = figure(rows, cfg["direction"])
+    kept = load(P.path("tuning-ref.json" if tuning else "kept.json"))
+    before = kept["mean"] if kept and kept.get("kind") == kind else None
+    wall = time.time() - t0
+    lats = [r["default"]["max_latency_s"] for r in rows if r["default"].get("max_latency_s") is not None]
+    valid = sum(1 for r in rows if r["default"]["valid"] and r["base"]["valid"])
+    r = {"at": L.iso(L.now()), "idea": a.idea or ("start" if not kept else "-"), "seen": a.seen, "family": a.family or "-", "mean": mean, "kind": kind,
+         "direction": cfg["direction"], "before": before, "wall_s": round(wall, 1), "tree": tree_hash(P.folder),
+         "valid": valid == len(rows), "base_key": key, "slowest": max(lats) if lats else None,
+         "cases": {x["name"]: {"score": x.get("score"), "value": x["default"].get("value"), "base": x["base"].get("value"),
+                               "valid": bool(x["default"]["valid"] and x["base"]["valid"]), "sha256": shas[x["case"]],
+                               "seconds": x["default"].get("seconds")} for x in rows}}
+    r["paired"] = paired(r, kept) if before is not None else None
+    r["set"] = "tuning" if tuning else "validation"
+    if not tuning:
+        save(P.path("pending.json"), r)
+    g = gain(mean, before, kind, cfg["direction"])
+    per = " ".join(f"{os.path.splitext(x['name'])[0]} {num(x.get('score'), kind)}" + ("" if x["default"]["valid"] else "!") for x in rows)
+    print(f"READING {'mean' if kind == 'score' else 'mean value'} {num(mean, kind)} (kept {num(before, kind)}, delta {signed(g, kind)}) | {per} "
+          f"| valid {valid}/{len(rows)} | slowest {num(r['slowest'], 'value')} s | {wall:.0f} s")
+    print(f"SERVED {server.kind}" + (f" ({why_not_host})" if why_not_host else "") + f" jobs {jobs} base {key} "
+          + (f"measured for {len(need)} case(s) and kept" if need else "from disk") + f" load {os.getloadavg()[0]:.1f}")
+    for x in rows:
+        for mode in ("base", "default"):
+            if not x[mode]["valid"]:
+                print(f"INVALID case {x['name']} in {mode}: {short(x[mode].get('reason'), 200)}")
+        lat = x["default"].get("max_latency_s")
+        if cfg.get("limit") is not None and lat is not None and lat > cfg["limit"]:
+            print(f"NOTE case {x['name']}: max_latency_s {lat:g} above {cfg['limit']:g} in a reading (not judged here: the guard judges the limits)")
+    pr = r["paired"]
+    unit = "" if kind == "score" else " %"
+    if pr:
+        names = sorted(pr["per"], key=lambda k: pr["per"][k])
+        print(f"PAIRED mean {signed(pr['mean'])}{unit} se {'-' if pr['se'] is None else '%.2f' % pr['se']} over {pr['n']} case(s) | "
+              f"better {pr['better']} worse {pr['worse']} same {pr['n'] - pr['better'] - pr['worse']} | "
+              + " ".join(f"{os.path.splitext(k)[0]} {signed(pr['per'][k])}" for k in names)
+              + f" | worst weighted drop {pr['worst_drop']:.2f} ({os.path.splitext(pr['worst'])[0]}, tolerance {case_tolerance(cfg):g})")
+        if pr["se"] is not None and abs(pr["mean"]) <= 2 * pr["se"]:
+            print(f"NOTE the mean gain {signed(pr['mean'])}{unit} is inside twice its standard error ({pr['se']:.2f}) over {pr['n']} case(s): "
+                  "these cases do not tell it from noise")
+    tl = target_line(cfg, rows)
+    if tl:
+        print(tl)
+    want = env_int("DF_CYCLE_MIN_CASES", 6)
+    if len(rows) < want:
+        print(f"WARN {len(rows)} {r['set']} case(s), fewer than {want}: a set this small shows only large gains"
+              + ("" if tuning else "; decide on more cases of the default size when the gain claimed is small"))
+    if tuning:
+        k2 = load(P.path("kept.json"))
+        if not kept or (k2 and k2.get("tree") == r["tree"]):
+            save(P.path("tuning-ref.json"), r)
+            print("REFERENCE this tuning reading is the one later tuning readings are compared with (the folder is as kept, or it is the first)")
+        print("NEXT tuning readings decide nothing: read the validation cases (dfcycle read) to keep or drop")
+        sys.exit(0 if r["valid"] else 1)
+    ok, text = rule(r, cfg)
+    print(f"RULE {'keep' if ok else 'drop'}: {text}" + (" (the guard decides next)" if ok else ""))
+    if a.auto:
+        if ok:
+            return do_keep(P, a)
+        return do_drop(P, a, "rule: " + text)
+    print("NEXT dfcycle keep (the rule, then the guard) or dfcycle drop" + (f" --folder {P.folder}" if not P.repo else f" {P.n}"))
+    for l in summary_lines(P):
+        print(l)
+    sys.exit(0 if r["valid"] else 1)
+
+
+def guard_lines(P):
+    """([(kind, name, command)], [problems])."""
+    try:
+        text = open(P.guard, encoding="utf-8").read()
+    except OSError:
+        return [], [f"no guard file {P.guard}: one line per check, `limit NAME: COMMAND` and `tests NAME: COMMAND`"]
+    rows, bad = [], []
+    for l in text.splitlines():
+        if not l.strip() or l.strip().startswith("#"):
+            continue
+        m = re.match(r"^\s*(limit|tests)\s+([^:]+?)\s*:\s*(\S.*?)\s*$", l)
+        if m:
+            rows.append(m.groups())
+        else:
+            bad.append(f"guard line not understood: {short(l, 80)}")
+    for kind in ("limit", "tests"):
+        if not any(r[0] == kind for r in rows):
+            bad.append(f"the guard file has no `{kind}` line"
+                       + (" (a stage with no stated limit says so: `limit none: true`)" if kind == "limit" else ""))
+    return rows, bad
+
+
+def do_guard(P, a):
+    rows, bad = guard_lines(P)
+    print(f"STATUS {'fail' if bad else 'ok'} guard {P.guard} lines {len(rows)}")
+    for k, n, c in rows:
+        print(f"GUARD {k} {n}: {c}")
+    for b in bad:
+        print(f"FAILED {b}")
+    sys.exit(1 if bad else 0)
+
+
+def run_lines(P, rows, folder, tmp, serve_as):
+    """Run guard lines against a folder: [(kind, name, rc, tail, seconds, tries)], or a serving failure as one row."""
+    cfg, res = P.cfg, []
+    server = url = handle = None
+    try:
+        if any("{url}" in c for _k, _n, c in rows):
+            server, _why = server_for(cfg, folder, tmp, 1, want=serve_as)
+            try:
+                url, handle = server.start(folder, env_pairs(cfg.get("default_env")))
+            except RuntimeError as e:
+                return [("serving", "the product", 1, short(str(e), 120), 0, 1)]
+        for kind, name, c in rows:
+            cmd = c.replace("{folder}", shlex.quote(folder))
+            if url:
+                cmd = cmd.replace("{url}", shlex.quote(url))
+            t0 = time.time()
+            # One take of the machine lock per line (D1): every line is written by a seat, so it is a class-3 take of
+            # at most DF_LOCK_TAKE_MAX, test and limit lines alike (MODELO_V12 §11.45, N7); a line cut at its end is
+            # "cut", not measured.
+            full, cut_at = take(["sh", "-c", cmd], 3, f"cycle-keep {kind} {name}", cfg.get("max") or 600)
+            for tries in range(1, (env_int("DF_CYCLE_LIMIT_TRIES", 1) if kind == "limit" else 1) + 1):
+                try:
+                    p = subprocess.run(full, capture_output=True, text=True, timeout=(cfg.get("max") or 600) + 30,
+                                       cwd=P.repo or os.path.dirname(P.folder), pass_fds=L.KIT.fds(full))
+                    rc, text = p.returncode, (p.stdout + "\n" + p.stderr).strip()
+                except subprocess.TimeoutExpired:
+                    rc, text = "timeout", ""
+                if rc == 124 and cut_at is not None:
+                    rc, text = "cut", f"cut at the end of its take ({cut_at:g} s): not measured"
+                if rc == 0:
+                    break
+            res.append((kind, name, rc, short(text.splitlines()[-1] if text else "", 120), time.time() - t0, tries))
+        return res
+    finally:
+        if handle:
+            server.stop(handle)
+        if server:
+            server.close()
+
+
+def say_line(row, where=""):
+    kind, name, rc, tail, secs, tries = row
+    print(f"GUARD {'ok' if rc == 0 else 'fail'} {kind} {name}{where}" + ("" if rc == 0 else f" rc={rc}: {tail}")
+          + (f" (try {tries})" if tries > 1 else "") + f" {secs:.0f} s")
+
+
+def limits(P, rows, tmp, serve_as, base_key):
+    """Limit lines on the folder; each one that fails is run on the product-base snapshot too, so that a limit the
+    change breaks is told from one that failed before it. ([names broken by the change], [names failing before])."""
+    broke, before = [], []
+    rows = [x for x in rows if x[0] == "limit"]
+    for row in run_lines(P, rows, P.folder, tmp, serve_as) if rows else []:
+        say_line(row)
+        if row[2] == 0:
+            continue
+        if row[2] in (3, "cut"):   # the limit tool could not judge it (other work on the machine): no verdict on the change
+            print(f"GUARD limit {row[1]}: not judged, the machine was busy; not held against the change, and no kept change has passed it")
+            before.append(row[1]); continue
+        src = P.path(f"base-src/{base_key}")
+        line = [x for x in rows if x[1] == row[1]]
+        if row[0] != "limit" or not line or not os.path.isdir(src):
+            broke.append(row[1]); continue
+        b = run_lines(P, line, src, tmp, serve_as)[0]
+        say_line(b, " on the product base")
+        if b[2] == 0:
+            print(f"GUARD limit {row[1]}: the product base passes it and the folder does not: the change breaks it, or the machine was busy")
+            broke.append(row[1])
+        else:
+            print(f"GUARD limit {row[1]}: the product base fails it too: failing before this change (or the machine is busy); not held against it")
+            before.append(row[1])
+    return broke, before
+
+
+def do_limit(P, a):
+    """The limit lines alone, on the folder as it is: no reading is decided."""
+    rows, bad = guard_lines(P)
+    if not any(r[0] == "limit" for r in rows):
+        die("the guard file has no `limit` line", 2, failed_guard=bad)
+    tmp = tempfile.mkdtemp(prefix="dfcycle-")   # each limit line is its own class-1 take (run_lines)
+    try:
+        broke, before = limits(P, rows, tmp, P.cfg.get("guard_serve") or "container", P.cfg.get("base_key"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    kept = load(P.path("kept.json"))
+    if kept and not load(P.path("pending.json")) and tree_hash(P.folder) == kept.get("tree"):
+        if not broke and not before and kept.get("limit_unverified"):
+            was = kept.pop("limit_unverified"); save(P.path("kept.json"), kept)
+            with open(P.notebook, "a", encoding="utf-8") as f:
+                f.write(f"  limit verified {L.iso(L.now())}: {', '.join(was)} passes on the product as kept\n")
+            print("LIMIT verified: the product as kept passes every limit line (written to the notebook)")
+        elif broke:
+            kept["limit_unverified"] = sorted(set(kept.get("limit_unverified") or []) | set(broke)); save(P.path("kept.json"), kept)
+            print("LIMIT broken by a kept change: the product base passes and the product as kept does not. Take kept changes out, "
+                  "newest first, reading each time, until `dfcycle limit` passes; the product is not ready before that")
+    print(f"STATUS {'fail' if broke else 'ok'} limit lines: {len([r for r in rows if r[0] == 'limit']) - len(broke) - len(before)} pass"
+          + (f"; broken against the product base: {', '.join(broke)}" if broke else "")
+          + (f"; failing on the product base too: {', '.join(before)}" if before else ""))
+    sys.exit(1 if broke else 0)
+
+
+def do_keep(P, a):
+    r = load(P.path("pending.json"))
+    if not r:
+        die("no reading waits for a decision: dfcycle read first", 1)
+    cfg = P.cfg
+    ok, text = rule(r, cfg)
+    if not ok:                                  # the arithmetic rule decides before anything is measured
+        return do_drop(P, a, "rule: " + text, code=1)
+    if guard_lines(P)[1]:
+        die("the guard cannot run; the reading still waits", 2, failed_guard=guard_lines(P)[1])
+    # The guard measures one line at a time, each line its own take of the machine lock (run_lines; D1): never one
+    # take for the whole keep.
+    fails, broke, before, cut = [], [], [], []
+    passed = set(r.get("passed") or [])       # what an earlier keep of this same reading already passed
+    if not r.get("valid"):
+        fails.append("reading: a case was invalid")
+    if r.get("mean") is None:
+        fails.append("reading: no mean")
+    if tree_hash(P.folder) != r.get("tree"):
+        fails.append("reading: the folder changed since the reading (read again)")
+    rows, _bad = guard_lines(P)
+    tmp = tempfile.mkdtemp(prefix="dfcycle-")
+    serve_as = cfg.get("guard_serve") or "container"
+    try:
+        if not fails and "base mode" not in passed:
+            # The base mode of the folder being kept, on the cheapest case, against the kept base value.
+            store = load(P.path(f"base-{r.get('base_key')}.json")) or {}
+            cases = {os.path.basename(c): c for c in Q.case_files(cfg["cases"])}
+            known = [(store[base_id(cfg, v["sha256"])].get("seconds", 0), n) for n, v in r["cases"].items()
+                     if base_id(cfg, v["sha256"]) in store and n in cases and Q.sha(cases[n]) == v["sha256"]]
+            if known:
+                _s, n = min(known)
+                host, _why = server_for(cfg, P.folder, tmp, 1)
+                t0 = time.time()
+                try:
+                    b = play(host, cfg, P.folder, cases[n], "base")
+                finally:
+                    host.close()
+                was = store[base_id(cfg, r["cases"][n]["sha256"])]["value"]
+                same = b["valid"] and b["value"] == was
+                print(f"GUARD {'ok' if same else 'fail'} base mode on {n}: {num(b.get('value'), 'value')} (kept base {num(was, 'value')}) {time.time() - t0:.0f} s")
+                if same:
+                    passed.add("base mode")
+                else:
+                    fails.append(f"base mode: {n} gives {num(b.get('value'), 'value')}, the kept base value is {num(was, 'value')}"
+                                 + (f" ({short(b.get('reason'), 80)})" if not b["valid"] else "") + " (read --rebase)")
+        if not fails:
+            todo = [x for x in rows if x[0] == "tests" and "tests " + x[1] not in passed]
+            for row in run_lines(P, todo, P.folder, tmp, serve_as) if todo else []:
+                say_line(row)
+                if row[2] == 0:
+                    passed.add("tests " + row[1])
+                elif row[2] == "cut":
+                    cut.append(row[1])
+                else:
+                    fails.append(f"{row[0]} {row[1]}")
+        if not fails and cut:   # a test line cut at the end of its take is not measured: the reading waits
+            r["passed"] = sorted(passed)
+            r["last_guard"] = "guard: tests " + ", ".join(cut) + " cut at the end of the take"
+            save(P.path("pending.json"), r)
+            print(f"STATUS fail not kept yet: tests {', '.join(cut)} cut at the end of its take (DF_LOCK_TAKE_MAX): not measured; "
+                  "the reading still waits")
+            print("NEXT split the guard's test line into lines that each run within a minute, then dfcycle keep again "
+                  "(what passed is not run again); or dfcycle drop")
+            for l in summary_lines(P):
+                print(l)
+            sys.exit(1)
+        if not fails:
+            broke, before = limits(P, rows, tmp, serve_as, r.get("base_key"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    marks = "".join(f"; limit {n} failing on the product base too" for n in before)
+    if fails:
+        os.remove(P.path("pending.json"))
+        print(f"STATUS fail not kept: {'; '.join(short(f, 120) for f in fails)}")
+        note(P, r, "dropped", "guard: " + "; ".join(fails))
+        print("NEXT take the change out of the folder, or mend it and read again")
+        for l in summary_lines(P):
+            print(l)
+        sys.exit(1)
+    if broke:                                   # a limit alone: the reading waits, the limit can be measured again
+        r["passed"] = sorted(passed)
+        r["last_guard"] = "guard: limit " + ", ".join(broke) + " failed, the product base passed"
+        save(P.path("pending.json"), r)
+        print(f"STATUS fail not kept yet: limit {', '.join(broke)}; the reading still waits")
+        print("NEXT dfcycle limit (the limit lines alone) when the machine is quieter, then dfcycle keep again (what passed is not "
+              "run again); or dfcycle drop")
+        for l in summary_lines(P):
+            print(l)
+        sys.exit(1)
+    os.remove(P.path("pending.json"))
+    for k in ("passed", "last_guard"):
+        r.pop(k, None)
+    if before:                                  # the limit failed on the folder and on the base: nothing verified it
+        r["limit_unverified"] = sorted(before)
+    save(P.path("kept.json"), r)
+    g = gain(r["mean"], r.get("before"), r["kind"], r["direction"])
+    print(f"STATUS ok kept mean {num(r['mean'], r['kind'])}" + (f" (was {num(r['before'], r['kind'])}, {signed(g, r['kind'])})" if g is not None else " (the starting point)"))
+    note(P, r, "kept", "rule: " + text + "; guard ok" + marks)
+    for l in summary_lines(P):
+        print(l)
+    print("NEXT dfcycle method (read it now); the first change needs a registered observation (dfcycle observe)" if g is None else
+          "NEXT observe again on the product as kept before the next change (dfcycle method, step 6): is what the entry names still lost there? Gone: dfcycle queue --close E<n> --seen O<n>. Part of it left: the next form. Something larger on top: dfcycle queue --add 'TEXT' --first")
+    sys.exit(0)
+
+
+def do_drop(P, a, why=None, code=0):
+    r = load(P.path("pending.json"))
+    if not r:
+        die("no reading waits for a decision: dfcycle read first", 1)
+    os.remove(P.path("pending.json"))
+    kept = load(P.path("kept.json"))
+    print(f"STATUS ok dropped mean {num(r['mean'], r['kind'])}; the kept reading stays {num(kept['mean'], kept['kind']) if kept else '-'}")
+    note(P, r, "dropped", why or a.why or r.get("last_guard") or "seat")
+    print("NEXT take the change out of the folder before the next one")
+    for l in summary_lines(P):
+        print(l)
+    sys.exit(code)
+
+
+def main():
+    a = parse_args()
+    if a.action in ("read", "keep", "limit", "guard"):
+        L.operator_guard("dfcycle")   # the lock and the measure are the operator's (MODELO_V12 §11.44)
+    if a.action == "method" and os.environ.get("DF_SIMULATOR_USE", "").strip().lower() == "off":
+        print("NOTE this run does not use the package's measuring tool (DF_SIMULATOR_USE=off). The method is the same; the case\n"
+              "command of every reading (--cmd) is then a model of the measure built from the specification by the seat that\n"
+              "owns the measure, with cases of its own. A reading says how a change moves that model, not the official figure:\n"
+              "keep the model's rules checked against the specification's worked examples, and treat a small gain as none.\n")
+    if a.action == "method":
+        clock = []
+        print("\n".join(clock + [METHOD])); return
+    P = Place(a)
+    if a.action == "read":
+        TAKES["read"] = bool(a.lock)   # --lock: one class-3 take per case, never one take for the whole reading
+        do_read(P, a)
+    elif a.action == "keep":
+        do_keep(P, a)
+    elif a.action == "drop":
+        do_drop(P, a)
+    elif a.action == "observe":
+        do_observe(P, a)
+    elif a.action == "queue":
+        do_queue(P, a)
+    elif a.action == "guard":
+        do_guard(P, a)
+    elif a.action == "limit":
+        do_limit(P, a)
+    else:
+        print(f"STATUS ok notebook {P.notebook}")
+        for l in summary_lines(P):
+            print(l)
+
+
+if __name__ == "__main__":
+    main()

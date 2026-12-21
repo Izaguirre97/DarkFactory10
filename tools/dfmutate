@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""dfmutate --url BASE --export REQ.json --import REQ.json [--state REQ.json] [--setup FILE.jsonl] [--max 200]
+Own artifacts: a genuine artifact from the service, changed one field at a time, is refused and
+leaves the state as it was.
+  --export  request that returns the genuine artifact (JSON).
+  --import  request that takes an artifact; its body is replaced by each mutated artifact.
+  --state   request that reads the state; compared before and after each import (default: --export).
+  --setup   requests sent first, to build the state the artifact carries.
+Mutations, one field each, recursive: numbers +1 and -1, strings changed and emptied, booleans
+flipped, keys removed, list items removed, and each value replaced by one of another type.
+Over --max, fields are covered in turn (every field once before any field twice).
+After an import that is accepted, the genuine artifact is imported again.
+Requests: {"method","path","headers"?,"body"?,"unique_header"?}."""
+import argparse, copy, json, os, re, sys, uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import out, die, load_json, load_jsonl, call, is2xx, short, under_lock
+
+SHOW = 60  # findings listed one per line; the rest are counted
+
+
+def send(base, req, body=None):
+    req = dict(req)
+    if body is not None:
+        req["body"] = body
+    hdr = {req["unique_header"]: uuid.uuid4().hex} if req.get("unique_header") else {}
+    return call(base, req, 30.0, hdr)
+
+
+def key_path(path, k):
+    return f"{path}.{k}" if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", k) else f"{path}[{json.dumps(k)}]"
+
+
+def mutations(value, path="$"):
+    """Yields (path, description, setter) where setter(doc) applies one change to a copy."""
+    def at(doc, steps):
+        for s in steps:
+            doc = doc[s]
+        return doc
+
+    def walk(v, path, steps):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                p = key_path(path, k)
+                yield p, "key removed", (lambda d, st=steps, k=k: at(d, st).pop(k))
+                yield from walk(x, p, steps + [k])
+        elif isinstance(v, list):
+            if v:
+                yield f"{path}[0]", "item removed", (lambda d, st=steps: at(d, st).pop(0))
+            for i, x in enumerate(v):
+                yield from walk(x, f"{path}[{i}]", steps + [i])
+        if not steps:
+            return
+        parent, last = steps[:-1], steps[-1]
+
+        def put(new, desc):
+            return path, desc, (lambda d, st=parent, l=last, n=new: at(d, st).__setitem__(l, n))
+        if isinstance(v, bool):
+            yield put(not v, f"{v} -> {not v}")
+            yield put(int(v), f"{v} -> {int(v)} (type)")
+        elif isinstance(v, (int, float)):
+            yield put(v + 1, f"{v} -> {v + 1}")
+            yield put(v - 1, f"{v} -> {v - 1}")
+            yield put(str(v), f"{v} -> string (type)")
+        elif isinstance(v, str):
+            yield put(v + "x", f"{short(json.dumps(v), 40)} -> +x")
+            if v:
+                yield put("", f"{short(json.dumps(v), 40)} -> empty")
+            yield put(0, f"{short(json.dumps(v), 40)} -> 0 (type)")
+        elif v is None:
+            yield put(0, "null -> 0 (type)")
+            yield put("x", "null -> string (type)")
+        elif isinstance(v, (dict, list)):
+            yield put(None, f"{'object' if isinstance(v, dict) else 'list'} -> null (type)")
+    yield from walk(value, path, [])
+
+
+def spread(muts, limit):
+    """Round-robin over field shapes (list indexes folded), keeping traversal order within each."""
+    groups, order = {}, []
+    for m in muts:
+        g = re.sub(r"\[\d+\]", "[*]", m[0]) + " " + re.sub(r"[^a-z ()]", "", m[1].split("->")[-1])
+        if g not in groups:
+            groups[g] = []; order.append(g)
+        groups[g].append(m)
+    picked, depth = [], 0
+    while len(picked) < limit and any(len(groups[g]) > depth for g in order):
+        for g in order:
+            if depth < len(groups[g]) and len(picked) < limit:
+                picked.append(groups[g][depth])
+        depth += 1
+    return picked
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("-h", "--help", action="store_true"); p.add_argument("--url")
+    p.add_argument("--export"); p.add_argument("--import", dest="imp"); p.add_argument("--state")
+    p.add_argument("--setup"); p.add_argument("--max", type=int, default=200)
+    a = p.parse_args()
+    if a.help or not (a.url and a.export and a.imp):
+        print(__doc__); sys.exit(2)
+    under_lock(__file__)   # a piece of the verifier's judgement: class 1 for the verifier, 3 for another seat (MODELO_V12 §11.32, §11.49)
+    exp, imp = load_json(a.export, "export request"), load_json(a.imp, "import request")
+    st = load_json(a.state, "state request") if a.state else exp
+    for req in (load_jsonl(a.setup) if a.setup else []):
+        r = send(a.url, req)
+        if not is2xx(r[0]):
+            die(f"setup {req.get('method', 'GET')} {req['path']} answered {r[0]} {short(r[1])}")
+    r = send(a.url, exp)
+    if not is2xx(r[0]) or r[2] is None:
+        die(f"export answered {r[0]} {short(r[1])}: no JSON artifact")
+    genuine = r[2]
+
+    def state():
+        s = send(a.url, st)
+        return (s[0], s[2] if s[2] is not None else s[1])
+
+    s0 = state()
+    g = send(a.url, imp, genuine)
+    if not is2xx(g[0]):
+        die(f"the genuine artifact itself is refused: {g[0]} {short(g[1])}")
+    if state() != s0:
+        die("importing the genuine artifact changes the state read: the comparison would mean nothing")
+    allm = list(mutations(genuine))
+    chosen = spread(allm, a.max)
+    accepted, changed, restore_err = [], [], []
+    for path, desc, setter in chosen:
+        doc = copy.deepcopy(genuine)
+        setter(doc)
+        r = send(a.url, imp, doc)
+        after = state()
+        if is2xx(r[0]):
+            accepted.append(f"{path} ({desc}) accepted with {r[0]}"
+                            + ("; state changed" if after != s0 else ""))
+        elif after != s0:
+            changed.append(f"{path} ({desc}) refused with {r[0]} but the state changed")
+        if is2xx(r[0]) or after != s0:
+            send(a.url, imp, genuine)
+            if state() != s0:
+                restore_err.append(f"after {path} ({desc}) the genuine artifact did not restore the state")
+                break
+    findings = accepted + changed + restore_err
+    result = [f"mutations generated {len(allm)}, sent {len(chosen)}, refused {len(chosen) - len(accepted)}, "
+              f"accepted {len(accepted)}, refused but state changed {len(changed)}"]
+    shown = findings[:SHOW]
+    if len(findings) > SHOW:
+        shown.append(f"{len(findings) - SHOW} more findings not listed")
+    out("fail" if findings else "ok", result=result, failed=shown or None)
+    sys.exit(1 if findings else 0)
+
+
+main()

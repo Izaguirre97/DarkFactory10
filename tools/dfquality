@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""dfquality --cmd 'SIM {url} {case}' --cases DIR_OR_GLOB [--tuning DIR_OR_GLOB] [--direction max|min]
+          [--limit SECONDS] [--max 600] [--json FILE] [--rev REV]
+          [--tolerance T] [--clamp] [--min-score S] [--against REV [--score-tolerance P] [--require-gain]]
+          [--base-ref 'CMD {case}' [--base-tolerance T]]
+          (--base-url U --default-url U | --folder STAGE_DIR --base-env K=V [--default-env K=V])
+dfquality --rule single [--target V] --cmd ... --cases ... (--url U | --folder STAGE_DIR [--env K=V])
+Measure a quality metric and apply an arithmetic rule.
+  --rule two    (default) two modes of the product, baseline and default. ACCEPTABLE only if every case is
+                valid in both modes, no case is worse in default than in base, the default mean is strictly
+                better than the base mean, and no latency of the default mode exceeds the limit.
+  --rule single one behaviour: a table per case and the mean. No verdict (MEASURED) unless --target V is
+                given; then ACCEPTABLE only if every case is valid, the mean reaches V (direction max: at
+                least V; min: at most V) and no latency exceeds the limit.
+  --cmd       black-box command; {url} is the service URL of the mode, {case} the case file path.
+              It also gets DF_QUALITY_MODE=base|default. Its last non-empty stdout line is a number or a
+              JSON object {"value": N, "valid": true|false, "max_latency_s": S, "bound": B}.
+              "bound" is optional: the best value the instrument states as reachable for that case.
+  SCORE       printed per case when the command gives "bound" (rule two): 100 times the share of the gap
+              between base and bound that default recovers, cut to 0..100. Default no better than base is 0;
+              default at the bound is 100; an invalid default case, or one without a value, is 0. A case whose
+              base is already at the bound has no gap to recover: it is shown as "no gap" and left out of the
+              mean, unless default is worse than base there (then 0, and it counts). SCORE mean is the mean
+              over all cases. With a bound two more things make the run NOT ACCEPTABLE: a bound in some cases
+              but not in all, and a bound that is worse than base or differs between the two modes.
+  --clamp         judge as a scorer that cuts a case at zero does (needs "bound" in every case): a case where
+                  default is under base scores 0 and is listed, but does not fail the run, and the rule on the
+                  means becomes "SCORE mean above 0" in place of "default mean better than base mean".
+  --min-score S   ACCEPTABLE also needs SCORE mean of at least S (needs "bound" in every case).
+  --tolerance T   in units of the value (default 0), rule two: in the comparisons per case (with base, and
+                  with --against) a difference of at most T is not "worse". The mean rule does not change,
+                  and a case under base still scores 0.
+  --against REV   also compare with the receipt of commit REV, which must be an ACCEPTABLE run of rule two
+                  with the same direction, and not the revision being measured: over the cases both runs
+                  share (same file content), none may be worse than there by more than T, and their score
+                  mean may not drop by more than --score-tolerance P (points, default DF_QUALITY_SCORE_TOLERANCE, 1: the
+                  repeat noise of a score mean; 0 compares exactly). It also prints
+                  GAIN yes|no: a gain is reported only when, over those shared cases, the score mean (the default
+                  mean without bounds) beats the one at REV by more than P; never from cases REV did not measure.
+  --require-gain  with --against: NOT ACCEPTABLE unless GAIN yes (the quality ratchet between READYs).
+  --base-ref CMD  reference baseline: CMD ({case} is the case file) prints, as its last line, the baseline value
+                  of the case as the official scorer computes it (a number or {"value": N}). Any case whose base
+                  mode differs from it by more than --base-tolerance T (default: --tolerance) makes the run NOT
+                  ACCEPTABLE: the product's base mode is not the scorer's baseline, so the score means nothing.
+  --rev REV       the revision this run measures (default: HEAD); the receipt is written under it.
+  --direction max: higher is better (default); min: lower is better.
+  --cases     acceptance cases (a folder, a file or a glob). --tuning: tuning cases; any acceptance case
+              with the same content as a tuning case is refused.
+  --limit     seconds; no reported max_latency_s may exceed it (rule two: of the default mode; a base mode over it
+              is a NOTE, not a failure: the baseline is a measuring reference). Without it latencies are shown, not judged.
+  --max       seconds per measurement. For a seat (DF_SEAT set) each measurement is a class-3 take of at most
+              DF_LOCK_TAKE_MAX (60) seconds whatever --max says; a measurement cut at the end of its take is invalid
+              with "cut at the end of its take: not measured" (no value, never a result).
+  Services: running URLs, or one folder started with dfserve (stopped at the end); DF_QUALITY_SERVE names another
+  serving command (the operator's, as DF_READY_SERVE: FOLDER in, 'STATUS ok url U name N' out, --stop N).
+Each measurement (one case in one mode) is one take of the machine lock, class 3. Receipt: when DF_REPO (or the current folder) is a git repository, one
+JSON line {"rev","result","mean","score","cases","rule","direction","tolerance","min_score","clamp","against","at"}
+in <git dir>/df/quality/<measured revision>.json."""
+import argparse, glob, hashlib, json, math, os, shlex, subprocess, sys, time
+T_START = __import__('time').time()   # the receipt's start and duration (R3)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import out, die, short
+import _dflib as L
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MODES = ("base", "default")
+NOGAP = "no gap"   # base already at the bound: nothing to recover, the case is left out of the score mean
+
+
+def parse_args():
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit(2)
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("--cmd", required=True)
+    ap.add_argument("--cases", required=True)
+    ap.add_argument("--tuning")
+    ap.add_argument("--direction", choices=["max", "min"], default="max")
+    ap.add_argument("--limit", type=float, default=None)
+    ap.add_argument("--rule", choices=["two", "single"], default="two")
+    ap.add_argument("--target", type=float)
+    ap.add_argument("--tolerance", type=float, default=0.0)
+    ap.add_argument("--min-score", type=float, dest="min_score")
+    ap.add_argument("--clamp", action="store_true")
+    ap.add_argument("--against")
+    ap.add_argument("--score-tolerance", type=float, default=None, dest="score_tolerance")
+    ap.add_argument("--require-gain", action="store_true", dest="require_gain")
+    ap.add_argument("--base-ref", dest="base_ref")
+    ap.add_argument("--base-tolerance", type=float, dest="base_tolerance")
+    ap.add_argument("--rev")
+    ap.add_argument("--url"); ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--max", type=int, default=600)
+    ap.add_argument("--json")
+    ap.add_argument("--base-url"); ap.add_argument("--default-url")
+    ap.add_argument("--folder")
+    ap.add_argument("--base-env", action="append", default=[])
+    ap.add_argument("--default-env", action="append", default=[])
+    return ap.parse_args()
+
+
+def case_files(spec):
+    if os.path.isdir(spec):
+        files = [os.path.join(spec, f) for f in os.listdir(spec)]
+    else:
+        files = glob.glob(spec)
+    files = sorted(os.path.abspath(f) for f in files
+                   if os.path.isfile(f) and not os.path.basename(f).startswith("."))
+    return files
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def parse_result(stdout):
+    """(value, valid, max_latency_s, reason, bound) from the last non-empty line."""
+    lines = [l.strip() for l in stdout.splitlines() if l.strip()]
+    if not lines:
+        return None, False, None, "no output", None
+    last = lines[-1]
+    try:
+        v = json.loads(last)
+    except ValueError:
+        return None, False, None, "last line is not a number or JSON: " + short(last, 80), None
+    if isinstance(v, bool):
+        return None, False, None, "last line is a boolean", None
+    num = v.get("value") if isinstance(v, dict) else v
+    if isinstance(num, float) and not math.isfinite(num):  # NaN or Infinity cannot be compared or averaged
+        return None, False, None, "value is not a finite number", None
+    if isinstance(v, (int, float)):
+        return float(v), True, None, None, None
+    if not isinstance(v, dict) or isinstance(v.get("value"), bool) or not isinstance(v.get("value"), (int, float)):
+        return None, False, None, "JSON without a numeric value", None
+    valid = v.get("valid", True)
+    lat = v.get("max_latency_s")
+    lat = float(lat) if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(lat) else None
+    reason = None if valid is True else "reported invalid" + (f": {short(v.get('reason'), 80)}" if v.get("reason") else "")
+    bound = v.get("bound")
+    bound = float(bound) if isinstance(bound, (int, float)) and not isinstance(bound, bool) and math.isfinite(bound) else None
+    return float(v["value"]), valid is True, lat, reason, bound
+
+
+def measure(cmd_tpl, url, case, mode, max_s):
+    cmd = cmd_tpl.replace("{url}", shlex.quote(url)).replace("{case}", shlex.quote(case))
+    full = ["sh", "-c", cmd]
+    if not L.lock_held():
+        max_s = min(float(max_s), L.take_max())   # a class-3 take lasts at most DF_LOCK_TAKE_MAX (60 s): one case per take
+        full = L.KIT.lock_argv(3, "quality", max_s, "dfquality", inside=False) + full   # the tool's witness (§11.45)
+    env = dict(os.environ, DF_QUALITY_MODE=mode)
+    p = subprocess.run(full, capture_output=True, text=True, env=env, pass_fds=L.KIT.fds(full))
+    if p.returncode == 124 and full[0].endswith("dflock"):   # its take ended first (a seat's class-3 take: DF_LOCK_TAKE_MAX)
+        return {"value": None, "valid": False, "max_latency_s": None, "bound": None,
+                "reason": "cut at the end of its take: not measured"}
+    if p.returncode:
+        tail = short((p.stderr or p.stdout).strip().splitlines()[-1] if (p.stderr or p.stdout).strip() else "", 80)
+        return {"value": None, "valid": False, "max_latency_s": None, "bound": None,
+                "reason": f"command exit {p.returncode}" + (f": {tail}" if tail else "")}
+    value, valid, lat, reason, bound = parse_result(p.stdout)
+    return {"value": value, "valid": valid, "max_latency_s": lat, "reason": reason, "bound": bound}
+
+
+def reference(cmd_tpl, case, max_s):
+    """(value, reason) of the reference baseline command for a case."""
+    cmd = cmd_tpl.replace("{case}", shlex.quote(case))
+    try:
+        p = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=max_s)
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {max_s}s"
+    if p.returncode:
+        return None, f"command exit {p.returncode}"
+    value, valid, _lat, reason, _bound = parse_result(p.stdout)
+    return (value, None) if value is not None and valid else (None, reason or "no value")
+
+
+def serve_cmd():
+    """The serving command: dfserve, or DF_QUALITY_SERVE (the operator's, as DF_READY_SERVE for the readiness tool: it
+    is given the folder, gets the --env settings in its environment, prints 'STATUS ok url U name N' and stops with
+    --stop N)."""
+    raw = os.environ.get("DF_QUALITY_SERVE", "").strip()
+    return shlex.split(raw) if raw else [os.path.join(HERE, "dfserve")]
+
+
+def stop(name):
+    subprocess.run(serve_cmd() + ["--stop", name], capture_output=True)
+
+
+def serve(folder, env):
+    if os.environ.get("DF_QUALITY_SERVE", "").strip():
+        p = subprocess.run(serve_cmd() + [folder], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, **dict(e.split("=", 1) for e in env if "=" in e)))
+    else:
+        cmd = [os.path.join(HERE, "dfserve"), folder, "--seat", "quality"]
+        for e in env:
+            cmd += ["--env", e]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+    first = next((l for l in p.stdout.splitlines() if l.startswith("STATUS")), "")
+    parts = first.split()
+    url = parts[parts.index("url") + 1] if "url" in parts else None
+    name = parts[parts.index("name") + 1] if "name" in parts else None
+    return url, name, first
+
+
+def fmt(x):
+    return "-" if x is None else f"{x:.6g}"
+
+
+MEASURED = {"rev": None}  # --rev, resolved in main(); None means HEAD
+T0 = time.time()
+MID = L.measure_id("quality")
+
+
+def r3(event, **kw):
+    """Register R3 (MODELO_V12 R-18): a start when the measurement begins, an end with its duration; a start with no end
+    is a measurement that was cut. Only inside a repository; never raises."""
+    try:
+        g, d, h = git_dir_and_head()
+        if d.returncode or h.returncode:
+            return
+        L.record(os.environ.get("DF_REPO") or ".", "R3", event=event, id=MID, tool="quality", rev=h.stdout.strip(),
+                 seat=os.environ.get("DF_SEAT", ""), **kw)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def git_dir_and_head():
+    repo = os.environ.get("DF_REPO") or "."
+    g = lambda *c: subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True)
+    return g, g("rev-parse", "--absolute-git-dir"), g("rev-parse", "--verify", (MEASURED["rev"] or "HEAD") + "^{commit}")
+
+
+def earlier(rev, direction):
+    """(receipt dict, None) of commit REV, or (None, reason)."""
+    g, d, h = git_dir_and_head()
+    r = g("rev-parse", "--verify", "-q", rev + "^{commit}")
+    if d.returncode or r.returncode:
+        return None, f"revision {short(rev, 40)} not found"
+    full = r.stdout.strip()
+    if not h.returncode and h.stdout.strip() == full:
+        return None, f"--against names the revision being measured ({full[:12]}): name an earlier, accepted one"
+    path = os.path.join(d.stdout.strip(), "df", "quality", full + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.loads(f.readline())
+    except (OSError, ValueError):
+        return None, f"no quality receipt for {full[:12]}: measure that revision first (--rev names the revision a run measures)"
+    if not isinstance(doc, dict) or not isinstance(doc.get("cases"), dict) or doc.get("rule", "two") != "two":
+        return None, f"the receipt of {full[:12]} is not a run of rule two with values per case: measure that revision again"
+    if doc.get("result") != "ACCEPTABLE":
+        return None, f"the receipt of {full[:12]} is {doc.get('result')}: compare with a revision that was ACCEPTABLE"
+    if doc.get("direction", direction) != direction:
+        return None, f"the receipt of {full[:12]} was measured with direction {doc.get('direction')}"
+    doc["rev"] = full
+    return doc, None
+
+
+def score_of(base, value, bound, direction):
+    """0..100: share of the gap between base and bound that value recovers. None when a figure is missing or the
+    bound is worse than base. With no gap (base at the bound): NOGAP, or 0 when value is worse than base."""
+    if base is None or value is None or bound is None:
+        return None
+    gap = (bound - base) if direction == "max" else (base - bound)
+    got = (value - base) if direction == "max" else (base - value)
+    if gap < 0:
+        return None
+    if gap == 0:
+        return NOGAP if got >= 0 else 0.0
+    return 100.0 * min(1.0, max(0.0, got / gap))
+
+
+def receipt(result, mean, score=None, cases=None, extra=None):
+    """Local evidence for the gate tool; returns the line to print or None. Never raises, never stops the tool."""
+    try:
+        g, d, h = git_dir_and_head()
+        if d.returncode or h.returncode:
+            return None  # not a repository (or no commit yet): nothing to attach the evidence to
+        rev = h.stdout.strip()
+        path = os.path.join(d.stdout.strip(), "df", "quality", rev + ".json")
+        try:
+            now = float(os.environ.get("DF_NOW") or time.time())
+        except ValueError:
+            now = time.time()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        doc = {"rev": rev, "result": result, "mean": mean, "score": score, "cases": cases or {}}
+        doc.update(extra or {})
+        # R3, every measure: whether it ended (done; a run that never gets here leaves no receipt: not measured),
+        # when it started and how long it took (D14)
+        doc.update(state="done", started=T_START, ended=time.time(), duration_s=int(time.time() - T_START))
+        doc["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(doc) + "\n")
+        os.replace(tmp, path)
+        r3("end", duration_s=int(time.time() - T0), result=result, mean=mean, score=score)
+        return f"RECEIPT {path}"
+    except Exception as e:  # noqa: BLE001
+        return f"WARN receipt not written: {type(e).__name__}"
+
+
+def single(a, cases):
+    """One behaviour: table per case and mean; a verdict only with --target."""
+    if a.base_url or a.base_env:
+        die("--rule single measures one behaviour: give --url or --folder [--env], no base mode", 2)
+    url, env = a.url or a.default_url, a.env + a.default_env
+    if bool(url) == bool(a.folder):
+        die("--rule single needs exactly one of --url and --folder", 2)
+    started = []
+    try:
+        if a.folder:
+            url, name, line = serve(a.folder, env)
+            if name:
+                started.append(name)
+            if not url:
+                die(f"dfserve: {short(line or 'no STATUS line', 200)}", 1)
+        rows = [dict(case=c, sha256=sha(c), **measure(a.cmd, url, c, "default", a.max)) for c in cases]
+    finally:
+        for n in started:
+            stop(n)
+    judged = a.target is not None
+    failures, notes = [], []
+    for r in rows:
+        name = os.path.basename(r["case"])
+        if not r["valid"]:
+            (failures if judged else notes).append(f"case {name}: invalid ({r['reason']})")
+        lat = r["max_latency_s"]
+        if a.limit is not None and lat is not None and lat > a.limit:
+            (failures if judged else notes).append(f"case {name}: max_latency_s {fmt(lat)} above limit {fmt(a.limit)}")
+    vals = [r["value"] for r in rows if r["value"] is not None]
+    mean = sum(vals) / len(vals) if vals else None
+    if mean is None:
+        failures.append("no case has a value")
+    elif judged and not (mean >= a.target if a.direction == "max" else mean <= a.target):
+        failures.append(f"mean {fmt(mean)} does not reach target {fmt(a.target)} (direction {a.direction})")
+    ok = not failures
+    verdict = ("ACCEPTABLE" if ok else "NOT ACCEPTABLE") if judged else ("MEASURED" if ok else "NOT MEASURED")
+    line = receipt(verdict, mean, None, {os.path.basename(r["case"]): {"sha256": r["sha256"], "value": r["value"], "valid": r["valid"]}
+                                         for r in rows},
+                   {"rule": "single", "direction": a.direction, "target": a.target})
+    lats = [r["max_latency_s"] for r in rows if r["max_latency_s"] is not None]
+    lim = "none" if a.limit is None else fmt(a.limit) + "s"
+    print(f"STATUS {'ok' if ok else 'fail'} {verdict} rule single cases {len(rows)} direction {a.direction} "
+          f"mean {fmt(mean)} target {fmt(a.target) if judged else 'none (no verdict)'} limit {lim}")
+    w = max(len(os.path.basename(r["case"])) for r in rows)
+    print(f"TABLE {'case'.ljust(w)} {'value':>12} valid")
+    for r in rows:
+        print(f"CASE  {os.path.basename(r['case']).ljust(w)} {fmt(r['value']):>12} {'yes' if r['valid'] else 'no'}")
+    print(f"MEAN  {'(%d cases)' % len(vals):<{w}} {fmt(mean):>12}")
+    print(f"LATENCY max {fmt(max(lats)) if lats else 'not reported'} limit "
+          + ("none (not judged)" if a.limit is None else fmt(a.limit)))
+    for f in failures:
+        print(f"FAILED {f}")
+    for f in notes:
+        print(f"NOTE {f}")
+    print(f"SERVICE {url}")
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"result": verdict, "rule": "single", "direction": a.direction, "limit_s": a.limit,
+                       "target": a.target, "cmd": a.cmd, "url": url, "cases": rows, "mean": mean,
+                       "failures": failures, "notes": notes}, f, indent=1)
+        print(f"JSON {a.json}")
+    if line:
+        print(line)
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    a = parse_args()
+    L.operator_guard("dfquality")   # what it measures and its takes are the operator's (MODELO_V12 §11.44)
+    better = (lambda d, b: d > b) if a.direction == "max" else (lambda d, b: d < b)
+    worse = (lambda d, b: d < b) if a.direction == "max" else (lambda d, b: d > b)
+    cases = case_files(a.cases)
+    if not cases:
+        die(f"no case files match {a.cases}", 2)
+    if a.tuning:
+        tuning = case_files(a.tuning)
+        if not tuning:
+            die(f"no tuning files match {a.tuning}", 2)
+        th = {}
+        for t in tuning:
+            th.setdefault(sha(t), t)
+        same = [f"{c} = {th[sha(c)]}" for c in cases if sha(c) in th]
+        if same:
+            die("acceptance cases coincide with tuning cases", 2, overlap=same)
+
+    for name, v in (("--tolerance", a.tolerance), ("--score-tolerance", a.score_tolerance), ("--min-score", a.min_score),
+                    ("--base-tolerance", a.base_tolerance),
+                    ("--target", a.target), ("--limit", a.limit)):
+        if v is not None and (not math.isfinite(v) or v < 0 and name != "--target"):
+            die(f"{name} must be a finite number" + ("" if name == "--target" else ", 0 or more"), 2)
+    names = [os.path.basename(c) for c in cases]
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        die("two case files share a name: " + ", ".join(twice[:5]), 2)
+    if a.rev:
+        MEASURED["rev"] = a.rev
+        _g, _d, _h = git_dir_and_head()
+        if _d.returncode or _h.returncode:
+            die(f"--rev {short(a.rev, 40)} is not a commit of the repository (DF_REPO or the current folder)", 2)
+    r3("start", cases=len(cases), rule=a.rule)
+    if a.rule == "single":
+        if a.min_score is not None or a.against or a.tolerance or a.score_tolerance or a.clamp or a.require_gain \
+                or a.base_ref or a.base_tolerance is not None:
+            die("--min-score, --tolerance, --clamp, --against, --score-tolerance, --require-gain, --base-ref and "
+                "--base-tolerance belong to --rule two", 2)
+        single(a, cases)
+    if (a.score_tolerance is not None or a.require_gain) and not a.against:
+        die("--score-tolerance and --require-gain go with --against", 2)
+    if a.score_tolerance is None:   # the repeat noise of a score mean: a drop inside it is not a drop, a rise inside it no gain
+        try:
+            a.score_tolerance = float(os.environ.get("DF_QUALITY_SCORE_TOLERANCE", "") or 1.0) if a.against else 0.0
+        except ValueError:
+            a.score_tolerance = 1.0 if a.against else 0.0
+    if a.base_tolerance is not None and not a.base_ref:
+        die("--base-tolerance goes with --base-ref", 2)
+    prev = None
+    if a.against:
+        prev, why = earlier(a.against, a.direction)
+        if prev is None:
+            die(f"NOT ACCEPTABLE: {why}", 1)
+    if a.target is not None or a.url or a.env:
+        die("--target, --url and --env belong to --rule single", 2)
+
+    url_mode = bool(a.base_url or a.default_url)
+    if url_mode and a.folder:
+        die("give either --base-url/--default-url or --folder, not both", 2)
+    if not url_mode and not a.folder:
+        die("give --base-url and --default-url, or --folder with --base-env", 2)
+    if url_mode and not (a.base_url and a.default_url):
+        die("NOT ACCEPTABLE: no baseline mode (both --base-url and --default-url are needed)", 1)
+    if url_mode and a.base_url.rstrip("/") == a.default_url.rstrip("/"):
+        die("NOT ACCEPTABLE: no baseline mode (base and default are the same URL)", 1)
+    if a.folder and not a.base_env:
+        die("NOT ACCEPTABLE: no baseline mode (--base-env selects it)", 1)
+    if a.folder and sorted(a.base_env) == sorted(a.default_env):
+        die("NOT ACCEPTABLE: no baseline mode (base and default have the same environment)", 1)
+
+    started, urls = [], {}
+    try:
+        if url_mode:
+            urls = {"base": a.base_url, "default": a.default_url}
+        else:
+            for mode, env in (("base", a.base_env), ("default", a.default_env)):
+                url, name, line = serve(a.folder, env)
+                if name:
+                    started.append(name)
+                if not url:
+                    die(f"dfserve {mode}: {short(line or 'no STATUS line', 200)}", 1)
+                urls[mode] = url
+        rows = []
+        for c in cases:
+            r = {"case": c, "sha256": sha(c)}
+            for mode in MODES:
+                r[mode] = measure(a.cmd, urls[mode], c, mode, a.max)
+            if a.base_ref:
+                r["ref"], r["ref_reason"] = reference(a.base_ref, c, a.max)
+            rows.append(r)
+    finally:
+        for n in started:
+            stop(n)
+
+    failures, notes = [], []
+    for r in rows:
+        name = os.path.basename(r["case"])
+        b, d = r["base"], r["default"]
+        r["delta"] = (d["value"] - b["value"]) if b["value"] is not None and d["value"] is not None else None
+        for mode in MODES:
+            if not r[mode]["valid"]:
+                failures.append(f"case {name}: invalid in {mode} ({r[mode]['reason']})")
+        r["below"] = bool(r["delta"] is not None and worse(d["value"], b["value"]) and abs(r["delta"]) > a.tolerance)
+        if r["below"] and not a.clamp:
+            failures.append(f"case {name}: default {fmt(d['value'])} worse than base {fmt(b['value'])}"
+                            + (f" by more than {fmt(a.tolerance)}" if a.tolerance else ""))
+        bound = d.get("bound") if d.get("bound") is not None else b.get("bound")
+        if d.get("bound") is not None and b.get("bound") is not None and d["bound"] != b["bound"]:
+            failures.append(f"case {name}: base and default report different bounds ({fmt(b['bound'])}, {fmt(d['bound'])})")
+        r["bound"], r["score"] = bound, score_of(b["value"], d["value"], bound, a.direction)
+        r["nogap"] = r["score"] == NOGAP
+        if r["nogap"]:
+            r["score"] = None
+        if bound is not None and r["delta"] is not None and r["score"] is None and not r["nogap"]:
+            failures.append(f"case {name}: bound {fmt(bound)} is worse than base {fmt(b['value'])}: no score")
+        was = (prev["cases"].get(name) or {}) if prev else {}
+        r["was"] = was if was.get("sha256") == r["sha256"] else None
+        if r["was"] and r["was"].get("value") is not None and d["value"] is not None and not a.clamp \
+                and worse(d["value"], r["was"]["value"]) and abs(d["value"] - r["was"]["value"]) > a.tolerance:
+            failures.append(f"case {name}: default {fmt(d['value'])} worse than {fmt(r['was']['value'])} at {prev['rev'][:12]}")
+        if a.base_ref:
+            bt = a.tolerance if a.base_tolerance is None else a.base_tolerance
+            if r["ref"] is None:
+                failures.append(f"case {name}: reference baseline not measured ({r['ref_reason']})")
+            elif b["value"] is not None and abs(b["value"] - r["ref"]) > bt:
+                r["ref_differs"] = True
+                failures.append(f"case {name}: product base {fmt(b['value'])} differs from reference {fmt(r['ref'])} by more than {fmt(bt)}")
+        for mode in MODES:  # the limit is the service's: it judges the default mode; base, a measuring reference, is noted
+            lat = r[mode]["max_latency_s"]
+            if a.limit is not None and lat is not None and lat > a.limit:
+                (failures if mode == "default" else notes).append(f"case {name}: {mode} max_latency_s {fmt(lat)} above limit {fmt(a.limit)}"
+                                                                  + ("" if mode == "default" else " (not judged: the limit judges the default mode)"))
+    with_bound = any(r.get("bound") is not None for r in rows)
+    if with_bound:  # as the scorer counts it: a broken case is worth nothing
+        for r in rows:
+            if not r["default"]["valid"] or r["default"]["value"] is None:
+                r["score"], r["nogap"] = 0.0, False
+    both = [r for r in rows if r["delta"] is not None]
+    mb = sum(r["base"]["value"] for r in both) / len(both) if both else None
+    md = sum(r["default"]["value"] for r in both) / len(both) if both else None
+    if mb is None:
+        failures.append("no case has a value in both modes")
+    elif not a.clamp and not better(md, mb):
+        failures.append(f"default mean {fmt(md)} not strictly better than base mean {fmt(mb)} (direction {a.direction})")
+    counted = [r for r in rows if not r.get("nogap")]
+    scored = [r for r in counted if r.get("score") is not None]
+    ms = sum(r["score"] for r in scored) / len(counted) if scored and len(scored) == len(counted) else None
+    if with_bound and not counted:
+        failures.append("no case has a gap between base and bound: nothing to score")
+    elif with_bound and ms is None and not any("no score" in f for f in failures):
+        failures.append(f"only {len(scored)} of {len(counted)} cases have a score: every case needs a value in both modes and a bound")
+    if a.clamp:
+        if ms is None:
+            if not any("score" in f for f in failures):
+                failures.append("--clamp needs a bound in every case")
+        elif ms <= 0:
+            failures.append("score mean 0: default recovers nothing of the gap from base to bound in any case")
+    if a.min_score is not None:
+        if ms is None:
+            failures.append("--min-score needs a bound in every case")
+        elif ms < a.min_score:
+            failures.append(f"score mean {fmt(ms)} below {fmt(a.min_score)}")
+    against = None
+    if prev:
+        shared = [r for r in rows if r.get("was")]
+        both_scored = [r for r in shared if r.get("score") is not None and isinstance(r["was"].get("score"), (int, float))]
+        now_s = sum(r["score"] for r in both_scored) / len(both_scored) if both_scored else None
+        was_s = sum(r["was"]["score"] for r in both_scored) / len(both_scored) if both_scored else None
+        against = {"rev": prev["rev"], "shared": len(shared), "scored": len(both_scored), "score_now": now_s, "score_was": was_s}
+        if not shared:
+            failures.append(f"no case in common with the receipt of {prev['rev'][:12]}")
+        elif now_s is not None and now_s < was_s - a.score_tolerance:
+            failures.append(f"score mean {fmt(now_s)} over {len(both_scored)} shared case(s) below {fmt(was_s)} at {prev['rev'][:12]}"
+                            + (f" by more than {fmt(a.score_tolerance)}" if a.score_tolerance else ""))
+        # The gain: over the same cases only, by score when both runs scored every shared case, else by value.
+        if shared and len(both_scored) == len(shared):
+            what, g_now, g_was, k = "score mean", now_s, was_s, len(both_scored)
+        else:
+            vals = [r for r in shared if r["default"]["value"] is not None and isinstance(r["was"].get("value"), (int, float))]
+            k = len(vals)
+            g_now = sum(r["default"]["value"] for r in vals) / k if vals else None
+            g_was = sum(r["was"]["value"] for r in vals) / k if vals else None
+            what = "default mean"
+        if g_now is None:
+            gain, why = False, "no shared case measured in both runs"
+        else:
+            delta = (g_now - g_was) if a.direction == "max" or what == "score mean" else (g_was - g_now)
+            gain = delta > a.score_tolerance
+            why = (f"{what} {fmt(g_now)} over {k} shared case(s), was {fmt(g_was)} at {prev['rev'][:12]}"
+                   + (f" (margin {fmt(a.score_tolerance)})" if a.score_tolerance else ""))
+        against.update(gain=gain, gain_on=what, gain_cases=k)
+        against["gain_text"] = why
+        if a.require_gain and not gain:
+            failures.append(f"no gain over {prev['rev'][:12]} on the same cases: {why}")
+    lats = [r[m]["max_latency_s"] for r in rows for m in MODES if r[m]["max_latency_s"] is not None]
+    ok = not failures
+    verdict = "ACCEPTABLE" if ok else "NOT ACCEPTABLE"
+
+    # The receipt is written before anything is printed: a reader that closes the pipe early must not lose it.
+    line = receipt(verdict, md, ms, {os.path.basename(r["case"]): {"sha256": r["sha256"], "value": r["default"]["value"],
+                                                                    "valid": r["base"]["valid"] and r["default"]["valid"],
+                                                                    "score": r.get("score")} for r in rows},
+                   {"rule": "two", "direction": a.direction, "tolerance": a.tolerance, "min_score": a.min_score,
+                    "clamp": a.clamp, "against": prev["rev"] if prev else None,
+                    "gain": against["gain"] if against else None,
+                    "base_ref": ({"cmd": a.base_ref, "tolerance": a.tolerance if a.base_tolerance is None else a.base_tolerance,
+                                  "differs": [os.path.basename(r["case"]) for r in rows if r.get("ref_differs")],
+                                  "unmeasured": [os.path.basename(r["case"]) for r in rows if r.get("ref") is None]}
+                                 if a.base_ref else None)})
+    lim = "none" if a.limit is None else fmt(a.limit) + "s"
+    print(f"STATUS {'ok' if ok else 'fail'} {verdict} cases {len(rows)} direction {a.direction} limit {lim}")
+    w = max(len(os.path.basename(r["case"])) for r in rows)
+    print(f"TABLE {'case'.ljust(w)} {'base':>12} {'default':>12} {'delta':>12} valid")
+    for r in rows:
+        v = "yes" if r["base"]["valid"] and r["default"]["valid"] else \
+            "no(" + ",".join(m for m in MODES if not r[m]["valid"]) + ")"
+        print(f"CASE  {os.path.basename(r['case']).ljust(w)} {fmt(r['base']['value']):>12} "
+              f"{fmt(r['default']['value']):>12} {fmt(r['delta']):>12} {v}")
+    print(f"MEAN  {'(%d cases)' % len(both):<{w}} {fmt(mb):>12} {fmt(md):>12} "
+          f"{fmt(None if mb is None else md - mb):>12}")
+    if with_bound:
+        print(f"SCORE {'case'.ljust(w)} {'bound':>12} {'score':>8} {'left':>8}   (0..100 per case: share of the gap from base to bound)")
+        for r in rows:
+            left = None if r["score"] is None else 100.0 - r["score"]
+            note = "   no gap: base at the bound, not counted" if r.get("nogap") else ("   under base" if r.get("below") else "")
+            print(f"SCORE {os.path.basename(r['case']).ljust(w)} {fmt(r.get('bound')):>12} {fmt(r['score']):>8} {fmt(left):>8}{note}")
+        zero = sum(1 for r in scored if r["score"] == 0)
+        print(f"SCORE mean {fmt(ms)} of 100 over {len(counted)} case(s) with a gap; cases at 0: {zero}; lowest: "
+              + (os.path.basename(min(scored, key=lambda r: r['score'])['case']) if scored else "-"))
+    if prev:
+        print(f"AGAINST {prev['rev'][:12]} shared cases {against['shared']} of {len(rows)}; score over {against['scored']} of them "
+              f"{fmt(against['score_now'])} (was {fmt(against['score_was'])})"
+              + ("" if against["scored"] else ": no score to compare, values only"))
+        print(f"GAIN {'yes' if against['gain'] else 'no'}: {against['gain_text']}")
+    if a.base_ref:
+        bt = a.tolerance if a.base_tolerance is None else a.base_tolerance
+        bad = sum(1 for r in rows if r.get("ref_differs") or r.get("ref") is None)
+        print(f"BASEREF {len(rows) - bad} of {len(rows)} case(s) with the product base within {fmt(bt)} of the reference baseline")
+        for r in rows:
+            print(f"BASEREF {os.path.basename(r['case']).ljust(w)} base {fmt(r['base']['value'])} reference {fmt(r.get('ref'))}"
+                  + ("   differs" if r.get("ref_differs") else ("   not measured" if r.get("ref") is None else "")))
+    print(f"LATENCY max {fmt(max(lats)) if lats else 'not reported'} limit "
+          + ("none (not judged)" if a.limit is None else fmt(a.limit)))
+    for f in failures:
+        print(f"FAILED {f}")
+    for f in notes:
+        print(f"NOTE {f}")
+    print(f"SERVICES base {urls.get('base')} default {urls.get('default')}")
+    if a.json:
+        for r in rows:
+            r.pop("was", None)
+        doc = {"result": verdict, "direction": a.direction, "limit_s": a.limit, "cmd": a.cmd,
+               "urls": urls, "cases": rows, "mean": {"base": mb, "default": md}, "score": ms,
+               "tolerance": a.tolerance, "against": against, "failures": failures, "notes": notes}
+        with open(a.json, "w") as f:
+            json.dump(doc, f, indent=1)
+        print(f"JSON {a.json}")
+    if line:
+        print(line)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

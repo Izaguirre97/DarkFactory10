@@ -1,0 +1,1339 @@
+#!/usr/bin/env python3
+"""ready N [--rev REV] [--repo R] [--detach] [--show]   (readiness tool)
+Whether a revision is ready to be sent as READY, from the cheapest check to the dearest, stopping at the first
+failure. The tool decides; its receipt is what the message tool asks for before it prints a READY header.
+  1 check    the official check (the check tool) on REV, when it has no check receipt yet; it must claim stage N
+  2 battery  the sealed battery: the tests of the SEAL commit of stage N (the verifier's) against REV served, in both
+             modes. Only the test id and its one failure line are printed, never a test's code. The result of each
+             category is in the receipt ("categories") and a CATEGORY line names each failing one; the design
+             category, no-fix-beside-fix, fails at the K it fails (k: 1, 10 or 100), whatever the plan's Design says. No seal: before
+             DF_SEAL_MIN (45) minutes after the STAGE commit this step fails (the verifier seals first); after it,
+             "WARN no sealed battery": the step is skipped and the limits and the worlds still run
+  3 limits   the limit tool on REV (a worst time over 0.9 of its limit is measured again; a limit fails only when it
+             is over in both readings)
+  4 worlds   generated worlds of the stage's simulator (the job's world case command), both modes at once (each on its own instance, one world at a time on it: R-44), each with
+             the simulator's own strict answer-time limit: DF_WORLD_SEEDS (8) seeds per profile and 3 at the largest
+             size, from seed DF_WORLD_SEED_BASE (850000) + 100 x N. Any invalid world fails
+  5 cases    the worlds of each case that said BLOCK (the case tool) and no later readiness run cleared, and the
+             part of it that failed: its limit run when the case failed at its limits, its failing hard-search tests
+             and its own late test (a test of the stage in HEAD) when it failed at the hard search; worlds alone do
+             not clear such a case
+  6 interface  from stage 2 on (R-28): the interface tool's deterministic checks (dfui --measures: every DEFECT and
+             MISSING line, no look, no review, no judge) on the product of stage N in its default mode, with the
+             states file of stage 2 (stage-2/states.json as at REV; DF_UI_STATES names another file of that folder).
+             The delivered browser checks of stage 2 run in step 1 (the check's claim of N covers every suite up to
+             N). Without the browser (node, playwright, chromium) the step is not measured, never a pass. Without the
+             states file it passes when the evaluation note of stage 2 does not say interface: yes, and fails when it
+             does. Its duration is in the receipt (the step's seconds; interface_s, the browser run);
+             DF_READY_UI_MAX (900 s) caps it
+  7 quick    orientation only, never a decision: the mean value of the worlds per mode
+Right after the check, the maintainability scan (step upkeep, R-29) fails on what a tool detects in the product (the
+stage folder outside its tests): a file left by an experiment (a part of its path named scratch, tmp, old, copy, ...,
+or a .bak, .orig, .ipynb file), a top-level definition no file names again (dead code), a block of DF_UPKEEP_DUP_LINES
+(15) non-blank lines or more found twice. A seat's judgement of style is never a ground for a BLOCK (a warn: line).
+  0 improvement  first, only when the product carries a patch of the quality lane (audit/stage-N/patches/): the
+             lane's rules (dfimprove status N); the improvement line of the prose names its D-n, patch and gain receipt
+Receipt <git dir>/df/ready/<product tree>.json, keyed by the product (stage-N outside its tests: a READY commit and
+the product commit under it share it): tree, rev, steps (name, result, seconds, items), where it stopped, duration,
+the regressions against the stage's last passing receipt ("REGRESSION: X passed at P, fails at R"; a time counts only
+when it is over in both readings; a battery test or a generated world that regressed is run once more on the same
+product, and one that passes then is not counted, S3) and the READY prose the message tool prints.
+C8 (MODELO_V12 §11.52 c): at the 2nd product of the stage with a counted regression, ready prints "REGRESSION CAP"
+with the last accepted revision and "NEXT dfstage restore N REV", and records it (receipt regression_cap, register R6). While it runs the receipt says
+running with a heartbeat; a receipt without done is not measured. "Not measured" is never a pass: a step, a world
+or a case that was not measured (cut at the end of its take, not played, a limit unverified on a busy machine)
+ends the run in STATUS error (exit 3, no verdict on the product), never in ok; its receipt lists them ("unmeasured")
+and reads as not measured everywhere: no READY and no PASS stand on it, the run is asked again. The receipt is bound to the product's
+tree and records the seal commit it was made under ("seal"); a receipt of another seal is not reused, and gate 3
+and the message tool want one of the current seal.
+The verifier (DF_SEAT=verifier) reuses the receipt the tool made for the same product (or runs it when there is
+none), then runs its own limit run and its own conformity: the tests the battery file in HEAD names as conformity
+(else every test in HEAD) in both modes, receipt <git dir>/df/conformity/<product tree>.json. Gate 3 asks a PASS for
+the three.
+--detach  runs in a session of its own (detach tool), prints the receipt and returns. --show  prints the receipt.
+Modes: the default mode serves the folder as it is; the base mode adds the setting its run notes name
+(stage-N/RUN.md, a line with VAR=baseline or VAR=base), or DF_BASE_MODE=K=V. Serving: the serving tool (2 CPU);
+DF_READY_SERVE, a command that starts a folder ({folder}; the mode setting in its environment) and prints
+'STATUS ok url URL name NAME' (called with --stop NAME at the end). World cases: DF_WORLDCASE, else the job's
+tools/adapters/worldcase. Runs under the machine lock as one take of class 1; the receipt names that take (lock_pid:
+the dflock process, whose START and END the lock log holds; gate 3 counts no receipt without its take).
+A fault that is not the product's (the serving tool's own error, a test runner or a limit tool that does not run, no
+STAGE commit to count the seal time from) is never a failure: STATUS error, exit 3, or a WARN (D15).
+With the run's switch DF_SIMULATOR_USE=off the worlds step is "not applicable: the simulator is off" (by
+configuration, never "not measured"): the run decides with the other steps, and so does a case's replay."""
+import concurrent.futures as cf, importlib.machinery, importlib.util, json, os, re, shlex, shutil, subprocess, sys
+import tempfile, threading, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import short
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_ld = importlib.machinery.SourceFileLoader("_ratchet", os.path.join(HERE, "dfratchet"))
+R = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ratchet", _ld)); _ld.exec_module(R)
+OK, FAILED = "ok", "fail"
+
+
+def env_num(name, default):
+    try:
+        v = float(os.environ.get(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+HELD = []   # lines printed after the STATUS line: it stays the first line of the output
+
+
+def say(line):
+    HELD.append(line)
+
+
+def status(line):
+    print(line, flush=True)
+    for x in HELD:
+        print(x, flush=True)
+    HELD.clear()
+
+
+class Stop(Exception):
+    """A step failed: the run stops here."""
+
+
+class Fault(Exception):
+    """A fault of the tool or of the machine (the serving tool or the test runner did not start): never a verdict on
+    the product; the run ends in STATUS error, exit 3 (D15)."""
+
+
+# ---------------------------------------------------------------- serving and modes
+class Served:
+    def __init__(self, folder, setting):
+        self.folder, self.setting, self.name, self.url = folder, setting, None, None
+
+    def __enter__(self):
+        raw = os.environ.get("DF_READY_SERVE", "").strip()
+        env = dict(os.environ)
+        if raw:
+            cmd = [x.replace("{folder}", self.folder) for x in shlex.split(raw)]
+            if not any("{folder}" in x for x in shlex.split(raw)):
+                cmd.append(self.folder)
+            if self.setting:
+                k, _, v = self.setting.partition("=")
+                env[k] = v
+        else:
+            cmd = [os.path.join(HERE, "dfserve"), self.folder, "--seat", "ready"] + (["--env", self.setting] if self.setting else [])
+        self.cmd = cmd
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        except OSError as e:   # the serving command itself does not run: the machine's fault, not the product's (D15)
+            raise Fault(f"the serving command did not run: {e}")
+        line = next((l for l in r.stdout.splitlines() if l.startswith("STATUS")), "")
+        if r.returncode in (2, 3) or line.startswith("STATUS error"):   # the serving tool's own error or misuse (D15)
+            m2 = re.search(r"name (\S+)", line)
+            if m2:
+                self.name = m2.group(1); self.__exit__()
+            raise Fault(f"the serving tool could not serve ({short(line or r.stderr.strip()[-160:], 160)})")
+        m = re.match(r"^STATUS ok url (\S+) name (\S+)", line)
+        if not m:
+            m2 = re.search(r"name (\S+)", line)
+            if m2:
+                self.name = m2.group(1); self.__exit__()
+            raise Stop(f"the product did not start ({short(line or r.stderr.strip()[-160:], 160)})")
+        self.url, self.name = m.group(1), m.group(2)
+        return self
+
+    def __exit__(self, *_a):
+        if self.name:
+            subprocess.run(self.cmd[:1] + ["--stop", self.name], capture_output=True, stdin=subprocess.DEVNULL)
+            self.name = None
+
+
+def base_setting(repo, rev, n):
+    """K=V of the base mode: DF_BASE_MODE, else the VAR=baseline|base line of the stage's run notes; None."""
+    e = os.environ.get("DF_BASE_MODE", "").strip()
+    if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=\S+$", e):
+        return e
+    m = re.search(r"\b([A-Z][A-Z0-9_]*)=(baseline|base)\b", L.show(repo, rev, f"stage-{int(n)}/RUN.md") or "")
+    return f"{m.group(1)}={m.group(2)}" if m else None
+
+
+def modes(repo, rev, n, warns):
+    b = base_setting(repo, rev, n)
+    if b is None:
+        warns.append("the base mode is not named (no VAR=baseline in the stage's RUN.md, no DF_BASE_MODE): one mode measured")
+        return [("default", None)]
+    return [("default", None), ("base", b)]
+
+
+def extract(repo, rev, path, dest):
+    """git archive rev path into dest; True when something was extracted."""
+    ar = subprocess.Popen(["git", "-C", repo, "archive", rev, path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    tar = subprocess.run(["tar", "-x", "-C", dest], stdin=ar.stdout, capture_output=True)
+    return ar.wait() == 0 and tar.returncode == 0 and os.path.exists(os.path.join(dest, path))
+
+
+# ---------------------------------------------------------------- tests: run them, read one result per test id
+UNIT = re.compile(r"^(test\w*) \(([\w.]+)\)(?:.*?)( \.\.\. )?(ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)?\s*$")
+UNIT_HEAD = re.compile(r"^(FAIL|ERROR): (test\w*) \(")
+PYT = re.compile(r"^(\S+?::)(?:\w+::)*(test\w*)(?:\[[^\]]*\])? (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)")
+PYT_SUM = re.compile(r"^(FAILED|ERROR) \S+?::(?:\w+::)*(test\w*)(?:\[[^\]]*\])?(?: - (.*))?$")
+
+
+def parse_results(text):
+    """{test name: (ok|fail, one line)} from unittest -v or pytest -v output."""
+    res, lines = {}, text.splitlines()
+    for i, l in enumerate(lines):
+        m = PYT.match(l)
+        if m:
+            st = OK if m.group(3) in ("PASSED", "SKIPPED", "XFAIL") else FAILED
+            if res.get(m.group(2), (OK,))[0] == OK:
+                res[m.group(2)] = (st, "")
+            continue
+        m = re.match(r"^(test\w*) \(([\w.]+)\)", l)
+        if m:
+            tail = l if " ... " in l else (lines[i + 1] if i + 1 < len(lines) and " ... " in lines[i + 1] else "")
+            word = tail.rsplit(" ... ", 1)[-1].strip() if tail else ""
+            if word:
+                st = OK if word == "ok" or word.startswith("skipped") or word == "expected failure" else FAILED
+                if res.get(m.group(1), (OK,))[0] == OK:
+                    res[m.group(1)] = (st, "")
+    for i, l in enumerate(lines):   # the one failure line: the last line of the traceback (the exception and message)
+        m = UNIT_HEAD.match(l)
+        if m:
+            last, exc = "", ""
+            for x in lines[i + 1:]:
+                if x.startswith(("=====", "FAIL: ", "ERROR: ")) or (x.startswith("-----") and last):
+                    break
+                if x.strip() and not x.startswith("-----") and not x.startswith("Traceback") and not x.startswith("  "):
+                    last = x.strip()
+                    if not exc and re.match(r"^[\w.]*(Error|Exception|Failure|Exit)\b", x):
+                        exc = x.strip()
+            res[m.group(2)] = (FAILED, exc or last)
+            continue
+        m = PYT_SUM.match(l)
+        if m:
+            res[m.group(2)] = (FAILED, (m.group(3) or "").strip())
+    return res
+
+
+def run_tests(repo, n, src_rev, url, mode, setting, limit, wrap=None):
+    """Run the tests of stage n as at src_rev against url. Returns ({name: (ok|fail, line)}, exit code, last line).
+    The tests are taken out to a temporary folder, run with the verifier's run line (verification/ratchet.txt in
+    HEAD) and removed; their output is never kept."""
+    tmp = tempfile.mkdtemp(prefix="ready-t-")
+    try:
+        if not extract(repo, src_rev, f"stage-{int(n)}/tests", tmp):
+            return {}, "no tests", f"stage-{n}/tests is not in {src_rev[:12]}"
+        testdir = os.path.join(tmp, f"stage-{int(n)}", "tests")
+        rc, text = L.git_try(repo, "show", f"HEAD:{R.INPUTS}")
+        run = R.Inputs(text if rc == 0 else "").run_for(int(n))
+        env = dict(os.environ, DF_URL=url, BASE_URL=url, DF_MODE=mode)
+        env.pop("DF_WITNESS_INSIDE", None)
+        if setting:
+            k, _, v = setting.partition("=")
+            env[k] = v
+        if run == R.DEFAULT_RUN:
+            for name in R.url_names(testdir):
+                env[name] = url
+        toks = shlex.split(run)
+        while toks and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", toks[0]):
+            k, v = toks.pop(0).split("=", 1)
+            env[k] = v.replace("{url}", url)
+        cmd = (wrap or []) + [t.replace("{url}", url) for t in toks]
+        try:
+            p = subprocess.run(cmd, cwd=testdir, env=env, capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=limit, pass_fds=L.KIT.fds(wrap))
+            out, code = p.stdout + "\n" + p.stderr, p.returncode
+        except subprocess.TimeoutExpired:
+            return {}, "timeout", f"the tests ran over {int(limit)} s"
+        except OSError as e:   # the test runner does not start: a fault of the machine, never a failing test (D15)
+            raise Fault(f"the test runner did not start: {short(e, 120)}")
+        last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
+        return parse_results(out), code, last
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def judge_tests(results, code, last, ids, mode):
+    """{id@mode: ok | fail LINE} for the ids (None: every result), and the failure lines."""
+    items, fails = {}, []
+    if not results:
+        word = OK if code == 0 else FAILED
+        key = f"suite@{mode}"
+        items[key] = OK if word == OK else f"fail: exit {code}: {short(last, 120)}"
+        if word != OK:
+            fails.append(f"{key}: exit {code}: {short(last, 160)}")
+        return items, fails
+    for tid in (ids if ids is not None else sorted(results)):
+        name = tid.split("::")[-1].split(".")[-1]
+        st, line = results.get(name, (FAILED, "no result: the test did not run"))
+        items[f"{tid}@{mode}"] = OK if st == OK else f"fail: {short(line, 160)}"
+        if st != OK:
+            fails.append(f"{tid} ({mode}): {short(line, 200)}")
+    return items, fails
+
+
+# ---------------------------------------------------------------- worlds
+def worldcase_cmd(repo):
+    for c in (os.environ.get("DF_WORLDCASE", ""), os.path.join(repo, "tools", "adapters", "worldcase"),
+              os.path.join(HERE, "..", "job", "adapters", "worldcase")):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.realpath(c)
+    return None
+
+
+def profiles(wc, n):
+    """(profiles, why): the simulator's profiles of stage n ([None] when it has none), or (None, why not)."""
+    try:
+        env = dict(os.environ); env.pop("DF_WORLD_LIMIT", None)
+        p = subprocess.run([wc, "--profiles", str(n)], capture_output=True, text=True, timeout=120, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    line = next((l for l in reversed(p.stdout.splitlines()) if l.strip()), "")
+    if line.startswith("PROFILES "):
+        names = line.split()[1:]
+        return ([None] if names == ["none"] else names), ""
+    return None, short(line or p.stderr.strip()[-160:], 160)
+
+
+def world_cases(n, profs, folder, case=None, case_seeds=False):
+    """Case files of the generated worlds: DF_WORLD_SEEDS seeds per profile (or of the case's profile and size) and
+    three at the largest size. [(id, path)]. case_seeds: the case tool without a case file plays every profile on
+    the seeds of a case (base + 10 + s), never the readiness tool's own worlds again (D12)."""
+    base = int(env_num("DF_WORLD_SEED_BASE", 850000)) + 100 * int(n)
+    k = int(env_num("DF_WORLD_SEEDS", 8))
+    rows = []
+    if case is not None:
+        for s in range(1, k + 1):
+            c = {"stage": int(n), "seed": base + 10 + s}
+            if case.get("profile"):
+                c["profile"] = case["profile"]
+            if case.get("size") is not None:
+                c["size"] = case["size"]
+            rows.append(c)
+        largest_profiles = [case.get("profile")]
+    else:
+        for p in profs:
+            for s in range(1, k + 1):
+                c = {"stage": int(n), "seed": base + (10 if case_seeds else 0) + s}
+                if p:
+                    c["profile"] = p
+                rows.append(c)
+        largest_profiles = [profs[0]]
+    for s in (91, 92, 93):
+        c = {"stage": int(n), "seed": base + s, "size": "largest"}
+        if largest_profiles[0]:
+            c["profile"] = largest_profiles[0]
+        rows.append(c)
+    out = []
+    for c in rows:
+        wid = f"{c.get('profile') or 'default'}/{'largest' if c.get('size') == 'largest' else 'size' if c.get('size') else 'default'}/{c['seed']}"
+        path = os.path.join(folder, wid.replace("/", "_") + ".json")
+        with open(path, "w") as f:
+            json.dump(c, f)
+        out.append((wid, path))
+    return out
+
+
+def play(wc, url, path, limit, wrap=None):
+    """One world. wrap: a command prefix (one take of the machine lock per world); a take cut at its limit is not
+    measured (an error), never an invalid world."""
+    env = dict(os.environ)
+    env.pop("DF_WORLD_LIMIT", None)   # the simulator's own strict limit
+    try:
+        p = subprocess.run((wrap or []) + [wc, url, path], capture_output=True, text=True, env=env, timeout=limit,
+                           pass_fds=L.KIT.fds(wrap))
+    except subprocess.TimeoutExpired:
+        return {"valid": False, "reason": f"over {int(limit)} s"}
+    except OSError as e:
+        return {"valid": False, "reason": str(e)}
+    if wrap and p.returncode == 124:
+        return {"error": "cut at the end of its take: not measured"}
+    line = next((l for l in reversed(p.stdout.splitlines()) if l.strip()), "")
+    if line.startswith("ERROR") or p.returncode in (2, 3):
+        return {"error": short(line or p.stderr.strip()[-160:], 160)}
+    try:
+        d = json.loads(line)
+        return d if isinstance(d, dict) else {"valid": False, "reason": "no result"}
+    except ValueError:
+        return {"valid": False, "reason": short(line, 120) or "no result"}
+
+
+def run_worlds(repo, n, rev, folder, ms, case=None, wrap=None, case_seeds=False):
+    """{item: ok|fail ...}, failure lines, values per mode, an error that stops the step being measured (or None).
+    wrap: each world is one take of the machine lock (a background case), one at a time; a world cut at the end of its
+    take is 'not measured' (an item that is neither ok nor a failure)."""
+    wc = worldcase_cmd(repo)
+    if wc is None:
+        return {}, [], {}, "no world case command (DF_WORLDCASE or tools/adapters/worldcase)"
+    profs, why = profiles(wc, n)
+    if profs is None:
+        return {}, [], {}, f"the simulator gave no profiles: {why}"
+    tmp = tempfile.mkdtemp(prefix="ready-w-")
+    items, fails, values, errors = {}, [], {}, []
+    # R-44 (§11.58 a): one world at a time on one instance. A world resets the product; two worlds on one instance
+    # wipe each other (401 on day 0). The modes run at once, each on its own instance: concurrency of instances only.
+    jobs = 1
+    limit = env_num("DF_READY_WORLD_MAX", 600)
+    try:
+        cases = world_cases(n, profs, tmp, case, case_seeds)
+
+        def one_mode(mode, setting):
+            res = {}
+            with Served(folder, setting) as s:
+                with cf.ThreadPoolExecutor(jobs) as ex:
+                    futs = {ex.submit(play, wc, s.url, p, limit, wrap): wid for wid, p in cases}
+                    for f in cf.as_completed(futs):
+                        res[futs[f]] = f.result()
+            return mode, res
+        with cf.ThreadPoolExecutor(len(ms)) as ex:
+            done = [f.result() for f in [ex.submit(one_mode, m, st) for m, st in ms]]
+        for mode, res in done:
+            vals = []
+            for wid in sorted(res):
+                d = res[wid]
+                key = f"{wid}@{mode}"
+                if "error" in d:   # a world that did not play is not measured: never left out in silence (D7)
+                    errors.append(d["error"])
+                    items[key] = f"not measured: {short(d['error'], 120)}"
+                    continue
+                if d.get("valid") is True:
+                    items[key] = OK
+                    if isinstance(d.get("value"), (int, float)):
+                        vals.append(float(d["value"]))
+                else:
+                    items[key] = f"fail: {short(d.get('reason') or 'invalid', 160)}"
+                    fails.append(f"world {key}: {short(d.get('reason') or 'invalid', 200)}")
+            values[mode] = vals
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if errors and not any(v == OK or v.startswith("fail") for v in items.values()):
+        return {}, [], {}, f"the world case command did not play: {errors[0]}"
+    return items, fails, values, None
+
+
+# ---------------------------------------------------------------- the receipt
+class Receipt:
+    def __init__(self, repo, kind, tree, data):
+        self.repo, self.kind, self.tree, self.d = repo, kind, tree, data
+        self.stop = threading.Event()
+        self.mid = L.measure_id(kind, tree)   # register R3: a start, and an end with the same id (none: cut)
+        L.record(repo, "R3", event="start", id=self.mid, tool=kind, stage=data.get("stage"), rev=data.get("rev"), tree=tree,
+                 seat=data.get("seat"), case=data.get("id"))
+        self.write()
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def write(self):
+        self.d["beat"] = time.time()
+        L.write_receipt(self.repo, self.kind, self.tree, self.d)
+
+    def _beat(self):
+        while not self.stop.wait(15):
+            self.write()
+
+    def done(self, **kw):
+        self.stop.set()
+        self.d.update(kw, state="done", ended=time.time())
+        self.d["duration_s"] = int(self.d["ended"] - self.d["started"])
+        self.write()
+        d = self.d
+        L.record(self.repo, "R3", event="end", id=self.mid, tool=self.kind, stage=d.get("stage"), rev=d.get("rev"), tree=self.tree,
+                 duration_s=d["duration_s"], result=d.get("result"))
+        if self.kind == "ready":     # R6: what passed, what failed, where it stopped, how long, the regressions
+            L.record(self.repo, "R6", stage=d.get("stage"), rev=d.get("rev"), tree=self.tree, seat=d.get("seat"), result=d.get("result"),
+                     stopped=d.get("stopped"), duration_s=d["duration_s"], regressions=d.get("regressions") or [],
+                     regressions_gone=d.get("regressions_gone") or [], regression_cap=d.get("regression_cap"),
+                     steps={x.get("name"): x.get("result") for x in d.get("steps") or []})
+        elif self.kind == "case":    # R5: each late case, its result and its duration
+            L.record(self.repo, "R5", stage=d.get("stage"), rev=d.get("rev"), tree=self.tree, id=d.get("id"), mode=d.get("mode"),
+                     result=d.get("result"), duration_s=d["duration_s"])
+
+
+def last_accepted(repo, n, tree):
+    """The newest passing readiness receipt of stage n for another product, or None."""
+    best = None
+    folder = os.path.dirname(L.receipt_path(repo, "ready", "x"))
+    for f in os.listdir(folder) if os.path.isdir(folder) else []:
+        if not f.endswith(".json") or f[:-5] == tree:
+            continue
+        d = L.keyed_receipt(repo, "ready", f[:-5])
+        if d and int(d.get("stage") or 0) == int(n) and L.run_state(d) == "done" and d.get("result") == "pass":
+            if best is None or float(d.get("ended") or 0) > float(best.get("ended") or 0):
+                best = d
+    return best
+
+
+def regressed(prev, steps):
+    """[(step name, item or None)] of what passed in the last accepted receipt and fails now (measured items only)."""
+    if not prev:
+        return []
+    out = []
+    old = {s["name"]: s for s in prev.get("steps") or []}
+    for s in steps:
+        o = old.get(s["name"])
+        if not o:
+            continue
+        if s["name"] == "limits":
+            if o.get("result") in ("pass", "warn") and s["result"] == "fail":
+                out.append(("limits", None))
+            continue
+        for k, v in (s.get("items") or {}).items():
+            if v != OK and not str(v).startswith("not measured") and (o.get("items") or {}).get(k) == OK:
+                out.append((s["name"], k))
+    return out
+
+
+def regression_line(prev, rev, step, item, gone=False):
+    p = prev.get("rev", "")[:12]
+    if step == "limits":
+        return f"REGRESSION: limits passed at {p}, fails at {rev[:12]} (over in both readings)"
+    return f"REGRESSION: {item} passed at {p}, fails at {rev[:12]}" + (" and passes when run again: not counted (S3)" if gone else "")
+
+
+def regressions(prev, steps, rev):
+    """What passed in the last accepted receipt and fails now (measured items only), one line each."""
+    return [regression_line(prev, rev, s, k) for s, k in regressed(prev, steps)]
+
+
+def repeat_regressed(repo, n, rev, folder, ms, regs):
+    """C8, S3 (MODELO_V12 §11.52 c): a regression that is gone when run again does not count. The sealed battery's tests
+    and the generated worlds that regressed are run once more on the same product; (still failing, gone) lists of
+    (step, item). The limits already count only when over in both readings; the other steps are kept as they are."""
+    still, gone = [], []
+    bat = [k for s, k in regs if s == "battery"]
+    wld = [k for s, k in regs if s == "worlds"]
+    again = {}
+    seal = L.seal_commit(repo, n) if bat else None
+    if bat and seal:
+        ids = sorted({k.rsplit("@", 1)[0] for k in bat})
+        want = {k.rsplit("@", 1)[1] for k in bat}
+        for mode, setting in ms:
+            if mode not in want:
+                continue
+            with Served(folder, setting) as sv:
+                res, code, last = run_tests(repo, n, seal["tests"], sv.url, mode, setting, env_num("DF_READY_TEST_MAX", 900))
+            items, _f = judge_tests(res, code, last, ids, mode)
+            again.update(items)
+    if wld:
+        sub = {"items": {}}
+        try:
+            step_worlds(repo, n, rev, folder, ms, sub, [])
+        except Stop:
+            pass
+        again.update({k: v for k, v in sub["items"].items() if k in wld})
+    for s, k in regs:
+        (gone if s in ("battery", "worlds") and again.get(k) == OK else still).append((s, k))
+    return still, gone
+
+
+def regression_count(repo, n, tree, now_has):
+    """How many products of stage n had a counted regression (ready receipts, done, with regressions), this one
+    included when now_has."""
+    trees = {tree} if now_has else set()
+    folder = os.path.dirname(L.receipt_path(repo, "ready", "x"))
+    for f in os.listdir(folder) if os.path.isdir(folder) else []:
+        if not f.endswith(".json") or f[:-5] == tree:
+            continue
+        d = L.keyed_receipt(repo, "ready", f[:-5])
+        if d and int(d.get("stage") or 0) == int(n) and L.run_state(d) == "done" and d.get("regressions"):
+            trees.add(f[:-5])
+    return len(trees)
+
+
+REGRESSION_CAP = 2   # C8: at the 2nd regression of the stage, ready names the last accepted revision and dfstage restore
+
+
+# ---------------------------------------------------------------- the steps
+def step_check(repo, n, rev, st):
+    d = L.check_receipt(repo, rev, n)
+    if d is None:
+        cmd = [os.path.join(HERE, "dfcheck"), "--repo", repo, "--rev", rev, "--stage", str(n)]
+        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        st["detail"] = short(next((l for l in p.stdout.splitlines() if l.startswith("STATUS")), "no STATUS line"), 160)
+        d = L.check_receipt(repo, rev, n)
+    else:
+        st["detail"] = "receipt there already"
+    k = L.receipt_claimed(d) if d else None
+    if k is None or k < int(n):
+        st["result"] = "fail"
+        raise Stop(f"the check claims {k if k is not None else 'nothing'}, not stage {n}" + (f" ({st['detail']})" if d is None else ""))
+    st["result"] = "pass"
+    st["detail"] = f"claimed {k}"
+
+
+DESIGN = ("the design category (an element with no fix next to one with a fix, K = 1/10/100): a budget or cap shared by "
+          "every element fails it whatever the plan says; give each element its own guard")
+
+
+def categories(rows, items):
+    """{category: 'pass' | 'fail at k: K, ...' | 'fail (ids)'} of a sealed battery from the run's items (id@mode)."""
+    res = {}
+    for c in L.SEAL_CATEGORIES:
+        mine = [r for r in rows if r["category"] == c]
+        if not mine:
+            continue
+        failed = [r for r in mine if any(k.rsplit("@", 1)[0] == r["id"] and v != OK for k, v in items.items())]
+        if not failed:
+            res[c] = "pass"
+        elif c == "no-fix-beside-fix":
+            res[c] = "fail at k: " + ", ".join(str(k) for k in sorted({r["k"] for r in failed if r["k"]}) or ["?"])
+        else:
+            res[c] = "fail (" + " ".join(r["id"] for r in failed[:4]) + ")"
+    return res
+
+
+def step_battery(repo, n, rev, folder, ms, st, warns):
+    seal = L.seal_commit(repo, n)
+    if seal is None:
+        ss = L.seal_state(repo, n)
+        if ss["minutes"] is None:   # no STAGE commit to count from: the tool cannot tell the seal's time (D15), fail open
+            st["result"] = "warn"
+            st["detail"] = "WARN no sealed battery (no STAGE commit to count the seal time from)"
+            warns.append("no sealed battery and no STAGE commit of the stage: the seal's time cannot be counted; the limits "
+                         "and the worlds still run, and every hard-search or limits finding of a verdict asks for the case tool")
+            return None
+        if ss["due"]:
+            st["result"] = "warn"
+            st["detail"] = "WARN no sealed battery"
+            warns.append(f"no sealed battery: {ss['minutes']} min after the STAGE commit; the limits and the worlds still run, "
+                         "and every hard-search or limits finding of a verdict asks for the case tool")
+            return None
+        st["result"] = "fail"
+        left = "" if ss["minutes"] is None else f" ({max(0, int(L.seal_min()) - ss['minutes'])} min left of {int(L.seal_min())})"
+        raise Stop(f"no sealed battery yet: the verifier seals stage {n} first{left}")
+    ids = [r["id"] for r in seal["rows"]]
+    limit = env_num("DF_READY_TEST_MAX", 900)
+    for mode, setting in ms:
+        with Served(folder, setting) as s:
+            res, code, last = run_tests(repo, n, seal["tests"], s.url, mode, setting, limit)
+        items, fails = judge_tests(res, code, last, ids, mode)
+        st["items"].update(items)
+        st.setdefault("fails", []).extend(fails)
+    st["detail"] = f"seal {seal['commit'][:12]}" + (f" (tests of its repair {seal['tests'][:12]})" if seal.get("repair") else "") + f": {sum(1 for v in st['items'].values() if v == OK)} of {len(st['items'])} in {len(ms)} mode(s)"
+    st["categories"] = categories(seal["rows"], st["items"])
+    bad = [c for c, v in st["categories"].items() if v != "pass"]
+    if bad:
+        st["detail"] = "categories failing: " + "; ".join(f"{c} {st['categories'][c]}" for c in bad) + "; " + st["detail"]
+        for c in bad:
+            say(f"CATEGORY {c} {st['categories'][c]}" + (f": {DESIGN}" if c == "no-fix-beside-fix" else ""))
+    if st.get("fails"):
+        st["result"] = "fail"
+        raise Stop(f"{len(st['fails'])} failing test(s) of the sealed battery" + (f", categories {', '.join(bad)}" if bad else ""))
+    st["result"] = "pass"
+    return seal
+
+
+def limit_reading(repo, n, rev, wrap=None):
+    p = subprocess.run((wrap or []) + [os.path.join(HERE, "dflimit"), str(n), "--rev", rev, "--repo", repo], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, pass_fds=L.KIT.fds(wrap))
+    first = next((l for l in p.stdout.splitlines() if l.startswith("STATUS")), "")
+    d = L.read_receipt(repo, "limit", rev) or {}
+    ratio = 0.0
+    for m in re.finditer(r"([\d.]+)/([\d.]+)", str(d.get("worst") or "")):
+        try:
+            ratio = max(ratio, float(m.group(1)) / float(m.group(2)))
+        except (ValueError, ZeroDivisionError):
+            pass
+    return p.returncode, first, d, ratio
+
+
+def step_limits(repo, n, rev, st, warns, wrap=None):
+    declared = L.read_limits(repo, n)
+    if declared.get("none"):
+        st["result"], st["detail"] = "pass", "no limit stated"
+        return
+    rc, first, d, ratio = limit_reading(repo, n, rev, wrap)
+    readings = [(rc, first, d.get("result"), ratio)]
+    if rc in (0, 1) and (d.get("result") in ("over",) or ratio > 0.9):
+        rc, first, d, ratio = limit_reading(repo, n, rev, wrap)
+        readings.append((rc, first, d.get("result"), ratio))
+    st["items"] = {f"reading {i}": f"{r[2] or 'none'} worst {r[3]:.2f} of the limit" for i, r in enumerate(readings, 1)}
+    words = [r[2] for r in readings]
+    if rc == 3 and len(readings) == 1:
+        st["result"], st["detail"] = "warn", f"limit unverified: {short(first, 120)}"
+        warns.append("limit unverified: the machine was busy")
+        return
+    if rc == 2 or (readings[-1][0] not in (0, 1, 3)):
+        st["result"], st["detail"] = "fail", short(first, 160)
+        raise Stop(f"the limit tool could not run: {short(first, 160)}")
+    if all(w == "over" for w in words) and len(words) == 2:
+        st["result"], st["detail"] = "fail", f"over in both readings: {short(d.get('worst'), 120)}"
+        raise Stop("a stated limit is over in both readings")
+    if words[-1] in ("unreached", "error"):
+        st["result"], st["detail"] = "fail", f"{words[-1]}: {short(first, 140)}"
+        raise Stop(f"the limit run says {words[-1]}")
+    st["result"] = "warn" if "thin" in words or "over" in words else "pass"
+    st["detail"] = " then ".join(f"{w} (worst {r:.2f})" for w, r in ((x[2], x[3]) for x in readings))
+    if st["result"] == "warn":
+        warns.append(f"limit {st['detail']}")
+
+
+def step_worlds(repo, n, rev, folder, ms, st, warns, case=None, wrap=None, case_seeds=False):
+    if L.simulator_off():   # by configuration, not a cut measurement: the run decides with the other steps (§11.33)
+        st["result"], st["detail"] = "not applicable", L.SIM_OFF + " (DF_SIMULATOR_USE=off)"
+        return {}
+    items, fails, values, err = run_worlds(repo, n, rev, folder, ms, case, wrap, case_seeds)
+    if err:
+        st["result"], st["detail"] = "not measured", err
+        warns.append(f"worlds not measured: {err}")
+        return {}
+    st["items"].update(items)
+    st["fails"] = fails
+    cut = sum(1 for v in items.values() if v.startswith("not measured"))
+    st["detail"] = f"{sum(1 for v in items.values() if v == OK)} of {len(items)} valid in {len(ms)} mode(s), strict limit" + (
+        f", {cut} cut at the end of its take (not measured)" if cut else "")
+    if cut:
+        warns.append(f"{cut} world(s) cut at the end of their take: not measured")
+    if fails:
+        st["result"] = "fail"
+        raise Stop(f"{len(fails)} generated world(s) invalid")
+    st["result"] = "pass"
+    return values
+
+
+def step_tests(repo, n, folder, ms, ids, st, what, wrap=None):
+    """Run the tests ids of stage n as in HEAD against the product in folder, in every mode. wrap: one take of the
+    machine lock per mode; a take cut at its end leaves the step not measured (never a pass)."""
+    head = L.git(repo, "rev-parse", "HEAD").strip()
+    for mode, setting in ms:
+        with Served(folder, setting) as s:
+            res, code, last = run_tests(repo, n, head, s.url, mode, setting, env_num("DF_READY_TEST_MAX", 900),
+                                        wrap=wrap)
+        if wrap and code == 124:
+            st["result"], st["detail"] = "not measured", f"the {what} run in {mode} mode was cut at the end of its take"
+            return
+        items, fails = judge_tests(res, code, last, ids, mode)
+        st["items"].update(items)
+        st.setdefault("fails", []).extend(fails)
+    st["detail"] = f"{sum(1 for v in st['items'].values() if v == OK)} of {len(st['items'])} {what} test runs pass"
+    if st.get("fails"):
+        st["result"] = "fail"
+        raise Stop(f"{len(st['fails'])} {what} test run(s) fail")
+    st["result"] = "pass"
+
+
+def case_part(repo, n, c):
+    """What else a case that said block failed besides its worlds, for its replay: ('limits', None) when its limit
+    run failed; ('search', [test ids]) when its hard-search tests failed (the tests that failed in it and the case's
+    own late test, when it is a test of the stage in HEAD); (None, None) when it failed at its worlds."""
+    if c.get("stopped") == "limits":
+        return "limits", None
+    if c.get("stopped") == "search":
+        step = next((s for s in c.get("steps") or [] if s.get("name") == "search"), {})
+        ids = []
+        for k, v in (step.get("items") or {}).items():
+            tid = k.rsplit("@", 1)[0]
+            if v != OK and tid not in ids and not tid.startswith("suite"):
+                ids.append(tid)
+        cid = str(c.get("id") or "")
+        if cid and cid not in ids and cid.split("::")[-1].split(".")[-1] in (L.test_names(repo, n) or set()):
+            ids.append(cid)
+        return "search", ids or None
+    return None, None
+
+
+def step_cases(repo, n, rev, folder, ms, st, warns, steps=()):
+    """The cases that said BLOCK: the open ones, and the ones a readiness run cleared, which stay regression tests
+    (MODELO_V12 §11.47): a cleared case that fails again is reopened (a REGRESSION line, and it holds the next READY
+    and the close as any open case)."""
+    opened = L.open_cases(repo, n)
+    loose = L.cleared_cases(repo, n)
+    loose_ids = {c.get("id") for c in loose}
+    if not opened and not loose:
+        st["result"], st["detail"] = "pass", "no case open"
+        return
+    bad = []
+    for c in opened + loose:
+        sub = {"items": {}}
+        try:
+            step_worlds(repo, n, rev, folder, ms, sub, warns, c.get("case"))
+            if sub.get("result") == "not applicable":   # the simulator is off: the case's other part decides (§11.33)
+                sub["result"] = "pass"
+            part, ids = case_part(repo, n, c)   # the part that failed is replayed too: worlds alone do not clear it
+            if sub.get("result") == "pass" and part == "limits":
+                # its limit run is this readiness run's own limits step on the same revision (step 3, passed to get
+                # here): a pass or a thin run clears it, a run judged on a busy machine does not
+                lim = next((x for x in steps if x.get("name") == "limits"), None)
+                if lim is None:
+                    sub = {"items": {}}
+                    step_limits(repo, n, rev, sub, warns)
+                else:
+                    sub = {"items": {}, "result": lim.get("result"), "detail": lim.get("detail")}
+                if sub.get("result") == "warn" and str(sub.get("detail") or "").startswith("limit unverified"):
+                    sub["result"] = "not measured"
+                if sub.get("result") not in ("pass", "warn", "not measured"):
+                    raise Stop(f"its limit run is {sub.get('result')}: {sub.get('detail')}")
+            elif sub.get("result") == "pass" and part == "search":
+                sub = {"items": {}}
+                if not ids:
+                    raise Stop("its hard-search tests failed and none of them can be named to run again")
+                step_tests(repo, n, folder, ms, ids, sub, "hard-search")
+                if sub.get("result") != "pass":
+                    raise Stop(f"its hard-search tests are {sub.get('result')}: {sub.get('detail')}")
+            st["items"][c.get("id")] = OK if sub.get("result") in ("pass",) or (part == "limits" and sub.get("result") == "warn") \
+                else f"{sub.get('result')}: {sub.get('detail')}"
+            if part:
+                say(f"REPLAY case {c.get('id')}: its worlds and its {part}" + (f" ({' '.join(ids[:4])})" if ids else "")
+                    + f": {'pass' if st['items'][c.get('id')] == OK else st['items'][c.get('id')]}")
+        except Stop as e:
+            st["items"][c.get("id")] = f"fail: {e}"
+            bad.append(f"case {c.get('id')}: {e}")
+    for cid in sorted(loose_ids):
+        v = st["items"].get(cid)
+        if v and v != OK:   # a cleared case fails again: reopened, a regression (MODELO_V12 §11.47)
+            st.setdefault("reopened", []).append(cid)
+            say(f"REGRESSION: case {cid} was cleared and fails again at {rev[:12]}: reopened")
+            st["items"][cid] = v if not v.startswith("fail") else f"fail (reopened){v[4:]}"
+    st["detail"] = (f"{len(opened)} open case(s), {len(loose)} cleared case(s) replayed as regression tests: "
+                    + ", ".join(f"{k} {v.split(':')[0]}" for k, v in st["items"].items()))
+    st["fails"] = bad
+    if bad:
+        st["result"] = "fail"
+        raise Stop(f"a case that said BLOCK still fails ({bad[0]})")
+    st["result"] = "pass"
+
+
+def step_improvement(repo, n, rev, st):
+    """The product carries a patch of the quality lane: the lane's rules decide whether it may go out (MODELO_V12 R-19,
+    R-13): a withdrawn patch leaves the READY, one improvement per READY, only in the lane's stages and while the lane
+    is open, at most one BLOCK caused by an improvement before the PASS, the auditor's patch cited by the builder, and
+    its gain receipt won (over the candidate before the PASS, over the anchor on this very product after it)."""
+    why = L.lane_refusal(repo, n, rev)
+    imp = L.ready_improvement(repo, n, rev)
+    st["detail"] = why or (imp or "the lane's patches it carries were in the previous READY")
+    if why:
+        st["result"] = "fail"
+        raise Stop(f"improvement: {why}")
+    st["result"] = "pass"
+
+
+# ---------------------------------------------------------------- maintainability: only what a tool detects (R-29)
+# What blocks is what this scan finds, never a seat's judgement (MODELO_V12 R-29, M8): a file left by an experiment, a
+# top-level definition nothing uses (dead code) and a large duplicated block. A judgement of style goes into a verdict
+# as a warn: line, never as a ground for a BLOCK (the gate tool checks it).
+EXP_NAME = re.compile(r"(^|[._\-])(scratch|experiments?|exp|tmp|temp|draft|backup|bak|old|orig|copy|wip|trial|playground|sandbox)([._\-]|\d|$)")
+EXP_EXT = (".bak", ".orig", ".rej", ".old", ".tmp", ".swp", ".swo", ".ipynb")
+SOURCE_EXT = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".html", ".htm", ".go", ".rs", ".java", ".rb", ".sh")
+SKIP_DIRS = (".git", "__pycache__")   # §11.54(h): the whole tree of the stage, bar what is declared generated
+
+
+def generated_patterns():
+    """The paths of the stage folder the specification or the package declares as generated (§11.54(h)): globs relative
+    to the stage folder in DF_GENERATED_PATTERNS (colon-separated, set from the package's configuration as the
+    specification's own patterns are). Nothing else is left out of the maintainability scan."""
+    return [p.strip().strip("/") for p in os.environ.get("DF_GENERATED_PATTERNS", "").split(":") if p.strip()]
+
+
+def generated(rel, pats):
+    import fnmatch
+    return any(fnmatch.fnmatch(rel, p) or rel == p or rel.startswith(p + "/") for p in pats)
+JS_FN = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(", re.M)
+
+
+def dup_lines():
+    """The size of a duplicated block that blocks: DF_UPKEEP_DUP_LINES, else 15 non-blank lines (the model fixes no
+    number: an open question of this block)."""
+    return int(env_num("DF_UPKEEP_DUP_LINES", 15))
+
+
+def product_files(folder):
+    """(relative path, absolute path) of the product: the stage folder outside its tests (the verifier's)."""
+    out, pats = [], generated_patterns()
+    for root, dirs, files in os.walk(folder):
+        rel_root = os.path.relpath(root, folder)
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (rel_root == "." and d == "tests"))
+        for f in sorted(files):
+            rel = os.path.normpath(os.path.join(rel_root, f))
+            if not generated(rel, pats):
+                out.append((rel, os.path.join(root, f)))
+    return out
+
+
+def experiment_files(files):
+    """Files left by an experiment: by name (a part of the path named scratch, tmp, old, copy, ...) or kind (.bak,
+    .orig, .ipynb, a name ending in ~)."""
+    bad = []
+    for rel, _p in files:
+        parts = rel.lower().split(os.sep)
+        stem = [os.path.splitext(x)[0] if i == len(parts) - 1 else x for i, x in enumerate(parts)]
+        if rel.endswith("~") or rel.lower().endswith(EXP_EXT) or any(EXP_NAME.search(x) for x in stem):
+            bad.append(rel)
+    return bad
+
+
+def read_text(path):
+    try:
+        raw = open(path, "rb").read()
+        return None if b"\0" in raw[:8192] or len(raw) > 2_000_000 else raw.decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def code_only(rel, t):
+    """The text of a source file without its comments: a name that only a comment says is named nowhere (§11.54(h))."""
+    if rel.endswith(".py"):
+        import io, tokenize
+        try:
+            toks = [x for x in tokenize.generate_tokens(io.StringIO(t).readline) if x.type != tokenize.COMMENT]
+            return " ".join(x.string for x in toks)
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            return re.sub(r"(?m)#.*$", "", t)
+    if rel.endswith((".sh", ".rb")):
+        return re.sub(r"(?m)(^|\s)#.*$", r"\1", t)
+    t = re.sub(r"<!--.*?-->", " ", t, flags=re.S) if rel.endswith((".html", ".htm")) else t
+    return re.sub(r"(?m)(^|[\s;{}()])//.*$", r"\1", re.sub(r"/\*.*?\*/", " ", t, flags=re.S))
+
+
+def dead_code(files, texts):
+    """Top-level definitions no file of the stage folder (its tests included) names again outside a comment: Python
+    functions and classes without a decorator (a decorator registers them), and JavaScript functions. [(rel, line, name)]."""
+    import ast
+    words = {}
+    for rel, t in texts.items():
+        for w in re.findall(r"[A-Za-z_$][\w$]*", code_only(rel, t)):
+            words[w] = words.get(w, 0) + 1
+    out = []
+    for rel, t in texts.items():
+        if not rel.endswith(SOURCE_EXT) or rel.split(os.sep)[0] == "tests":
+            continue
+        defs = []
+        if rel.endswith(".py"):
+            try:
+                tree = ast.parse(t)
+            except (SyntaxError, ValueError):
+                continue
+            defs = [(x.lineno, x.name) for x in tree.body
+                    if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not x.decorator_list]
+        elif rel.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm")):
+            defs = [(t.count("\n", 0, m.start(1)) + 1, m.group(1)) for m in JS_FN.finditer(t)]
+        for line, name in defs:
+            if name.startswith("__") or name in ("main",):
+                continue
+            if words.get(name, 0) <= 1:
+                out.append((rel, line, name))
+    return out
+
+
+def duplicates(texts, k):
+    """Blocks of k or more non-blank lines (each of 4 characters or more once trimmed) that appear twice, in one file
+    or in two. [(rel, line, rel2, line2)], one per pair of places."""
+    seen, out, pairs = {}, [], set()
+    for rel, t in sorted(texts.items()):
+        if not rel.endswith(SOURCE_EXT):
+            continue
+        lines = [(i + 1, " ".join(x.split())) for i, x in enumerate(t.splitlines())]
+        lines = [(i, x) for i, x in lines if len(x) >= 4]
+        last = {}
+        for j in range(len(lines) - k + 1):
+            key = "\n".join(x for _i, x in lines[j:j + k])
+            here = (rel, lines[j][0])
+            if key in seen:
+                there = seen[key]
+                pair = (there[0], rel)
+                # one report per pair of places: a run of overlapping windows is the same block
+                if pair not in pairs and not (there[0] == rel and here[1] - there[1] < k):
+                    pairs.add(pair)
+                    out.append((there[0], there[1], rel, here[1]))
+            else:
+                seen[key] = here
+            last[key] = here
+    return out
+
+
+def upkeep_scan(folder):
+    """{"experiment": [...], "dead": [...], "duplicate": [...]}: what the maintainability scan finds in the product."""
+    files = product_files(folder)
+    texts = {}
+    for rel, p in files:
+        if rel.endswith(SOURCE_EXT):
+            t = read_text(p)
+            if t is not None:
+                texts[rel] = t
+    for rel, p in product_files(os.path.join(folder, "tests")) if os.path.isdir(os.path.join(folder, "tests")) else []:
+        if rel.endswith(SOURCE_EXT):   # the tests name product code too: what they use is not dead
+            t = read_text(p)
+            if t is not None:
+                texts[os.path.join("tests", rel)] = t
+    k = dup_lines()
+    return {"experiment": [f"experiment file {r}" for r in experiment_files(files)],
+            "dead": [f"dead code {r}:{ln} {nm} (defined, named nowhere else)" for r, ln, nm in dead_code(files, texts)],
+            "duplicate": [f"duplicated block of {k}+ lines {a}:{la} and {b}:{lb}" for a, la, b, lb in duplicates(texts, k)]}
+
+
+def step_upkeep(repo, n, folder, st):
+    found = upkeep_scan(folder)
+    allf = [x for v in found.values() for x in v]
+    st["items"] = {k: (OK if not v else f"fail: {len(v)}: {short(v[0], 120)}") for k, v in found.items()}
+    st["detail"] = ("nothing found" if not allf else ", ".join(f"{len(v)} {k}" for k, v in found.items() if v)) + \
+        f" (experiment files, dead code, duplicated blocks of {dup_lines()}+ lines)"
+    st["fails"] = allf[:30]
+    if allf:
+        st["result"] = "fail"
+        raise Stop(f"the maintainability scan found {len(allf)}: {short(allf[0], 120)}")
+    st["result"] = "pass"
+
+
+# ---------------------------------------------------------------- the interface: deterministic checks (R-28)
+def browser_ready():
+    """(True, path) when the interface tool's browser (node with playwright and its chromium) is on this machine,
+    else (False, why)."""
+    try:
+        ld = importlib.machinery.SourceFileLoader("_dfui", os.path.join(HERE, "dfui"))
+        U = importlib.util.module_from_spec(importlib.util.spec_from_loader("_dfui", ld)); ld.exec_module(U)
+        p = subprocess.run(["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"],
+                           capture_output=True, text=True, env=U.node_env(), timeout=60, stdin=subprocess.DEVNULL)
+        exe = p.stdout.strip()
+        if p.returncode == 0 and exe and os.path.exists(exe):
+            return True, exe
+        return False, short(p.stderr.strip().splitlines()[-1] if p.stderr.strip() else f"no chromium at {exe or 'its path'}", 120)
+    except Exception as e:  # noqa: BLE001
+        return False, f"{type(e).__name__}: {short(e, 100)}"
+
+
+def interface_asked(repo):
+    """True when the evaluation note of stage 2 (in HEAD) says interface: yes."""
+    note = L.show(repo, "HEAD", L.evaluation_path(L.UI_STAGE)) or ""
+    return bool(re.search(r"^[\s>*\-]*interface:\s*yes\b", note, re.M | re.I))
+
+
+def step_interface(repo, n, rev, folder, st, steps=()):
+    """From stage 2 on: the interface tool's deterministic checks (--measures: no look, no review, no judge) on the
+    product of stage n served in its default mode, with the states file of stage 2 as at rev. The delivered browser
+    checks of stage 2 are the check step's (its claim covers every suite up to n). Without the browser: not measured.
+    Its duration is in the receipt."""
+    rel = f"stage-{L.UI_STAGE}/{L.ui_states_rel()}"
+    text = L.show(repo, rev, rel)
+    if text is None:
+        if interface_asked(repo):
+            st["result"] = "fail"
+            raise Stop(f"no states file {rel} in {rev[:12]} for the interface checks (the evaluation note of stage "
+                       f"{L.UI_STAGE} says interface: yes)")
+        st["result"], st["detail"] = "pass", f"no interface (no {rel}, the evaluation note of stage {L.UI_STAGE} does not say interface: yes)"
+        return
+    ok, why = browser_ready()
+    if not ok:   # without the browser nothing is measured: never a pass (R-28, R-10)
+        st["result"], st["detail"] = "not measured", f"no browser for the interface checks: {why}"
+        return
+    chk = next((x for x in steps if x.get("name") == "check"), {})
+    out = tempfile.mkdtemp(prefix="ready-ui-")
+    rep, line, rc = None, "", None
+    try:
+        path = os.path.join(out, "states.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        env = dict(os.environ, DF_REPO=repo)
+        with Served(folder, None) as s:
+            t0 = time.time()
+            try:
+                p = subprocess.run([os.path.join(HERE, "dfui"), "--url", s.url, "--states", path, "--measures", "--out",
+                                    os.path.join(out, "shots"), "--json", os.path.join(out, "report.json")], capture_output=True,
+                                   text=True, stdin=subprocess.DEVNULL, env=env, timeout=env_num("DF_READY_UI_MAX", 900))
+                rc = p.returncode
+                lines = p.stdout.splitlines()
+                fatal = bool(lines) and lines[0].startswith("STATUS fail")   # dfui's FAILED line, not its failed-request evidence
+                line = next((l for l in lines if l.startswith("FAILED" if fatal else "RESULT")), short(p.stderr.strip()[-160:], 160))
+            except subprocess.TimeoutExpired:
+                rc, line = None, f"the interface checks ran over {int(env_num('DF_READY_UI_MAX', 900))} s"
+            st["ui_seconds"] = round(time.time() - t0, 1)
+        try:
+            rep = json.load(open(os.path.join(out, "report.json"))) if rc == 0 else None
+        except (OSError, ValueError):
+            rep = None
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+    if rep is None:
+        if rc == 2 and not line.startswith("FAILED browser"):   # the page itself failed: that is the product's fault
+            st["result"], st["items"] = "fail", {"interface measures": f"fail: {short(line, 120)}"}
+            raise Stop(f"the interface checks could not load the page: {short(line, 140)}")
+        st["result"], st["detail"] = "not measured", f"the interface checks did not run: {short(line, 140)}"
+        return
+    defects, missing = rep.get("defects") or [], rep.get("missing") or []
+    st["items"] = {"interface measures": OK if not (defects or missing) else f"fail: {len(defects)} defect(s), {len(missing)} missing"}
+    st["detail"] = (f"{'clean' if not (defects or missing) else f'{len(defects)} defect(s), {len(missing)} missing'} on "
+                    f"{rel} at widths {','.join(map(str, rep.get('widths') or []))}, default mode, "
+                    f"in {st.get('ui_seconds')} s (deterministic checks only, no judge); the delivered browser checks of "
+                    f"stage {L.UI_STAGE} in the check step ({chk.get('detail') or 'not run'})")
+    st["fails"] = [f"DEFECT {d}" for d in defects[:20]] + [f"MISSING {m}" for m in missing[:10]]
+    if defects or missing:
+        st["result"] = "fail"
+        raise Stop(f"the interface checks found {len(defects)} defect(s) and {len(missing)} missing")
+    st["result"] = "pass"
+
+
+# ---------------------------------------------------------------- whole runs
+def readiness(repo, n, rev, tree, seat):
+    """The full readiness run of rev. Returns the receipt dict (done)."""
+    warns, steps = [], []
+    seal = L.seal_commit(repo, n)   # the receipt carries the seal it was made under: gate 3 wants the current one (D10)
+    rec = Receipt(repo, "ready", tree, {"tool": "ready", "stage": int(n), "tree": tree, "rev": rev, "seat": seat,
+                                       "seal": seal["id"] if seal else None, "lock_pid": L.lock_pid_now(),
+                                       "simulator": "off" if L.simulator_off() else "on", **L.KIT.config_fields(),
+                                       "state": "running", "pid": os.getpid(), "started": time.time(), "steps": steps})
+    tmp = tempfile.mkdtemp(prefix="ready-p-")
+    stopped, why, values, fault = None, None, {}, False
+    prev, regs, gone, repeated = None, [], [], False
+    try:
+        if not extract(repo, rev, f"stage-{int(n)}", tmp):
+            raise Stop(f"stage-{n} is not in {rev[:12]}")
+        folder = os.path.join(tmp, f"stage-{int(n)}")
+        ms = modes(repo, rev, n, warns)
+        plan = [("check", lambda st: step_check(repo, n, rev, st)),
+                ("upkeep", lambda st: step_upkeep(repo, n, folder, st)),
+                ("battery", lambda st: step_battery(repo, n, rev, folder, ms, st, warns)),
+                ("limits", lambda st: step_limits(repo, n, rev, st, warns)),
+                ("worlds", lambda st: values.update(step_worlds(repo, n, rev, folder, ms, st, warns) or {})),
+                ("cases", lambda st: step_cases(repo, n, rev, folder, ms, st, warns, steps))]
+        if L.carried(repo, n, rev)["applied"]:   # the quality lane's rules first: the cheapest step (R-19, R-13)
+            plan.insert(0, ("improvement", lambda st: step_improvement(repo, n, rev, st)))
+        if int(n) >= 2:   # R-28: the interface's deterministic checks in every stage from 2 on
+            plan.append(("interface", lambda st: step_interface(repo, n, rev, folder, st, steps)))
+        for name, fn in plan:
+            st = {"name": name, "result": "running", "items": {}}
+            steps.append(st)
+            rec.write()
+            t0 = time.time()
+            try:
+                fn(st)
+            except Stop as e:
+                stopped, why = name, str(e)
+            st["seconds"] = round(time.time() - t0, 1)
+            if stopped and not st.get("detail"):
+                st["detail"] = why
+            say(f"STEP {name} {st['result']} {st['seconds']:.0f} s: {st.get('detail', '')}")
+            for f in (st.get("fails") or [])[:20]:
+                say(f"FAILED {f}")
+            if stopped:
+                break
+        prev = last_accepted(repo, n, tree)
+        regs = regressed(prev, steps)
+        if regs:   # S3: run again what regressed, on the same product, before it counts
+            try:
+                regs, gone = repeat_regressed(repo, n, rev, folder, ms, regs)
+            except Exception as e:  # noqa: BLE001  the repeat could not run: every regression counts
+                warns.append(f"the regressions could not be run again: {type(e).__name__}: {short(e, 120)}")
+            repeated = True
+    except Stop as e:
+        stopped, why = stopped or "setup", str(e)
+    except Fault as e:   # the machine's fault (serving, test runner): not measured, never a verdict on the product
+        stopped, why, fault = stopped or (steps[-1]["name"] if steps else "setup"), f"fault of the tool: {short(e, 160)}", True
+        warns.append(why)
+        if steps and steps[-1].get("result") == "running":
+            steps[-1]["result"], steps[-1]["detail"] = "not measured", str(e)
+    except Exception as e:  # noqa: BLE001  a fault of the tool: not measured, never a pass
+        stopped, why, fault = stopped or "setup", f"fault of the tool: {type(e).__name__}: {short(e, 160)}", True
+        warns.append(why)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    quick = None
+    if values:
+        quick = " | ".join(f"{m} mean {sum(v) / len(v):.3f} over {len(v)}" for m, v in values.items() if v) or None
+        if quick:
+            say(f"QUICK {quick} (orientation only, never a decision)")
+    if not repeated:
+        prev = last_accepted(repo, n, tree)
+        regs = regressed(prev, steps)
+    cap = None
+    if regs and prev:   # C8 (§11.52 c): at the 2nd regression of the stage, the last accepted revision and how to restore it
+        k = regression_count(repo, n, tree, True)
+        if k >= REGRESSION_CAP:
+            cap = {"count": k, "accepted": prev.get("rev"), "command": f"dfstage restore {int(n)} {prev.get('rev')}"}
+    regs_gone = [regression_line(prev, rev, s_, k_, gone=True) for s_, k_ in gone]
+    regs = [regression_line(prev, rev, s_, k_) for s_, k_ in regs]
+    # "Not measured" is never a pass (MODELO_V12 A3, D7): a step not measured, a world or a case cut or not played,
+    # a limit unverified on a busy machine make the run an error (no verdict on the product), never a pass.
+    unmeasured = unmeasured_steps(steps)
+    if unmeasured and not stopped and not fault:
+        why = "not measured: " + "; ".join(unmeasured[:3])
+        warns.append(why)
+    result = "error" if fault or (unmeasured and not stopped) else "fail" if stopped else "pass"
+    # the receipt names what was not measured: every reader takes it as "not measured" (asked again), never as a pass
+    # nor as a fault of the tool that lets a READY out marked (R-10, A9)
+    rec.done(result=result, stopped=stopped, why=why, warns=warns, quick=quick, regressions=regs, regressions_gone=regs_gone,
+             regression_cap=cap,
+             unmeasured=(unmeasured if unmeasured and not stopped and not fault else None),
+             categories=next((x.get("categories") for x in steps if x["name"] == "battery" and x.get("categories")), None),
+             accepted=prev.get("rev") if prev else None, improvement=L.ready_improvement(repo, n, rev),
+             interface_s=next((x.get("ui_seconds") for x in steps if x["name"] == "interface"), None))
+    return rec.d
+
+
+def unmeasured_steps(steps):
+    """What of a run was not measured: [text], one per step."""
+    out = []
+    for s in steps:
+        cut = [k for k, v in (s.get("items") or {}).items() if str(v).startswith("not measured")]
+        if s.get("result") == "not measured":
+            out.append(f"{s['name']}: {short(s.get('detail') or 'not measured', 100)}")
+        elif s.get("name") == "limits" and str(s.get("detail") or "").startswith("limit unverified"):
+            out.append(f"limits: {short(s.get('detail'), 100)}")
+        elif cut:
+            out.append(f"{s['name']}: {len(cut)} item(s) not measured ({', '.join(cut[:3])})")
+    return out
+
+
+def verify(repo, n, rev, tree):
+    """The verifier: the tool's readiness receipt for the product (run when missing), its own limit run and its own
+    conformity run."""
+    d, state = L.ready_receipt(repo, n, rev)
+    here_conf = L.KIT.config_fields()["config_hash"]
+    if state in ("pass", "fail") and d.get("config_hash") != here_conf:   # made under another configuration (§11.44)
+        say(f"NOTE the readiness receipt of this product was made under another operator's configuration "
+            f"({d.get('config_hash') or 'none recorded'}, here {here_conf}): it is not reused")
+        state = "other configuration"
+    if state in ("pass", "fail"):
+        say(f"REUSE the readiness receipt of this product ({state}, made by {d.get('seat') or 'a seat'} at "
+            f"{time.strftime('%H:%M:%SZ', time.gmtime(float(d.get('ended') or 0)))}): its steps are not run again")
+    else:
+        say(f"NOTE no finished readiness receipt for this product ({state}): the tool runs it first")
+        d = readiness(repo, n, rev, tree, "verifier")
+        state = d.get("result")
+    p = subprocess.run([os.path.join(HERE, "dflimit"), str(n), "--rev", rev, "--repo", repo], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    lim = next((l for l in p.stdout.splitlines() if l.startswith("STATUS")), "STATUS error no answer")
+    say(f"LIMIT own run: {short(lim, 160)}")
+    rec = Receipt(repo, "conformity", tree, {"tool": "ready", "stage": int(n), "tree": tree, "rev": rev, "seat": "verifier",
+                                             "lock_pid": L.lock_pid_now(), **L.KIT.config_fields(), "state": "running", "pid": os.getpid(), "started": time.time(), "items": {}})
+    warns, fails = [], []
+    tmp = tempfile.mkdtemp(prefix="ready-c-")
+    try:
+        rows, _err = L.parse_battery(L.show(repo, "HEAD", L.battery_path(n)) or "")
+        ids = [r["id"] for r in rows if r["category"] == "conformity"] or None
+        if ids is None:
+            warns.append("no conformity test named in the battery file in HEAD: every test of the stage is run")
+        if not extract(repo, rev, f"stage-{int(n)}", tmp):
+            raise Stop(f"stage-{n} is not in {rev[:12]}")
+        folder = os.path.join(tmp, f"stage-{int(n)}")
+        head = L.git(repo, "rev-parse", "HEAD").strip()
+        for mode, setting in modes(repo, rev, n, warns):
+            with Served(folder, setting) as s:
+                res, code, last = run_tests(repo, n, head, s.url, mode, setting, env_num("DF_READY_TEST_MAX", 900))
+            items, f = judge_tests(res, code, last, ids, mode)
+            rec.d["items"].update(items)
+            fails += f
+        result = "fail" if fails else "pass"
+    except Stop as e:
+        result, fails = "fail", [str(e)]
+    except Fault as e:   # the machine's fault: the conformity run is not measured, never a failure of the product (D15)
+        result, fails = "error", [str(e)]
+    rec.done(result=result, fails=fails[:30], warns=warns)
+    say(f"CONFORMITY {result}: {sum(1 for v in rec.d['items'].values() if v == OK)} of {len(rec.d['items'])}")
+    for f in fails[:20]:
+        say(f"FAILED {f}")
+    lim_ok = lim.startswith("STATUS ok")
+    good = state == "pass" and lim_ok and result == "pass"
+    # a fault of a tool (the limit tool's own error, exit 2 or 3 with STATUS error; the readiness or conformity run
+    # not evaluated) is never a failure of the product: STATUS error, exit 3 (D15)
+    fault = (p.returncode in (2, 3) and not lim.startswith("STATUS fail")) or lim.startswith("STATUS error") or state == "error" or result == "error"
+    return good, ("error" if fault and not good else state), lim, result, rec.d
+
+
+def print_receipt(repo, n, rev, d, state):
+    if d is None:
+        status(f"STATUS fail ready stage {n} rev {rev[:12]}: not measured (no receipt for this product)")
+        return 1
+    if state in ("running", "not measured"):
+        status(f"STATUS {'ok' if state == 'running' else 'fail'} ready stage {n} rev {rev[:12]}: {state}")
+        return 0 if state == "running" else 1
+    status(f"STATUS {'ok' if state == 'pass' else 'fail'} ready stage {n} rev {rev[:12]}: {state}"
+        + (f", stopped at {d.get('stopped')} ({short(d.get('why'), 120)})" if d.get("stopped") else "") + f" in {d.get('duration_s')} s")
+    for line in L.ready_prose(d):
+        say(f"PROSE {line}")
+    return 0 if state == "pass" else 1
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0 if a else 2
+    if not a[0].isdigit():
+        status("STATUS fail usage: ready N [--rev REV] [--repo R] [--detach] [--show]"); return 2
+    L.operator_guard("ready")   # what it measures is the operator's, never a seat's environment (MODELO_V12 §11.44)
+    n = int(a[0])
+    opt = lambda k, d=None: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else d
+    rc, top = L.git_try(opt("--repo", "."), "rev-parse", "--show-toplevel")
+    if rc:
+        status("STATUS error not inside a git repository"); return 3
+    repo = top.strip()
+    rc, rev = L.git_try(repo, "rev-parse", "--verify", "-q", f"{opt('--rev', 'HEAD')}^{{commit}}")
+    if rc or not rev.strip():
+        status(f"STATUS fail no revision {opt('--rev', 'HEAD')}"); return 2
+    rev = rev.strip()
+    tree = L.product_tree(repo, rev, n)
+    if tree is None or not L.stage_tree(repo, rev, n):
+        status(f"STATUS fail stage-{n} is not in {rev[:12]}"); return 2
+    seat = os.environ.get("DF_SEAT", "")
+    if "--show" in a:
+        d, state = L.ready_receipt(repo, n, rev)
+        return print_receipt(repo, n, rev, d, state)
+    if "--detach" in a:
+        rid = f"ready-s{n}-{tree[:12]}-{int(time.time())}"
+        args = [x for x in a if x != "--detach"]
+        if "--rev" not in args:
+            args += ["--rev", rev]
+        if "--repo" not in args:
+            args += ["--repo", repo]
+        p = subprocess.run([os.path.join(HERE, "dfdetach"), "start", rid, "--repo", repo, "--max", str(int(env_num("DF_READY_MAX", 9000))),
+                            "--", sys.executable, os.path.realpath(__file__), *args], capture_output=True, text=True)
+        status(f"STATUS {'ok' if p.returncode == 0 else 'fail'} ready stage {n} rev {rev[:12]} detached as {rid}")
+        say(f"RECEIPT {L.receipt_path(repo, 'ready', tree)}")
+        say(f"NEXT ready {n} --rev {rev[:12]} --show (a receipt without done is not measured)")
+        return 0 if p.returncode == 0 else 3
+    if not L.lock_held():   # one take of class 1 for the whole run, asked with the tool's witness (§11.45)
+        L.KIT.exec_locked(1, f"{seat or 'seat'} ready s{n}", int(env_num("DF_READY_MAX", 9000)), "ready",
+                          [sys.executable, os.path.realpath(__file__), *a])
+    t0 = time.time()
+    if seat == "verifier":
+        good, state, lim, conf, _c = verify(repo, n, rev, tree)
+        d, _s = L.ready_receipt(repo, n, rev)
+        HELD[:0] = []
+        word = "ok" if good else "error" if state == "error" else "fail"
+        status_line = (f"STATUS {word} verify stage {n} rev {rev[:12]}: readiness {state}, own limit run "
+            f"{'pass' if lim.startswith('STATUS ok') else short(lim[7:], 60)}, own conformity {conf} in {int(time.time() - t0)} s")
+        say(f"TREE {tree}")
+        say("NEXT gate 3 asks a PASS for these three: the readiness receipt of the product, your limit run and your conformity run")
+        status(status_line)
+        return 0 if good else 3 if word == "error" else 1
+    d = readiness(repo, n, rev, tree, seat)
+    ok = d["result"] == "pass"
+    if d["result"] == "error":   # a fault of the tool is never a verdict on the product: STATUS error, exit 3
+        say(f"TREE {tree}")
+        if d.get("unmeasured"):   # not measured is never a pass, and no READY goes out on it (D7)
+            for u in d["unmeasured"][:6]:
+                say(f"NOT MEASURED {short(u, 160)}")
+            say(f"NEXT run ready {n} again: a run with something not measured counts for nothing (no READY, no PASS on it)")
+        else:
+            say(f"NEXT run it once more; if it fails again the message tool lets the READY through marked 'readiness not evaluated'")
+        status(f"STATUS error ready stage {n} rev {rev[:12]}: not evaluated ({short(d['why'], 160)})")
+        return 3
+    status_line = (f"STATUS {'ok' if ok else 'fail'} ready stage {n} rev {rev[:12]}: "
+                   + ("pass" if ok else f"stopped at {d['stopped']} ({short(d['why'], 160)})") + f" in {d['duration_s']} s")
+    say(f"TREE {tree}")
+    for w in d.get("warns") or []:
+        say(f"WARN {short(w, 200)}")
+    for r in (d.get("regressions") or []) + (d.get("regressions_gone") or []):
+        say(r)
+    cap = d.get("regression_cap")
+    if cap:
+        say(f"REGRESSION CAP stage {n}: regression {cap['count']} of the stage (C8, at most {REGRESSION_CAP - 1}): the last "
+            f"accepted revision is {cap['accepted']}")
+    for line in L.ready_prose(d):
+        say(f"PROSE {line}")
+    say(f"RECEIPT {L.receipt_path(repo, 'ready', tree)}")
+    if cap:
+        say(f"NEXT {cap['command']} (the builder goes back to the last accepted revision), then works from there")
+    elif ok:
+        say(f"NEXT dfgate 2 {n} --rev {rev[:12]} --record, commit the plan as READY, then dfmsg READY {n}: it prints the prose above")
+    else:
+        say(f"NEXT fix what stopped it, commit, and run ready {n} again on the new revision")
+    status(status_line)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001  a fault of the tool is never a verdict on the product
+        HELD.clear()
+        print(f"STATUS error ready not evaluated ({type(e).__name__}: {short(e, 160)})")
+        sys.exit(3)

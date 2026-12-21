@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""dfdefine new N | check N | update N | table N | seen N SET -- CMD | cross N | plan N | selftest N ID -- CMD... | seal N | repair N | born N   [--repo R]   (definition tool)
+
+new N       (verifier) create verification/statements-N.md with its format header; an existing list is kept
+check N     validate the list in the working tree: count per kind, open ids with and without a reading,
+            late ids. Fails on a format error, a duplicate id, or an id from before "Defined:" changed or removed
+update N    for a stage opened before the tools in use were installed: the kinds of line its list lacks (limits, areas,
+            closed sets, new elements), which of them a gate fails on, and the two recorded ways on: the verifier
+            adds the lines (the list only grows, so adding is allowed), or the lead records "Carried: stage N | what
+            its lists lack" in the Readings section of STATUS.md
+table N     the lines the verdict of each READY of stage N carries: one per area and per closed set of stages
+            1..N (area: NAME | checks K | passed P | new J; closed: NAME | ok). The gate tool asks a PASS for them
+seen N SET [--with NEW,...] [--rev REV] -- CMD   run CMD against the served revision: each line it prints is one value
+            the product shows or answers for the closed set SET; the tool compares them with the set and keeps the
+            receipt (verification/stage-N/seen.md). --with: the elements new in stage N present in the state CMD reads
+cross N     what the verdict of the READY of stage N needs besides its table, and what is still missing: every closed
+            set seen on that revision, each area of the earlier stages against each element new in stage N, and each
+            file of the earlier stage that stage N changed (verification/stage-N/cross.md:
+            cross AREA | meets: NEW = TEST; ... | apart: NEW = REASON; ...   and   change FILE | hunks K | touches: AREA, ... | case: TEST).
+            It orders the meetings still without a test, the likeliest to break first, and prints how many are left
+            and the stage's time left. Every verdict needs one tested meeting per earlier area. A PASS needs every
+            meeting tested and every element apart with its reason (three words or more). DF_CROSS_OPEN_MAX (default 0)
+            lets a PASS leave that share of the meetings as "NEW = open REASON" (met, not tested: an open risk the
+            verdict tells), never all of an area's
+plan N      (builder) create plan/stage-N.md, or merge into it: one "S-N.k | where:" line per id of the
+            committed list (HEAD) that the plan lacks, and the sections it lacks (a "## Design" section among them:
+            the design against the stated limits; gate 1 warns while it is not written); nothing already written
+            is touched
+selftest N ID -- CMD...   run CMD and add "ID | CMD | rc=K" to the plan under "Self test"
+seal N      (verifier) check the battery of stage N before it is sealed: verification/battery-N.txt, one line per test
+            of stage-N/tests as committed, "test: ID | category: CAT[ | k: K][ | limits: NAME, NAME | all]" (ID the
+            test function's name; "limits:" names the declared limits the test tries at once, by their names in the
+            statement list, or "all"), with every category: hard-search (a hard search at every declared bound), no-fix-beside-fix (an element with no fix
+            next to one with a fix, with "| k: K" for K = 1, 10 and 100, each at least once), bounds (the declared
+            bounds at once) and conformity. Without the file it writes the form with the test names. When the battery
+            holds, it prints the commit that seals it: subject "SEAL stage N" by the verifier. The readiness tool runs
+            the tests of that commit; a hard-search or limits finding whose test it does not name is late and asks
+            for the case tool (conformity, documentation and interface findings never do, when they have their
+            ground: an id of the statement list as it stood at the STAGE commit, before the seal, and for conformity
+            the words of that statement it breaks, in quotes; a battery test keeps its category whatever the verdict
+            calls it, MODELO_V12 §11.46). Due DF_SEAL_MIN (45)
+            minutes after the STAGE commit: later, the readiness tool runs without it ("WARN no sealed battery") and
+            every hard-search or limits finding asks for the case tool
+repair N    (verifier, R-52) one repair of the seal of stage N, once: when sealed tests break by themselves (an
+            exception of the test's own code, such as TypeError or NameError, while no product answers; probe against
+            a closed port), the verifier fixes them and commits the fix; this command checks that the battery rows and
+            the test names are the seal's, that every test function the seal did not break is unchanged, that the
+            sealed tests break and the fixed ones do not, and writes verification/seal-repair-N.json (signed). Then:
+            dfcommit verifier -m "SEAL stage N repair" -- verification/seal-repair-N.json. The readiness tool runs the
+            tests of the repair from then on; a second repair is ignored. It never changes what the battery asks of the
+            product: a new finding still goes through the case tool
+born N      (any seat) register R4 of the battery: per test of stage-N/tests, "TEST NAME | category C | at UTC | by
+            SEAT | before the seal|after the seal|no seal | commit H" (the first commit that wrote its function); the
+            seal's time; the auditor's files under audit/stage-N/ added after the seal; and the lines of indicators I5
+            and I11 (BLOCK verdicts of the stage with a finding of the hard-search family; 2 or more make it jump).
+            The verifier is the one owner of the late cases: a test written after the seal is late, and its finding
+            goes through the case tool (hard-search and limits families)
+
+Statement line:  S-N.k | explicit|implied|open | text      (open = the specification does not decide it)
+Beside the statements: "area: NAME" before the statements of each area; "closed NAME: V1, V2, ... | source: WORDS"
+for each set of values the specification closes (or "closed: none"); from stage 2 on, "new NAME: WHAT" for each
+element the stage adds (or "new: none | source: WORDS OF THE SPECIFICATION"); the stated limits (see the limit tool).
+An open id has a reading when the id appears as a whole word in STATUS.md of HEAD.
+Plan sections: Statements, Assumptions ("Assumption: S-N.k | default reading"), Risks, Self test, Measure, Gates.
+The gate tool writes the lines of "Gates". Clock for tests: DF_NOW (epoch seconds)."""
+import os, re, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import (out, die, toplevel, warn, short, show, git_try, statements_path, plan_path, parse_statements,
+                    read_statements, has_reading, parse_plan, plan_append, PLAN_SECTIONS, STATEMENT_KINDS)
+import _dfkit as _KIT; _KIT.guard("dfdefine")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+HINTS = {
+    "Statements": "<!-- one line per statement id: where the product attends it (file, function, route). Never empty. -->",
+    "Assumptions": "<!-- Assumption: S-N.k | the default reading applied to an open id that has no reading -->",
+    "Design": "<!-- the design against the stated limits: the guard of each element and its own caps, independent of the load; no budget or cap shared by every element (the sealed battery tries an element with no fix next to K = 1, 10 and 100 with one) -->",
+    "Risks": "<!-- build order by risk: what can fail first -->",
+    "Self test": "<!-- how each limit will be tried; the definition tool adds lines: ID | CMD | rc=K -->",
+    "Measure": "<!-- only when the stage has a measure: where the starting behaviour loses value, and the case sizes to measure -->",
+    "Gates": "<!-- written by the gate tool; do not edit -->",
+}
+
+
+def header(n):
+    return (f"# Statements stage {n}\n"
+            f"# One line per statement that is NEW in this stage (lines starting with # are comments):\n"
+            f"#   S-{n}.k | explicit|implied|open | text (a quote or a faithful paraphrase of the specification)\n"
+            f"# explicit = the specification says it. implied = it follows from it.\n"
+            f"# open = the specification does not decide it: it needs a reading, and the reading names this id.\n"
+            f"# k is a whole number from 1. Ids are unique and never reused.\n"
+            f"# An amendment to an earlier stage is a new line whose text names the old id.\n"
+            f"# Once the plan records \"Defined:\", this list only grows: never change or remove a line.\n"
+            f"# Areas: write 'area: NAME' on a line of its own before the statements of each area. The areas are the\n"
+            f"# specification's own headings plus what cuts across them (errors, access, repeats, concurrency, restart,\n"
+            f"# what one stage hands to the next, interface, limits). Every statement sits under one. Checks are spread\n"
+            f"# by area, not by number of cases: each area gets a normal case, a refusal, an edge and a state kept before\n"
+            f"# any area is deepened, and the verdict reports the checks and the pass rate of each area of stages 1..{n}.\n"
+            f"# Closed sets: where the specification fixes what the product may show or answer (the values of a field of an\n"
+            f"# answer, the text of a cell, the options of a choice, a code, the fields of a record), one line per set, or\n"
+            f"# 'closed: none'. What a request may carry is a limit or a statement, not a closed set:\n"
+            f"#   closed NAME: V1, V2, ... | source: the words of the specification that close the set, as written there\n"
+            f"# A closed set of an earlier stage is checked again in every later stage, on the states that stage adds: a\n"
+            f"# value outside its set is a finding unless a sentence of the specification allows it.\n"
+            f"# The verdict needs each closed set seen on the revision judged: dfdefine seen {n} NAME --with NEW,... -- CMD runs\n"
+            f"# your command, takes each line it prints as a value the product showed, and compares.\n"
+            + (f"# New elements: one line 'new NAME: WHAT IT IS' per operation, event, field, parameter or state this stage adds\n"
+               f"# (or 'new: none | source: the words of the specification that show it'). The verdict crosses them with every area of the earlier stages: an earlier rule holds on the\n"
+               f"# new elements too unless the specification changes it, and the earlier tests never ran on them: dfdefine cross {n}\n" if n > 1 else "") +
+            f"# open is also the kind of a point where two sentences of the specification meet and disagree: name both\n"
+            f"# in the text, so the choice is recorded as a reading and not made in silence.\n"
+            f"# The lines the verdict carries for all this: dfdefine table {n}\n"
+            f"# Stated limits are declared here too, one per line, each at the value the specification states; a later\n"
+            f"# stage's list repeats only what changes (lines of stages 1..{n} add up). The limit tool measures against them:\n"
+            f"#   limit resource cpu: 1          limit resource memory: 512m   (what the product is given when judged)\n"
+            f"#   limit time NAME: SECONDS       limit time NAME: SECONDS | METHOD PATH, ...   (each stated time; routes if it is theirs only)\n"
+            f"#   limit bound NAME: COUNT | source: the words of the specification that state the count, as written there\n"
+            f"#                                  (each stated count at its upper bound; \"concurrent\" is the requests in flight;\n"
+            f"#                                   a count the specification does not state is not declared)\n"
+            f"#   limits: none                   (the specification states no limit)\n"
+            f"# Validate with: dfdefine check {n}\n")
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def ids_line(ids, limit=14):
+    ids = list(ids)
+    return " ".join(ids[:limit]) + (f" (+{len(ids) - limit} more)" if len(ids) > limit else "") if ids else "none"
+
+
+def merged_plan(repo, n):
+    """(text, state, added ids, warnings): the plan in the working tree merged with the committed list."""
+    warns = []
+    items, errors = read_statements(repo, n, "HEAD")
+    if items is None:
+        items = []
+        warns.append(f"no committed statement list for stage {n} yet: the plan has no statement lines (run this again after the list is committed)")
+    elif errors:
+        warns.append(f"the committed list has {len(errors)} invalid line(s); only the valid ids are used")
+    old = show(repo, "WORKTREE", plan_path(n))
+    text = old if old is not None else f"# Plan stage {n}\n"
+    have = {l[3:].strip().lower() for l in text.splitlines() if l.startswith("## ")}
+    for title in PLAN_SECTIONS:
+        if title.lower() not in have:
+            text = text.rstrip("\n") + f"\n## {title}\n{HINTS[title]}\n"
+    parsed = parse_plan(text)
+    known = set(parsed["where"]) | set(re.findall(r"^\s*(S-\d+\.\d+)\b", "\n".join(parsed["sections"].get("statements", [])), re.M))
+    added = [it["id"] for it in items if it["id"] not in known]
+    for sid in added:
+        text = plan_append(text, "Statements", f"{sid} | where: ")
+    state = "created" if old is None else ("merged" if text != old else "unchanged")
+    return text, state, added, warns
+
+
+def cmd_new(repo, n):
+    rel = statements_path(n); path = os.path.join(repo, rel)
+    if os.path.exists(path):
+        out("ok", list=f"{rel} kept (it already exists; add lines to it)", next=f"dfdefine check {n}")
+        return
+    write(path, header(n))
+    out("ok", list=f"{rel} created",
+        format=f"S-{n}.k | explicit|implied|open | text",
+        next=f"write one line per new statement, run dfdefine check {n}, then commit it: dfcommit verifier -m \"NOTE stage {n} statements\" -- {rel}")
+
+
+def cmd_check(repo, n):
+    rel = statements_path(n)
+    text = show(repo, "WORKTREE", rel)
+    if text is None:
+        die(f"{rel} does not exist", next=f"dfdefine new {n}")
+    items, errors = parse_statements(text, n)
+    ids = {it["id"]: it for it in items}
+    late, notes = [], []
+    try:  # the list only grows once the plan in HEAD records Defined
+        plan = parse_plan(show(repo, "HEAD", plan_path(n)) or "")
+        d = plan["defined"]
+        if d and d["stage"] == n:
+            base = []
+            if d["statements"] != "none":
+                btext = show(repo, d["statements"], rel)
+                if btext is None:
+                    raise RuntimeError(f"list at {d['statements'][:12]} unreadable")
+                base, _ = parse_statements(btext, n)
+            for b in base:
+                cur = ids.get(b["id"])
+                if cur is None:
+                    errors.append(f"{b['id']} was in the list when the stage was defined and is gone: the list only grows")
+                elif cur["kind"] != b["kind"] or cur["text"] != b["text"]:
+                    errors.append(f"{b['id']} changed after the stage was defined: restore its line and add a new line that names it")
+            bids = {b["id"] for b in base}
+            late = [it["id"] for it in items if it["id"] not in bids]
+    except Exception as e:
+        notes.append(f"growth check not evaluated ({short(e, 80)})")
+    status = show(repo, "HEAD", "STATUS.md") or ""
+    opens = [it["id"] for it in items if it["kind"] == "open"]
+    read = [i for i in opens if has_reading(status, i)]
+    unread = [i for i in opens if i not in read]
+    count = " ".join(f"{k} {sum(1 for it in items if it['kind'] == k)}" for k in STATEMENT_KINDS) + f" total {len(items)}"
+    committed = show(repo, "HEAD", rel) == text
+    limits = None
+    try:  # the stated limits: declared here or in an earlier stage's list
+        from _dflib import parse_limits, read_limits, limit_sources, LIMIT_FORM
+        rows, bad, none = parse_limits(text)
+        errors += bad
+        bad_src, src_notes = limit_sources(rows, n)   # every declared bound quotes the specification
+        errors += bad_src
+        notes += src_notes
+        earlier = read_limits(repo, n - 1) if n > 1 else {"rows": [], "declared": False}
+        kinds = [x["kind"] for x in rows] + [x["kind"] for x in earlier["rows"] if (x["kind"], x["name"]) not in {(y["kind"], y["name"]) for y in rows}]
+        if kinds:
+            limits = " ".join(f"{k} {kinds.count(k)}" for k in ("resource", "time", "bound")) + (f" ({len(rows)} here)" if earlier["rows"] else "")
+        elif none or earlier["declared"]:
+            limits = "none"
+        elif not bad:
+            errors.append(f"no limit declared: one line per stated limit ({LIMIT_FORM}); every stated count needs its bound, every stated time its time")
+        if kinds and "time" in kinds and "bound" not in kinds:
+            notes.append("limits: a time is declared and no bound: a time is measured at the stated counts' upper bounds; declare them (limit bound NAME: COUNT)")
+    except Exception as e:
+        notes.append(f"limits not evaluated ({short(e, 80)})")
+    areas = sets = news = None
+    try:  # areas and closed sets: every statement under an area, the closed sets declared (or none) with their source
+        from _dflib import parse_defs, read_defs, closed_sources, DEFS_FORM, short as _short
+        d = parse_defs(text, n)
+        errors += d["errors"]
+        if items and not d["areas"]:
+            errors.append(f"no area declared: write 'area: NAME' on a line of its own before the statements of each area ({DEFS_FORM})")
+        elif d["loose"]:
+            errors.append(f"{len(d['loose'])} statement(s) sit under no area ({ids_line(d['loose'], 6)}): an 'area: NAME' line goes before them")
+        if d["areas"]:
+            per = {a: sum(1 for it in items if it.get("area") == a) for a in d["areas"]}
+            areas = f"{len(per)}: " + _short(", ".join(f"{a} {k}" for a, k in per.items()), 160)
+        bad_src, src_notes = closed_sources(d["closed"], n)
+        errors += bad_src
+        notes += src_notes
+        earlier = read_defs(repo, n - 1) if n > 1 else {"closed": [], "closed_declared": False, "areas": []}
+        if d["closed"] or earlier["closed"]:
+            sets = f"{len(d['closed'])} here" + (f", {len(earlier['closed'])} of earlier stages" if earlier["closed"] else "")
+        elif d["closed_none"] or earlier["closed_declared"]:
+            sets = "none"
+        elif items and not d["errors"]:
+            errors.append("no closed set declared: one line per set of values the specification closes "
+                          "(closed NAME: V1, V2, ... | source: WORDS), or 'closed: none'")
+        if n > 1:
+            from _dflib import parse_news, NEW_FORM
+            nw = parse_news(text)
+            errors += nw["errors"]
+            if items and not nw["news"] and not nw["none"] and not nw["errors"]:
+                errors.append(f"no new element declared: {NEW_FORM}; the verdict crosses each with the areas of the earlier stages (dfdefine cross {n})")
+            if nw["none"] and not nw["news"]:   # nothing new is a claim about the specification: it quotes it
+                from _dflib import none_source
+                why = none_source(nw["none_source"], n, "'new: none'")
+                if why:
+                    errors.append(why)
+            news = f"{len(nw['news'])}: " + _short(", ".join(nw["news"]), 120) if nw["news"] else ("none" if nw["none"] else None)
+        if earlier["closed"]:
+            notes.append(f"closed sets of earlier stages ({_short(', '.join(x['name'] for x in earlier['closed']), 90)}): check each again on the "
+                         f"states stage {n} adds; a value outside its set is a finding unless a sentence of the specification allows it")
+        if earlier["areas"]:
+            notes.append(f"{len(earlier['areas'])} area(s) of earlier stages: check each again where the new elements of stage {n} meet it "
+                         f"(the verdict's area line counts those checks under 'new')")
+        if len(items) >= 12 and not any(it["kind"] == "open" for it in items):
+            notes.append("no open statement: where two sentences of the specification meet and disagree, or it decides nothing, "
+                         "the point is an open line, so the choice is a recorded reading")
+    except Exception as e:
+        notes.append(f"areas and closed sets not evaluated ({short(e, 80)})")
+    facts = dict(count=count, areas=areas, closed=sets, new=news, limits=limits, open_read=ids_line(read), open_unread=ids_line(unread), late=ids_line(late),
+                 committed="yes" if committed else f"no (dfcommit verifier -m \"NOTE stage {n} statements\" -- {rel})")
+    for w in notes:
+        warn(w)
+    if errors:
+        die(f"{len(errors)} problem(s) in {rel}", error=[short(e, 150) for e in errors[:8]], **facts)
+    out("ok", **facts, next=f"the verdict of each READY carries one line per area and per closed set (dfdefine table {n}) and needs the cross pass (dfdefine cross {n})" if (areas or sets not in (None, "none")) else None)
+
+
+def cmd_update(repo, n):
+    """What the list of stage n lacks against what the tools in use ask, and the recorded ways on."""
+    from _dflib import parse_limits, read_limits, parse_defs, read_defs, parse_news, stage_carried, LIMIT_FORM, DEFS_FORM, NEW_FORM
+    rel = statements_path(n)
+    text = show(repo, "WORKTREE", rel)
+    if text is None:
+        die(f"{rel} does not exist", next=f"dfdefine new {n}")
+    items, _e = parse_statements(text, n)
+    lacks = []
+    if not read_limits(repo, n)["declared"] and not parse_limits(text)[0] and not parse_limits(text)[2]:
+        lacks.append(("limits", f"gates 1, 2 and 3 FAIL without them: {LIMIT_FORM}"))
+    d = parse_defs(text, n)
+    if items and (not d["areas"] or d["loose"]):
+        lacks.append(("areas", "no gate fails; without them the verdict has no table for this stage: 'area: NAME' on a line of its own before the statements of each area"))
+    if items and not d["closed"] and not d["closed_none"] and not (read_defs(repo, n - 1)["closed_declared"] if n > 1 else False):
+        lacks.append(("closed sets", "no gate fails; without them nothing is seen against a set: closed NAME: V1, V2, ... | source: WORDS, or closed: none"))
+    nw = parse_news(text)
+    car = stage_carried(repo, n)
+    if n > 1 and items and not nw["news"] and not nw["none"]:
+        lacks.append(("new elements", ("no gate fails for a stage opened before the tools in use" if car["older"] else "gate 3 FAILS without them")
+                      + f"; with them every verdict needs its cross pass (dfdefine cross {n}): {NEW_FORM}"))
+    if not lacks:
+        out("ok", lacks="nothing: the list of stage " + str(n) + " has every kind of line the tools ask", next=f"dfdefine check {n}")
+        return
+    print("STATUS ok")
+    for kind, what in lacks:
+        print(f"LACKS {kind}: {what}")
+    print(f"FACT {car['text'] or ('stage ' + str(n) + (' was opened before the tools in use were installed' if car['older'] else ' was opened with the tools in use: the lead cannot record it as carried'))}")
+    print(f"NEXT the verifier adds the lines to {rel} (statement lines stay as they are: the list only grows), runs dfdefine check {n} and commits: "
+          f"dfcommit verifier -m \"NOTE stage {n} statements brought up to date\" -- {rel}")
+    if car["older"] and not car["ok"]:
+        print(f"NEXT or, when the stage's time does not allow it, the lead records in the Readings section of STATUS.md "
+              f"'Carried: stage {n} | {', '.join(k for k, _w in lacks)}' and commits it: the gates go on and mark the READY and the verdict as carried")
+
+
+def cmd_table(repo, n):
+    from _dflib import table_form, area_min
+    lines, d = table_form(repo, n, "WORKTREE")
+    if not lines:
+        out("ok", table="no area and no closed set declared in the statement lists of stages 1.." + str(n))
+        return
+    print("STATUS ok")
+    print(f"# Lines of the verdict file of each READY of stage {n} (the gate tool asks a PASS for every one):")
+    for l in lines:
+        print(l)
+    print("# checks: your own checks of that area; passed: those that pass on this revision; new: those run on states that")
+    print(f"# exist only since stage {n} (an area of an earlier stage with new 0 is flagged). An area with fewer than")
+    print(f"# {area_min()} checks is flagged: cover every area before deepening one. closed: 'ok' when no answer, field, cell or")
+    print("# choice shows a value outside the set in any state, the states of this stage included; otherwise")
+    print("# 'outside VALUE' and a finding (or the reading that names the sentence allowing it).")
+
+
+def latest_ready(repo, n):
+    from _dflib import ready_rev
+    try:
+        return ready_rev(repo, n)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def cmd_seen(repo, n, args, cmd):
+    """Run the seat's command, take each line it prints as a value of the closed set, compare, keep the receipt."""
+    from _dflib import read_defs, read_news, seen_path, _name, _names
+    if not args or not cmd:
+        die("usage: dfdefine seen N SET [--with NEW,...] [--rev REV] -- CMD   (CMD prints one value per line)", code=2)
+    name, withs, rev = _name(args[0]), [], None
+    rest = args[1:]
+    while rest:
+        if rest[0] == "--with" and len(rest) > 1:
+            withs = _names(rest[1]); rest = rest[2:]
+        elif rest[0] == "--rev" and len(rest) > 1:
+            rev = rest[1]; rest = rest[2:]
+        else:
+            die(f"unknown argument {rest[0]}", code=2)
+    d = read_defs(repo, n, "WORKTREE")
+    sets = {x["name"]: x for x in d["closed"]}
+    if name not in sets:
+        die(f"'{name}' is not a closed set of the statement lists of stages 1..{n}", declared=", ".join(sets) or "none",
+            next="a set the specification closes and no list declares is first a 'closed NAME: ...' line with its source")
+    news = read_news(repo, n, "WORKTREE")["news"]
+    bad = [w for w in withs if w not in news]
+    if bad:
+        die(f"--with names what stage {n} does not declare as new: {', '.join(bad)}", new=", ".join(news) or "none")
+    rev = rev or latest_ready(repo, n)
+    if not rev:
+        die(f"no READY of stage {n} to see it on: pass --rev REV (the revision your command reads)")
+    rc, full = git_try(repo, "rev-parse", "--verify", "-q", rev + "^{commit}")
+    if rc != 0:
+        die(f"{rev} is not a revision of this repository")
+    rev = full.strip()
+    shown = " ".join(" ".join(cmd).split())
+    try:
+        p = subprocess.run(cmd[0] if len(cmd) == 1 else cmd, shell=len(cmd) == 1, cwd=os.getcwd(), capture_output=True,
+                           text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        die("the command did not end in 300 s; nothing recorded")
+    except OSError as e:
+        die(f"the command did not start ({e}); nothing recorded")
+    if p.returncode != 0:
+        die(f"the command ended with {p.returncode}; nothing recorded", output=[short(l, 150) for l in (p.stderr or p.stdout).strip().splitlines()[-5:]])
+    values = [" ".join(l.split()) for l in p.stdout.splitlines() if l.strip()]
+    if not values:
+        die("the command printed no value; nothing recorded", next="reach a state that shows the set and print each value on a line of its own (an empty value as (empty))")
+    allowed = {" ".join(v.split()) for v in sets[name]["values"]}
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    outside = [v for v in counts if v not in allowed]
+    unseen = [v for v in sets[name]["values"] if " ".join(v.split()) not in counts]
+    line = (f"seen {name} | rev {rev[:12]} | with {', '.join(withs) or 'none'} | values "
+            + ", ".join(f"{short(v, 40)} x{k}" for v, k in counts.items()) + f" | outside {', '.join(short(v, 40) for v in outside) or 'none'} | {short(shown, 200)}")
+    rel = seen_path(n); path = os.path.join(repo, rel)
+    old = show(repo, "WORKTREE", rel) or (f"# Closed sets as seen on a revision (stage {n}); written by the definition tool's seen command, one line per run.\n")
+    write(path, old.rstrip("\n") + "\n" + line + "\n")
+    left = [w for w in news if w not in withs]
+    out("ok", result="outside " + ", ".join(short(v, 40) for v in outside) if outside else "inside",
+        values=f"{len(values)} read, {len(counts)} distinct", never_shown=", ".join(unseen) or None, recorded=rel,
+        without=(", ".join(left) + f" (new in stage {n} and not in this state: see the set with them too, or the cross pass says so)") if left else None,
+        next=("a value outside its set is a finding of the verdict, unless a sentence of the specification allows it: then a reading that quotes it"
+              if outside else f"dfdefine cross {n} shows what is left"))
+
+
+def cmd_cross(repo, n):
+    """Print what the cross pass holds and lacks for the latest READY; create the cross file with a line per earlier area."""
+    from _dflib import cross_state, cross_path, read_defs, TODO
+    if n < 2:
+        out("ok", cross="stage 1 has no earlier stage to cross with")
+        return
+    rev = latest_ready(repo, n)
+    st = cross_state(repo, n, rev, "WORKTREE")
+    if not st["news"]:
+        die(f"the statement list of stage {n} declares no new element", next=f"add 'new NAME: WHAT IT IS' lines (or 'new: none') and run dfdefine check {n}")
+    rel = cross_path(n); path = os.path.join(repo, rel)
+    text = show(repo, "WORKTREE", rel)
+    if text is None:
+        text = (f"# Cross pass of stage {n}: each area of the earlier stages against each element new in this stage.\n"
+                f"# New elements: {', '.join(st['news'])}\n"
+                f"# One line per earlier area; every new element goes on it once, under meets or under apart:\n"
+                f"#   cross AREA | meets: NEW = TEST; NEW = TEST | apart: NEW = REASON; NEW = REASON\n"
+                f"# meets: the area's rule reaches the new element: its requests pass through the rule, or the rule reads, orders,\n"
+                f"#   filters, stores, repeats, refuses, shows, hands over or restores what the element adds. TEST is the name of a\n"
+                f"#   test of yours in stage-{n}/tests that runs that earlier rule ON the new element ({TODO} until it exists).\n"
+                f"#   An earlier test passing on the earlier cases is not that test.\n"
+                f"# apart: the new element cannot reach the rule; REASON says why (three words or more, no comma). Two things one\n"
+                f"#   request can carry together meet.\n"
+                f"# A meeting you leave without a test is not apart: write it 'NEW = open REASON' (three words or more, no comma).\n"
+                f"#   It is an open risk the verdict tells. A PASS takes none unless DF_CROSS_OPEN_MAX allows a share, never all of an area's.\n"
+                f"# One line per file of stage-{n - 1} that stage-{n} holds changed (tests apart):\n"
+                f"#   change FILE | hunks K | touches: AREA, AREA | case: TEST\n"
+                f"#   Read the file's whole difference (git diff --no-index stage-{n - 1}/FILE stage-{n}/FILE): every changed line of\n"
+                f"#   an earlier stage's code is an earlier rule that may no longer hold. touches: the earlier areas whose answers\n"
+                f"#   those lines can change (none when they cannot change any). case: a test of yours in stage-{n}/tests that\n"
+                f"#   runs an earlier rule through the changed lines. K is the tool's count: when it changes, read the file again.\n")
+    have = {l.split("|")[0].strip().lower() for l in text.splitlines() if l.lower().startswith("cross ")}
+    added = 0
+    for a in st["areas"]:
+        if f"cross {a['name']}" not in have:
+            text = text.rstrip("\n") + f"\ncross {a['name']} | meets: | apart:\n"; added += 1
+    for x in st["changes"]:
+        if x["state"] == "unread":
+            text = text.rstrip("\n") + f"\nchange {x['file']} | hunks 0 | touches: | case: {TODO}\n"; added += 1
+    if added or show(repo, "WORKTREE", rel) is None:
+        write(path, text)
+        st = cross_state(repo, n, rev, "WORKTREE")
+    left = 0
+    from _dflib import cross_order, cross_budget, cross_open_max, stage_ends, now as _now
+    print("STATUS ok")
+    print(f"# Cross pass of stage {n} for READY {rev[:12] if rev else 'none yet'}: new elements: {', '.join(st['news'])}")
+    for x in st["closed"]:
+        state = "not seen on this revision" if not x["seen"] else ("outside " + ", ".join(x["outside"]) if x["outside"] else "inside")
+        left += 0 if x["seen"] else 1
+        print(f"CLOSED {x['name']} | {state}" + (f" | seen with: {', '.join(x['with']) or 'none'} | never with: {', '.join(x['without']) or 'none'}" if x["seen"] else ""))
+    for a in st["areas"]:
+        left += len(a["unplaced"]) + len(a["untested"]) + len(a["bare"])
+        bits = [f"meets {len(a['meets'])}", f"apart {len(a['apart'])}"]
+        if a["bare"]:
+            bits.append("APART NO REASON: " + ", ".join(a["bare"]))
+        if a["open"]:
+            bits.append("OPEN: " + ", ".join(a["open"]))
+        if a["unplaced"]:
+            bits.append("NOT PLACED: " + ", ".join(a["unplaced"]))
+        if a["untested"]:
+            bits.append("NO TEST: " + ", ".join(a["untested"]))
+        print(f"AREA {a['name']} (stage {a['stage']}) | " + " | ".join(bits))
+    for x in st["changes"]:
+        left += 0 if x["state"] == "ok" else 1
+        note = {"ok": "read", "unread": f"NOT READ: read its difference, then write hunks {x['hunks']}", "stale": f"CHANGED SINCE READ (hunks {x['had']} -> {x['hunks']}): read it again",
+                "unplaced": "TOUCHES: name the earlier areas (or none)", "untested": "NO CASE"}[x["state"]]
+        if x["state"] == "stale" and not x["had"]:
+            note = f"NOT READ: read its difference, then write hunks {x['hunks']}"
+        print(f"CHANGE {x['file']} | hunks {x['hunks']} | {note}")
+    first = sum(1 for a in st["areas"] if a["meets"] and not a["tested"])
+    met, opened, allowed = cross_budget(st)
+    order = cross_order(st)
+    over = max(0, opened - allowed)   # open meetings past the share a PASS takes: still to test
+    left += over
+    for i, (area, new, why) in enumerate([x for x in order if over or not any(a["name"] == x[0] and x[1] in a["open"] for a in st["areas"])][:8], 1):
+        print(f"ORDER {i} {area} x {new} ({why})")
+    print(f"LEFT {left} (before any verdict: {sum(1 for x in st['closed'] if not x['seen']) + sum(len(a['unplaced']) for a in st['areas']) + first + sum(1 for x in st['changes'] if x['state'] != 'ok')})"
+          + (f"; meetings {met}: tested {sum(a['tested'] for a in st['areas'])}, open {opened}; a PASS may leave {allowed} open with a reason "
+             f"(DF_CROSS_OPEN_MAX {cross_open_max():g})" + (f": {over} open meeting(s) to test for a PASS" if over else "") if met else ""))
+    try:
+        se = stage_ends(repo, n)
+        if se is not None:
+            m = int((se - _now()) // 60)
+            print(f"TIME stage {n} ends in {m} min" if m >= 0 else f"TIME stage {n} ended {-m} min ago: the verdict goes with what is tested, the rest open or a BLOCK")
+    except Exception:  # noqa: BLE001
+        pass
+    if any(not x["seen"] or x["without"] for x in st["closed"]):
+        print(f"NEXT closed sets: dfdefine seen {n} SET --with NEW,... -- CMD, in a state that holds the new elements that can reach the set")
+    if over or any(a["unplaced"] or a["untested"] or a["bare"] for a in st["areas"]):
+        print(f"NEXT areas: complete {rel} (cross AREA | meets: NEW = TEST; ... | apart: NEW = REASON; ...); write the tests that are missing; commit both files with the verdict")
+    if any(x["state"] != "ok" for x in st["changes"]):
+        print(f"NEXT changed files: read each difference whole, then complete its line in {rel} (change FILE | hunks K | touches: AREA, ... | case: TEST; "
+              "'touches: none | case: none' when the lines can change no earlier answer)")
+    if not left:
+        print(f"NEXT nothing is left: commit verification/stage-{n}/ with the verdict; the gate tool's gate 3 reads it"
+              + (f" and states the {opened} meeting(s) left open" if opened else ""))
+        return
+    print("NEXT the gate tool's gate 3 asks every verdict, PASS or BLOCK, for the sets seen, every new element placed, one tested meeting per "
+          "area (the likeliest to break first) and every changed file read with its case; and a PASS for no value outside, every meeting "
+          "tested" + (" (or left open with its reason, within the share above)" if cross_open_max() > 0 else "") + " and every element apart with its reason")
+    if any(a["untested"] for a in st["areas"]):
+        print("NEXT when the stage's time does not reach every meeting: test them in the ORDER above, and write each one you leave as "
+              "'NEW = open REASON' on its area's line; " + (f"a PASS carries at most {allowed} open, and the verdict's message tells them" if cross_open_max() > 0 else
+              "a PASS carries none open (DF_CROSS_OPEN_MAX 0): the verdict's message tells what was left untested"))
+
+
+def cmd_plan(repo, n):
+    text, state, added, warns = merged_plan(repo, n)
+    rel = plan_path(n)
+    if state != "unchanged":
+        write(os.path.join(repo, rel), text)
+    for w in warns:
+        warn(w)
+    where = parse_plan(text)["where"]
+    empty = [i for i, w in where.items() if not w]
+    try:  # what gate 1 will ask for: a where for every id of the committed list
+        listed, _ = parse_statements(show(repo, "HEAD", statements_path(n)) or "", n)
+        empty += [it["id"] for it in listed if it["id"] not in where]
+        if not listed:
+            warn(f"the statement list of stage {n} is not committed yet: run this again when it is")
+    except Exception:  # noqa: BLE001
+        pass
+    out("ok", plan=f"{rel} {state}", added=ids_line(added), empty_where=ids_line(empty),
+        next=f"fill every \"where:\", then dfgate 1 {n} --wait 100 (commit the plan with dfcommit builder -- {rel})")
+
+
+def cmd_selftest(repo, n, sid, cmd):
+    if not cmd:
+        die("usage: dfdefine selftest N ID -- CMD...")
+    shown = " ".join(" ".join(cmd).split())
+    try:
+        limit = float(os.environ.get("DF_SELFTEST_MAX", "300"))
+    except ValueError:
+        limit = 300.0
+    try:
+        p = subprocess.run(cmd[0] if len(cmd) == 1 else cmd, shell=len(cmd) == 1, cwd=os.getcwd(), capture_output=True,
+                           text=True, errors="replace", timeout=limit, stdin=subprocess.DEVNULL)
+        rc, tail = p.returncode, (p.stdout + p.stderr).strip().splitlines()[-6:]
+    except subprocess.TimeoutExpired:
+        rc, tail = 124, [f"stopped after {limit:.0f}s"]
+    except OSError as e:
+        rc, tail = 127, [str(e)]
+    try:
+        items, _ = read_statements(repo, n, "HEAD")
+        if items is not None and sid not in {it["id"] for it in items}:
+            warn(f"{sid} is not an id of the committed list of stage {n}; recorded anyway")
+    except Exception:
+        pass
+    rel = plan_path(n)
+    text = show(repo, "WORKTREE", rel)
+    if text is None:
+        text = merged_plan(repo, n)[0]
+    line = f"{sid} | {shown} | rc={rc}"
+    write(os.path.join(repo, rel), plan_append(text, "Self test", line))
+    out("ok", result=f"rc={rc}", recorded=f"{rel}: {short(line, 150)}", output=[short(l, 150) for l in tail])
+
+
+def cmd_seal(repo, n):
+    import _dflib as L
+    rel = L.battery_path(n)
+    path = os.path.join(repo, rel)
+    sealed = L.seal_commit(repo, n)
+    if sealed:   # one seal per stage: the first valid one counts, a second is refused (MODELO_V12 A3, D4)
+        die(f"stage {n} is sealed already at {sealed['commit'][:12]} ({L.iso(sealed['at'])}): the first valid seal counts; "
+            f"a second seal is refused", 1, next=f"a test written after the seal is late: its finding goes through the case tool (case {n} --id ID)")
+    names = sorted(L.test_names(repo, n, "HEAD"))
+    rc, dirty = git_try(repo, "status", "--porcelain", "--", f"stage-{n}/tests")
+    st = L.seal_state(repo, n)
+    when = (f"{st['minutes']} min since the STAGE commit (due at {int(L.seal_min())})" if st["minutes"] is not None else None)
+    if not os.path.exists(path):
+        form = [f"# Battery of stage {n}: one line per test, test: ID | category: CAT (| k: K for no-fix-beside-fix).",
+                "# Categories: " + ", ".join(L.SEAL_CATEGORIES) + "; no-fix-beside-fix needs k: 1, k: 10 and k: 100.",
+                "# Replace each ? with the category of that test (a line with ? is not valid)."]
+        form += [f"test: {t} | category: ?" for t in names] or ["# no test committed in stage-%d/tests yet" % n]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, "\n".join(form) + "\n")
+        die(f"{rel} written as a form with {len(names)} test name(s): fill the category of each line", 1,
+            clock=when, next=f"fill it, then dfdefine seal {n} again")
+    rows, errors = L.parse_battery(open(path, encoding="utf-8", errors="replace").read())
+    missing = errors[:6] + L.battery_missing(rows, set(names), L.limit_names(L.read_limits(repo, n)))
+    if rc == 0 and dirty.strip():
+        missing.append(f"uncommitted paths in stage-{n}/tests: the seal names committed tests only")
+    left = [t for t in names if t not in {r["id"].split("::")[-1].split(".")[-1] for r in rows}]
+    if missing:
+        die(f"the battery of stage {n} cannot be sealed: " + "; ".join(missing[:4]), 1, missing=missing, clock=when,
+            next=f"complete {rel} (dfdefine --help names the categories), then dfdefine seal {n}")
+    br = probe_broken(repo, n, "HEAD")   # R-51: never seal a test that breaks by itself
+    if br:
+        die(f"the battery of stage {n} cannot be sealed: {len(br)} test(s) break by themselves before any answer of the "
+            f"product: " + "; ".join(f"{k}: {L.short(v, 70)}" for k, v in sorted(br.items())[:4]), 1, clock=when,
+            next=f"fix those tests (their own code, run them against a closed port), commit, then dfdefine seal {n}")
+    cats = {c: sum(1 for r in rows if r["category"] == c) for c in L.SEAL_CATEGORIES}
+    out("ok", battery=f"stage {n}: {len(rows)} tests, " + ", ".join(f"{c} {k}" for c, k in cats.items()),
+        warn=([f"tests not in the battery (a finding of theirs is late): {' '.join(left[:8])}"] if left else [])
+             + (["the probe of the tests against a closed port did not run (R-51): run them once yourself"] if br is None else []) or None,
+        clock=when,
+        next=f'seal it: dfcommit verifier -m "SEAL stage {n}" -- {rel}')
+
+
+def _ready_module():
+    import importlib.machinery, importlib.util
+    ld = importlib.machinery.SourceFileLoader("_ready", os.path.join(os.path.dirname(os.path.realpath(__file__)), "ready"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ready", ld))
+    ld.exec_module(m)
+    return m
+
+
+def probe_broken(repo, n, rev):
+    """R-51: {test name: failure line} of the tests of stage n at rev that break by themselves: run against a closed
+    port, where a sound test can only fail on the connection. None when the tests could not be run."""
+    import _dflib as L
+    try:
+        RD = _ready_module()
+        res, code, last = RD.run_tests(repo, n, rev, L.PROBE_URL, "default", None, 300)
+    except Exception:  # noqa: BLE001
+        return None
+    if not res:
+        return None
+    return {k: line for k, (st, line) in res.items() if st != "ok" and L.broken_line(line)}
+
+
+def test_sources(repo, n, rev):
+    """{test function name: its source} in stage-n/tests at rev (functions and methods named test*)."""
+    import ast
+    rc, o = git_try(repo, "ls-tree", "-r", "--name-only", rev, "--", f"stage-{n}/tests")
+    srcs = {}
+    for path in (o.splitlines() if rc == 0 else []):
+        if not path.endswith(".py"):
+            continue
+        text = show(repo, rev, path) or ""
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            srcs[f"{path}:<syntax error>"] = text
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                srcs[node.name] = ast.get_source_segment(text, node) or ""
+    return srcs
+
+
+def cmd_repair(repo, n):
+    """R-52 (ANALISIS_RUN5 F1): the one repair of a seal whose tests break by themselves."""
+    import json, time
+    import _dflib as L
+    sealed = L.seal_commit(repo, n)
+    if not sealed:
+        die(f"stage {n} has no seal: nothing to repair", 1, next=f"dfdefine seal {n}")
+    if sealed.get("repair"):
+        die(f"the seal of stage {n} was repaired already at {sealed['repair']['commit'][:12]}: one repair per stage", 1,
+            next=f"a new finding goes through the case tool (case {n} --id ID)")
+    rc, dirty = git_try(repo, "status", "--porcelain", "--", f"stage-{n}/tests")
+    if rc == 0 and dirty.strip():
+        die(f"uncommitted paths in stage-{n}/tests: commit the fix first", 1)
+    head = git_try(repo, "rev-parse", "HEAD")[1].strip()
+    rows, errors = L.parse_battery(show(repo, "HEAD", L.battery_path(n)) or "")
+    if errors or L.battery_key(rows) != L.battery_key(sealed["rows"]):
+        die(f"{L.battery_path(n)} in HEAD is not the sealed battery: a repair never changes its rows", 1)
+    if L.test_names(repo, n, "HEAD") != L.test_names(repo, n, sealed["commit"]):
+        die("the test names in HEAD are not the sealed ones: a repair adds, removes or renames no test", 1)
+    before = probe_broken(repo, n, sealed["commit"])
+    if before is None:
+        die("the sealed tests could not be run against a closed port: no repair", 1)
+    if not before:
+        die(f"no sealed test of stage {n} breaks by itself: nothing to repair", 1,
+            next=f"a finding about the product goes through the case tool (case {n} --id ID)")
+    old, new = test_sources(repo, n, sealed["commit"]), test_sources(repo, n, "HEAD")
+    changed = sorted(k for k in set(old) | set(new) if k not in before and old.get(k) != new.get(k))
+    if changed:
+        die("a repair changes only the tests that broke (and the helpers they share): changed besides them: "
+            + " ".join(changed[:6]), 1)
+    after = probe_broken(repo, n, "HEAD")
+    if after is None:
+        die("the fixed tests could not be run against a closed port: no repair", 1)
+    if after:
+        die("the fixed tests still break by themselves: " + "; ".join(f"{k}: {L.short(v, 60)}" for k, v in sorted(after.items())[:4]), 1)
+    rel = L.repair_path(n)
+    d = L.KIT.sign({"stage": int(n), "seal": sealed["commit"], "tests": head, "broken": sorted(before), "tool": "dfdefine repair"})
+    d["at"] = L.iso(time.time())
+    os.makedirs(os.path.join(repo, "verification"), exist_ok=True)
+    write(os.path.join(repo, rel), json.dumps(d, indent=1) + "\n")
+    out("ok", repair=f"stage {n}: {len(before)} sealed test(s) broke by themselves and are fixed at {head[:12]}: "
+        + " ".join(sorted(before)[:6]), next=f'commit it: dfcommit verifier -m "SEAL stage {n} repair" -- {rel}')
+
+
+def cmd_born(repo, n):
+    """Register R4: the birth of each test of stage N (first commit that wrote its function), who wrote it, its battery
+    category and whether it came before or after the seal; the seal's time; the auditor's files of the stage added
+    after the seal (cases among them feed indicator I5). Reads git only; never a failure."""
+    import _dflib as L
+    seal = L.seal_commit(repo, n)
+    rows, _e = L.parse_battery(L.show(repo, "HEAD", L.battery_path(n)) or "")
+    cat = {r["id"].split("::")[-1].split(".")[-1]: r["category"] + (f" k {r['k']}" if r["k"] else "") for r in (seal or {}).get("rows") or rows}
+    born, after = [], 0
+    for name in sorted(L.test_names(repo, n, "HEAD")):
+        rc, o = git_try(repo, "log", "--reverse", "--format=%H %ct %ae", "-S", f"def {name}", "HEAD", "--", f"stage-{n}/tests")
+        first = (o.splitlines() or [""])[0].split() if rc == 0 else []
+        if len(first) < 3:
+            born.append(f"{name} | category {cat.get(name, 'none')} | born unknown")
+            continue
+        h, ct, ae = first[0], int(first[1]), first[2].split("@")[0]
+        when = "no seal" if seal is None else ("after the seal" if ct > seal["at"] else "before the seal")
+        after += when == "after the seal"
+        born.append(f"{name} | category {cat.get(name, 'none (late)')} | at {L.iso(ct)} | by {ae} | {when} | commit {h[:12]}")
+    aud = []
+    if seal is not None:
+        rc, o = git_try(repo, "log", "--reverse", "--author=<auditor@factory.local>", "--diff-filter=A", "--name-only",
+                        "--format=@%H %ct", f"{seal['commit']}..HEAD", "--", f"audit/stage-{n}")
+        cur = None
+        for l in o.splitlines() if rc == 0 else []:
+            if l.startswith("@"):
+                cur = l[1:].split()
+            elif l.strip() and cur:
+                aud.append(f"{l.strip()} | at {L.iso(int(cur[1]))} | commit {cur[0][:12]}")
+    out("ok", born=f"stage {n}: {len(born)} test(s), {after} written after the seal",
+        seal=(f"at {L.iso(seal['at'])} commit {seal['commit'][:12]}" if seal else "none"),
+        test=born or None,
+        auditor_after_seal=aud or None,
+        indicator=[f"I5 auditor files added after the seal: {len(aud)} (a case among them makes I5 jump)" if seal else "I5 not readable: no seal",
+                   hard_search_blocks(L, repo, n)])
+
+
+def hard_search_blocks(L, repo, n):
+    """Indicator I11 (C2: the design sentence makes no new failure): the BLOCK verdicts of stage n with a finding of
+    the hard-search family (a word of its family is 'search'). Two or more in a stage make it jump."""
+    try:
+        import re as _re
+        blocks = [v for v in L.latest_per_rev(L.verdicts(repo, n)) if v["result"] == "BLOCK"
+                  and any("search" in _re.split(r"[\s\-_/]+", (f.get("family") or "").lower()) for f in v.get("findings") or [])]
+        return (f"I11 BLOCK verdicts of the hard-search family in stage {n}: {len(blocks)}"
+                + (" (2 or more make I11 jump: CAST of the design sentence)" if len(blocks) >= 2 else "")
+                + (": " + " ".join(v["rev"][:12] for v in blocks[:6]) if blocks else ""))
+    except Exception as e:  # noqa: BLE001
+        return f"I11 not readable ({type(e).__name__})"
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or "-h" in a or "--help" in a:
+        print(__doc__); sys.exit(0 if a else 2)
+    rest = []
+    if "--" in a:
+        a, rest = a[:a.index("--")], a[a.index("--") + 1:]
+    repo_arg = "."
+    if "--repo" in a:
+        i = a.index("--repo")
+        if i + 1 >= len(a):
+            die("--repo needs a path")
+        repo_arg = a[i + 1]; del a[i:i + 2]
+    if len(a) < 2 or a[0] not in ("new", "check", "update", "table", "seen", "cross", "plan", "selftest", "seal", "repair", "born") or not a[1].isdigit() or int(a[1]) < 1:
+        die("usage: dfdefine new N | check N | update N | table N | seen N SET -- CMD | cross N | plan N | selftest N ID -- CMD... | seal N | repair N | born N   (see --help)", code=2)
+    repo, n = toplevel(repo_arg), int(a[1])
+    if a[0] == "new":
+        cmd_new(repo, n)
+    elif a[0] == "check":
+        cmd_check(repo, n)
+    elif a[0] == "update":
+        cmd_update(repo, n)
+    elif a[0] == "table":
+        cmd_table(repo, n)
+    elif a[0] == "seen":
+        cmd_seen(repo, n, a[2:], rest)
+    elif a[0] == "cross":
+        cmd_cross(repo, n)
+    elif a[0] == "plan":
+        cmd_plan(repo, n)
+    elif a[0] == "seal":
+        cmd_seal(repo, n)
+    elif a[0] == "repair":
+        cmd_repair(repo, n)
+    elif a[0] == "born":
+        cmd_born(repo, n)
+    else:
+        if len(a) < 3:
+            die("usage: dfdefine selftest N ID -- CMD...", code=2)
+        cmd_selftest(repo, n, a[2], rest)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # a fault of this tool never stops a run
+        warn(f"definition tool fault ({type(e).__name__}: {e})")
+        if sys.argv[1:2] == ["check"]:
+            out("ok", note="list not evaluated; go on")
+            sys.exit(0)
+        print("STATUS error definition tool fault; write the file by hand in the format of --help")
+        sys.exit(3)

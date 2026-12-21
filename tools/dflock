@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""dflock [--label TEXT] [--max SECONDS] [--class 0|1|3] -- CMD...   Run a heavy or timed command under one machine-wide lock.
+The lock is a kernel lock (flock) on this process: it is released when the command ends or dies, and two commands
+never hold it at once. The command does not inherit the lock descriptor: a process it leaves behind cannot keep it.
+A command is stopped after --max seconds (default 900): STATUS fail stopped after Ns (lock released).
+Classes: who goes first when the lock is free. The tool that calls sets the class, never a seat:
+  0  short takes of the judgement (under a minute): the quick reading the message tool starts at a READY
+  1  the readiness tool, the case tool's one run per READY, the check, the limit tool, the closing measure, and the
+     verifier's other pieces of judgement dfload, dfreplay, dfmutate and dfencode (not split, not cut at a minute;
+     class 1 for the verifier only, another seat's take of those is class 3 with its cap, MODELO_V12 §11.32)
+     (and dfstage _measure: the full measure of the close and of the anchor, started by the tools, one take)
+  3  everything else: quality readings (one take per case), the auditor's reference and diagnosis, a background case
+     (one take per world), the guard's lines of dfcycle keep and every command a seat wrote (one take per line).
+     Every class-3 take lasts at most DF_LOCK_TAKE_MAX (60) seconds, without exception: a seat's, a factory tool's
+     and the operator's (no DF_SEAT) alike; a class-0 take made for a seat too. By stage (MODELO_V12 §11.57 d, i, R-41):
+     while stage N is the open stage of DF_REPO, DF_LOCK_TAKE_MAX_STAGE_N (operator.env; 180 s by default in every
+     stage; no tool measures it, I59 watches the takes cut and the operator adjusts it between runs). A longer job is split into takes of a
+     minute, or it runs in class 1 through the tool for it (the operator's long measures run outside the run, with
+     the seats stopped); a cut take is "not measured", never a result
+  2  never asked: a class-3 request that has waited DF_LOCK_AGE_MIN (20) minutes counts as class 2.
+  The class comes only from the witness of a factory tool (--witness FD: a descriptor the tool hands over with its
+  request signed by the kit's key, MODELO_V12 §11.45), never from the command line, the command's name or the
+  calling process. Without that witness every take is class 3 with the cap of DF_LOCK_TAKE_MAX, a seat's and the
+  operator's alike; --class is then only checked (another class than 3 is a WARN and ignored).
+The configuration of the lock (DF_LOCK, DF_LOCK_LOG, DF_LOCK_TAKE_MAX, DF_LOCK_*) is the operator's (tools/operator.env,
+MODELO_V12 §11.44): a seat whose environment sets another value gets STATUS error (exit 3) and nothing runs.
+A queue of tickets (one file per request: class, time, pid, seat, tool) decides who tries the lock when it is free:
+the lowest class first, the oldest first within a class; a take in progress is never interrupted. Tickets of dead
+processes are cleaned by any caller. When the queue cannot be written, the request still defers to the queued
+requests it can read (a lower or equal class goes first), polling the lock instead of blocking on it.
+Log (DF_LOCK_LOG, default /tmp/df-lock.log), one line each: REQ, START (with the wait) and END (rc, wait and
+duration, and "long" for a class-3 take over 60 s) naming class, seat, tool and the pid of this dflock process
+(pid=P: a START and its END are paired by it; a tool under the lock sees it as DF_LOCK_HOLDER_PID); WAIT and WAITED as before; one
+QUEUE line per minute while the lock is held or awaited, with the queue size per class.
+dflock --status: STATUS free | busy HOLDER, then QUEUE and one TICKET line per queued request (class, seat, tool, wait).
+dflock --wait [SECONDS]: block until the lock is free (end of a background job); exit 1 if still busy.
+A call made under the lock runs at once only when it carries a factory tool's witness and a dflock process that holds
+the lock now (by the kernel's lock table) is its ancestor: a tool called by a tool inside a take. Anything else takes
+the lock as any other call (a script named dflock or a variable is no proof). The command of a take asked with
+"inside" (the tool itself) receives the inside witness through a descriptor (DF_WITNESS_INSIDE names it); any other
+command (a seat's line) receives none. The START line names the operator's configuration in force (conf=HASH), which
+the receipts of ready, case and the quick reading record too, so that the gates cross them (MODELO_V12 §11.35)."""
+import fcntl, json, os, re, signal, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import _dfkit as K
+CONF, CONF_WHY = K.operator_config("dflock")   # the operator's file first: a seat's own DF_LOCK* is refused in main
+LOCK = os.environ.get("DF_LOCK") or "/tmp/df-lock.lock"
+HOLDER = LOCK + ".holder"
+QDIR = LOCK + ".q"
+QLOCK = LOCK + ".qlock"
+LOG = os.environ.get("DF_LOCK_LOG") or "/tmp/df-lock.log"
+USAGE = "usage: dflock [--label TEXT] [--max SECONDS] [--class 3] -- CMD..."
+
+
+def utc(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t if t is not None else time.time()))
+
+
+def env_num(name, default):
+    try:
+        v = float(os.environ.get(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def log(line):
+    try:
+        with open(LOG, "a") as f:
+            f.write(f"{utc()} {line}\n")
+    except OSError:
+        pass
+
+
+def say(text):
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def holder():
+    try:
+        return open(HOLDER).read().strip()
+    except OSError:
+        return ""
+
+
+def proc_start(pid):
+    """Start time of a process (clock ticks since boot), or None when it does not exist."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            s = f.read()
+        return int(s[s.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        try:
+            os.kill(pid, 0)
+            return -1        # alive, start time not readable
+        except ProcessLookupError:
+            return None
+        except OSError:
+            return -1
+
+
+def alive(t):
+    st = proc_start(int(t.get("pid", 0) or 0))
+    if st is None:
+        return False
+    return st == -1 or t.get("start") in (None, -1) or st == t.get("start")
+
+
+def tickets(clean=True):
+    """Live tickets of the queue (dead ones are removed), each with its file name and effective class."""
+    res = []
+    try:
+        names = os.listdir(QDIR)
+    except OSError:
+        return res
+    age = env_num("DF_LOCK_AGE_MIN", 20) * 60
+    now = time.time()
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        p = os.path.join(QDIR, n)
+        try:
+            with open(p) as f:
+                t = json.load(f)
+        except (OSError, ValueError):
+            try:
+                if now - os.path.getmtime(p) > 30:
+                    os.remove(p)
+            except OSError:
+                pass
+            continue
+        if not alive(t):
+            if clean:
+                try:
+                    os.remove(p)
+                    log(f"CLEAN ticket of dead pid {t.get('pid')} class={t.get('class')} seat={t.get('seat')} tool={t.get('tool')}")
+                except OSError:
+                    pass
+            continue
+        t["file"] = p
+        c = int(t.get("class", 3))
+        t["eff"] = 2 if c == 3 and now - float(t.get("t", now)) > age else c
+        try:
+            t["fresh"] = now - os.path.getmtime(p) < 60   # a waiter touches its ticket every few seconds
+        except OSError:
+            t["fresh"] = False
+        res.append(t)
+    res.sort(key=lambda t: (t["eff"], float(t.get("t", 0)), t["file"]))
+    return res
+
+
+def by_class(ts):
+    counts = {0: 0, 1: 0, 2: 0, 3: 0}
+    for t in ts:
+        counts[t["eff"]] = counts.get(t["eff"], 0) + 1
+    return " ".join(f"class{k}={v}" for k, v in sorted(counts.items()))
+
+
+INTERP = re.compile(r"^(python[0-9.]*|bash|sh|env|timeout|nice|ionice|node|setsid|nohup|stdbuf)$")
+
+
+def tool_of(cmd):
+    """A name for the log only (never a class): the first word of the command that is not an interpreter."""
+    for x in cmd:
+        b = os.path.basename(x)
+        if x.startswith("-") or INTERP.match(b) or re.match(r"^\d+[smh]?$", x) or "=" in x.split("/")[0]:
+            continue
+        return b[:40]
+    return os.path.basename(cmd[0])[:40] if cmd else "-"
+
+
+def decide_class(asked, witness, seat):
+    """(class, why): from the tool's witness only (MODELO_V12 §11.45); without it, class 3."""
+    if witness is not None:
+        return int(witness["class"]), f"asked by the {witness.get('tool')} tool"
+    if asked is not None and asked != 3:
+        say(f"WARN the class of a take is set by the factory's tools through their witness, not by the command line: "
+            f"--class {asked} ignored (class 3, at most DF_LOCK_TAKE_MAX s)")
+    return 3, ("a seat's own take" if seat else "the operator's own take") + " (no witness of a tool)"
+
+
+def try_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def status():
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o666)
+    free = try_lock(fd)
+    if free:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    say("STATUS free" if free else f"STATUS busy {holder()}")
+    ts = tickets()
+    say(f"QUEUE {len(ts)} waiting ({by_class(ts)})")
+    now = time.time()
+    for t in ts:
+        asked = int(t.get("class", 3))
+        say(f"TICKET class {t['eff']}" + (f" (asked {asked}, aged)" if asked != t["eff"] else "")
+            + f" seat {t.get('seat', '-')} tool {t.get('tool', '-')} waiting {int(now - float(t.get('t', now)))}s pid {t.get('pid')}")
+    return 0
+
+
+def wait_free(seconds):
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o666)
+    end = time.time() + seconds
+    while True:
+        if try_lock(fd):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            say("STATUS free")
+            return 0
+        if time.time() >= end:
+            say(f"STATUS busy after {int(seconds)}s {holder()}")
+            return 1
+        time.sleep(0.5)
+
+
+def queue_line(ts=None):
+    """One QUEUE line per minute for the whole machine, written by whichever holder or waiter gets there first."""
+    try:
+        os.makedirs(QDIR, exist_ok=True)
+        st = os.path.join(QDIR, ".queue-stamp")
+        now = time.time()
+        if os.path.exists(st) and now - os.path.getmtime(st) < 60:
+            return
+        with open(st, "w") as f:
+            f.write(str(now))
+        ts = tickets() if ts is None else ts
+        log(f"QUEUE {len(ts)} {by_class(ts)} holder: {holder()[:80]}")
+    except OSError:
+        pass
+
+
+def write_ticket(path, data):
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
+def child_env(witness, holder, klass):
+    """(env, fds) of the command of a take: the inside witness only for a tool's own command (MODELO_V12 §11.45)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("DF_WITNESS_INSIDE", "DF_LOCK_HELD", "DF_LOCK_HOLDER_PID", "DF_LOCK_CLASS_HELD")}
+    if witness is not None and witness.get("inside") and holder:
+        fd = K.inside_fd(holder, klass)
+        env["DF_WITNESS_INSIDE"] = f"{fd}:{holder}"
+        return env, (fd,)
+    return env, ()
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        say(__doc__)
+        return 0
+    label, mx, asked, wfd = None, None, None, None
+    while argv and argv[0] in ("--label", "--max", "--class", "--witness"):
+        if len(argv) < 2:
+            say(USAGE)
+            return 2
+        if argv[0] == "--label":
+            label = argv[1]
+        elif argv[0] == "--witness":
+            try:
+                wfd = int(argv[1])
+            except ValueError:
+                wfd = None
+        elif argv[0] == "--max":
+            try:
+                mx = float(argv[1])
+            except ValueError:
+                say(f"STATUS fail --max {argv[1]!r} is not a number of seconds")
+                return 2
+        else:
+            if argv[1] not in ("0", "1", "2", "3"):
+                say(f"STATUS fail --class {argv[1]!r}: one of 0, 1, 3")
+                return 2
+            asked = int(argv[1])
+            if asked == 2:   # class 2 is only reached by waiting
+                say("WARN class 2 is reached only by waiting 20 minutes in class 3: asked as class 3")
+                asked = 3
+        argv = argv[2:]
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        say(USAGE)
+        return 2
+    if CONF is None:   # a seat's environment differs from the operator's configuration (§11.44)
+        if wfd is not None:
+            K.read_request(wfd)
+        say(f"STATUS error dflock: {CONF_WHY}")
+        return 3
+    if argv[0] == "--wait":
+        try:
+            secs = float(argv[1]) if len(argv) > 1 else 3600.0
+        except ValueError:
+            secs = 3600.0
+        return wait_free(secs)
+    if argv[0] == "--status":
+        return status()
+    cmd = argv
+    witness = K.read_request(wfd) if wfd is not None else None
+    if wfd is not None and witness is None:
+        say("WARN --witness names no valid witness of a factory tool: the take is class 3")
+    mx = 900.0 if mx is None else mx
+    seat = os.environ.get("DF_SEAT", "")
+    try:   # MODELO_V12 §11.57 d, i, R-41: the cap of the open stage (DF_LOCK_TAKE_MAX_STAGE_N, 180), else DF_LOCK_TAKE_MAX
+        import _dflib
+        cap = float(_dflib.take_max())
+    except Exception:  # noqa: BLE001
+        cap = env_num("DF_LOCK_TAKE_MAX", 60)
+    held_by = K.holder_ancestor(LOCK) if witness is not None else None
+    if held_by:   # nested: a tool called by a tool inside the take (the witness and a real holder above it)
+        mxs = str(int(mx)) if mx == int(mx) else str(mx)
+        env, _fds = child_env(witness, held_by, witness["class"])   # the inside descriptor is inheritable: exec keeps it
+        os.execvpe("timeout", ["timeout", "--kill-after=10", mxs] + cmd, env)
+    klass, why = decide_class(asked, witness, seat)
+    # every class-3 take, a seat's, a tool's or the operator's (MODELO_V12 §11.31); a seat's class-0 take too (D1)
+    capped = klass == 3 or (bool(seat) and klass == 0)
+    if capped and klass in (0, 3) and mx > cap:
+        mx = cap
+    mxs = str(int(mx)) if mx == int(mx) else str(mx)
+    seat = seat or "-"
+    label = label or (os.environ.get("DF_SEAT") or "seat")
+    tool = (witness or {}).get("tool") or tool_of(cmd)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o666)
+    t_req = time.time()
+    ticket = None
+
+    def drop_ticket():
+        if ticket:
+            try:
+                os.remove(ticket)
+            except OSError:
+                pass
+
+    child = {"p": None}
+
+    def on_signal(signum, _frame):
+        p = child["p"]
+        if p is not None and p.poll() is None:
+            try:
+                p.send_signal(signum)    # timeout passes it on to the command
+            except OSError:
+                pass
+            return
+        drop_ticket()
+        sys.exit(128 + signum)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+
+    log(f"REQ {label} class={klass} seat={seat} tool={tool} pid={os.getpid()} why={why.replace(' ', '_')}")
+    got = try_lock(fd) and not [t for t in tickets() if t["fresh"] and t["eff"] <= klass]
+    if not got:
+        # Release a lock taken out of turn: a queued request of the same or a lower class goes first.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        data = {"class": klass, "t": t_req, "pid": os.getpid(), "start": proc_start(os.getpid()),
+                "seat": seat, "tool": tool, "label": label[:80]}
+        try:
+            os.makedirs(QDIR, exist_ok=True)
+            try:
+                os.chmod(QDIR, 0o1777)
+            except OSError:
+                pass
+            ticket = os.path.join(QDIR, f"{t_req:.6f}-{os.getpid()}.json")
+            write_ticket(ticket, data)
+        except OSError as e:
+            say(f"WARN lock queue not usable ({e.strerror}): waiting on the lock alone")
+            ticket = None
+        qn = len(tickets(clean=False))
+        h = holder()
+        say(f"WAIT lock held: {h}" if h else f"WAIT lock queue: {qn} request(s)")
+        log(f"WAIT {label} class={klass} seat={seat} tool={tool} queue={qn} pid={os.getpid()} behind: {h}")
+        last_touch = 0.0
+        while True:
+            now = time.time()
+            if ticket is None:   # no ticket of our own: defer to the queued requests we can read (D16)
+                if try_lock(fd) and not [t for t in tickets(clean=False) if t["fresh"] and t["eff"] <= klass]:
+                    break
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                queue_line()
+                time.sleep(0.2)
+                continue
+            ts = tickets()
+            if not any(t["file"] == ticket for t in ts):     # our ticket vanished (cleaned by mistake): write it again
+                try:
+                    write_ticket(ticket, data)
+                except OSError:
+                    ticket = None
+                continue
+            ahead = [t for t in ts if t["fresh"] or t["file"] == ticket]
+            if ahead and ahead[0]["file"] == ticket and try_lock(fd):
+                break
+            if now - last_touch > 5:
+                try:
+                    os.utime(ticket)
+                except OSError:
+                    pass
+                last_touch = now
+            queue_line(ts)
+            time.sleep(0.2)
+        drop_ticket()
+        ticket = None
+    start = time.time()
+    waited = int(start - t_req)
+    if waited > 0:
+        log(f"WAITED {label} {waited}s pid={os.getpid()}")
+    try:
+        with open(HOLDER, "w") as f:
+            f.write(f"{label} since {time.strftime('%H:%M:%S', time.gmtime(start))} pid {os.getpid()} class {klass}: {' '.join(cmd)[:300]}\n")
+    except OSError:
+        pass
+    log(f"START {label} class={klass} seat={seat} tool={tool} wait={waited}s max={mxs}s witness={'yes' if witness else 'no'} conf={K.config_hash(CONF)} pid={os.getpid()}: {' '.join(cmd)[:300]}")
+    env, fds = child_env(witness, os.getpid(), klass)
+    try:
+        child["p"] = subprocess.Popen(["timeout", "--kill-after=10", mxs] + cmd, env=env, close_fds=True, pass_fds=fds)
+        while True:
+            try:
+                rc = child["p"].wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                queue_line()
+    except OSError as e:
+        say(f"STATUS fail cannot run the command: {e.strerror}")
+        rc = 127
+    dur = int(time.time() - start)
+    if rc == 124:
+        say(f"STATUS fail stopped after {mxs}s (lock released)"
+            + (f": a class-{klass} take of a seat lasts at most {mxs}s; split the work into takes of a minute, "
+               f"or run it through the factory's tool for it" if capped and klass in (0, 3) else ""))
+    if rc < 0:
+        rc = 128 - rc
+    long_ = " long" if klass in (2, 3) and dur > 60 else ""
+    log(f"END {label} rc={rc} {dur}s class={klass} seat={seat} tool={tool} wait={waited}s dur={dur}s{long_} pid={os.getpid()}")
+    try:
+        with open(HOLDER, "w") as f:
+            f.write("")
+    except OSError:
+        pass
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

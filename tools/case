@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""case N --id ID [--rev REV] [--case FILE] [--background] [--detach] [--show] [--repo R]   (case tool, the verifier's)
+Whether a late case counts: a finding whose test the sealed battery does not name (or any finding while the stage
+has no seal) is judged on what the graders generate, never on the case alone. Something fails = block; nothing
+fails = warning (the finding goes into a PASS as a warn: line, never into a BLOCK).
+  worlds   generated worlds of the case's profile and size (--case FILE: a world case of the job's world case
+           command, {"stage","seed","profile","size"}; without it every profile at the default size, a WARN), on the
+           seeds of a case (never the readiness tool's own worlds again), DF_WORLD_SEEDS (8) seeds, plus three at the
+           largest size, in both modes at once with the simulator's strict answer-time limit. With the simulator off
+           (DF_SIMULATOR_USE=off) the step is "not applicable" and the other steps decide. Both modes are needed to
+           say warning: with the base mode not named, a case where nothing fails is not measured (D12)
+  limits   the limit tool on REV (again when a worst time is over 0.9 of its limit; over only when over twice)
+  search   the hard-search tests (category hard-search of the battery file in HEAD, else of the seal) in both modes
+REV: default the latest READY of stage N. The receipt is bound to the product of REV (stage-N outside its tests):
+<git dir>/df/case/<product tree>-<ID>.json with the result, each step, the duration and whether it ran in the
+verdict or in the background. Gate 3 takes a late finding into a BLOCK only with a case receipt of the same product
+that says block.
+Only the verifier runs it (the one owner of the late cases; another seat is refused, exit 2, and a receipt another seat
+left does not count at gate 3). Only for findings of the hard-search and limits families: conformity, documentation and interface findings never
+ask for a case (the gate tool reads the family).
+One case per READY in the verdict: the first case of a READY's product runs as one class-1 take of the machine lock;
+any other case of the same product runs in the background (--background asks for it) and does not hold the verdict.
+A background case is split: one take of class 3 per world and one per mode of its hard-search tests, each at most
+DF_LOCK_TAKE_MAX (60) s, or with stage N open DF_LOCK_TAKE_MAX_STAGE_N (180, R-41) (a take cut at its end is not measured, never a pass); its limit run, which cannot be split,
+is one take of class 1 once no READY of the stage awaits its verdict (it waits, polling DF_CASE_PENDING_POLL, 30 s,
+at most DF_CASE_PENDING_MAX, 3600 s; then that step is not measured).
+A background case that says block holds the next READY (the readiness tool replays its worlds until they pass) and
+the close (gate 5). --detach runs it in a session of its own; --show prints the receipt. A receipt without done is
+not measured. A fault that is not the product's (the serving tool, a test runner) leaves the case not measured:
+STATUS error, exit 3 (D15). The receipt names its takes of the machine lock (lock_pid in the verdict; lock_label,
+one take per world, in the background): gate 3 counts no case receipt without its take in the lock log."""
+import importlib.machinery, importlib.util, os, re, subprocess, sys, tempfile, shutil, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import short
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_ld = importlib.machinery.SourceFileLoader("_ready", os.path.join(HERE, "ready"))
+RD = importlib.util.module_from_spec(importlib.util.spec_from_loader("_ready", _ld)); _ld.exec_module(RD)
+say, status = RD.say, RD.status
+
+
+def key(tree, cid):
+    return f"{tree}-{re.sub(r'[^A-Za-z0-9._-]', '_', cid)[:80]}"
+
+
+def judgement_case(repo, n, tree, cid):
+    """The case of this product that runs in the verdict (another id), or None."""
+    for c in L.case_receipts(repo, n):
+        if c.get("tree") == tree and c.get("mode") == "judgement" and c.get("id") != cid and c["run"] in ("done", "running"):
+            return c
+    return None
+
+
+def take(n, klass, what):
+    """The command prefix of one take of the machine lock for a background case, asked with the tool's witness
+    (MODELO_V12 §11.45): class 3 takes of at most DF_LOCK_TAKE_MAX (60) seconds (stage N open: DF_LOCK_TAKE_MAX_STAGE_N, 180), or the class-1 take of its limit
+    run (the limit tool itself: it is inside the take)."""
+    seat = os.environ.get("DF_SEAT") or "seat"
+    mx = int(L.take_max()) if klass == 3 else int(RD.env_num("DF_CASE_MAX", 3600))   # R-41: the open stage's cap
+    return L.KIT.lock_argv(klass, f"{seat} case s{n} {what}", mx, "case", inside=(klass == 1))
+
+
+def wait_no_ready(repo, n, warns):
+    """A background case's limit run cannot be split: it goes as class 1 when no READY awaits its verdict. Waits for
+    that (polling DF_CASE_PENDING_POLL, 30 s) at most DF_CASE_PENDING_MAX (3600) s; True when it may run."""
+    poll, mx, t0, told = RD.env_num("DF_CASE_PENDING_POLL", 30), RD.env_num("DF_CASE_PENDING_MAX", 3600), time.time(), False
+    while L.ready_pending(repo, n):
+        if not told:
+            print(f"WAIT a READY of stage {n} awaits its verdict: the limit run of this background case waits for it", flush=True)
+            told = True
+        if time.time() - t0 >= mx:
+            warns.append(f"a READY awaited its verdict for {int(mx)} s: the limit run of this background case is not measured")
+            return False
+        time.sleep(poll)
+    return True
+
+
+def run_case(repo, n, rev, tree, cid, case, background):
+    warns, steps = [], []
+    rec = RD.Receipt(repo, "case", key(tree, cid), {"tool": "case", "stage": int(n), "tree": tree, "rev": rev, "id": cid,
+                                                    "case": case, "mode": "background" if background else "judgement",
+                                                    "class": 3 if background else 1, "seat": os.environ.get("DF_SEAT", ""),
+                                                    "lock_pid": None if background else L.lock_pid_now(),
+                                                    "lock_label": f"{os.environ.get('DF_SEAT') or 'seat'} case s{n}" if background else None,
+                                                    **L.KIT.config_fields(),
+                                                    "state": "running", "pid": os.getpid(), "started": time.time(), "steps": steps})
+    tmp = tempfile.mkdtemp(prefix="case-p-")
+    stopped, why = None, None
+    try:
+        if not RD.extract(repo, rev, f"stage-{int(n)}", tmp):
+            raise RD.Stop(f"stage-{n} is not in {rev[:12]}")
+        folder = os.path.join(tmp, f"stage-{int(n)}")
+        ms = RD.modes(repo, rev, n, warns)
+        if case is None:
+            warns.append("no case file (--case): every profile at the default size, on the seeds of a case; the case's own "
+                         "profile and size are not known")
+
+        def search(st):
+            rows, _e = L.parse_battery(L.show(repo, "HEAD", L.battery_path(n)) or "")
+            ids = [r["id"] for r in rows if r["category"] == "hard-search"]
+            if not ids:
+                seal = L.seal_commit(repo, n)
+                ids = [r["id"] for r in (seal or {}).get("rows", []) if r["category"] == "hard-search"]
+            if cid not in ids and cid.split("::")[-1].split(".")[-1] in (L.test_names(repo, n) or set()):
+                ids.append(cid)   # the late test itself, when it is a test of the stage
+            if not ids:
+                st["result"], st["detail"] = "not measured", "no hard-search test named in the battery"
+                warns.append(st["detail"])
+                return
+            RD.step_tests(repo, n, folder, ms, ids, st, "hard-search", take(n, 3, "search") if background else None)
+            if st.get("result") == "not measured":
+                warns.append(st["detail"])
+
+        def limits(st):
+            if background and not L.read_limits(repo, n).get("none") and not wait_no_ready(repo, n, warns):
+                st["result"], st["detail"] = "not measured", "a READY awaited its verdict all along"
+                return
+            try:
+                RD.step_limits(repo, n, rev, st, warns, take(n, 1, "limits") if background else None)
+            except RD.Stop as e:
+                if str(e).startswith("the limit tool could not run"):   # a fault of the tool, never a block
+                    st["result"], st["detail"] = "not measured", str(e)
+                    warns.append(str(e))
+                    return
+                raise
+        plan = [("worlds", lambda st: RD.step_worlds(repo, n, rev, folder, ms, st, warns, case, take(n, 3, "world") if background else None,
+                                                     case_seeds=case is None)),
+                ("limits", limits),
+                ("search", search)]
+        for name, fn in plan:
+            st = {"name": name, "result": "running", "items": {}}
+            steps.append(st)
+            rec.write()
+            t0 = time.time()
+            try:
+                fn(st)
+            except RD.Stop as e:
+                stopped, why = name, str(e)
+            st["seconds"] = round(time.time() - t0, 1)
+            if stopped and not st.get("detail"):
+                st["detail"] = why
+            say(f"STEP {name} {st['result']} {st['seconds']:.0f} s: {st.get('detail', '')}")
+            for f in (st.get("fails") or [])[:20]:
+                say(f"FAILED {f}")
+            if stopped:
+                break
+    except RD.Stop as e:
+        stopped, why = stopped or "setup", str(e)
+    except RD.Fault as e:   # the machine's fault, never the product's: not measured (D15)
+        if steps and steps[-1].get("result") == "running":
+            steps[-1]["result"], steps[-1]["detail"] = "not measured", f"fault of the tool: {e}"
+        warns.append(f"fault of the tool: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    measured = [s for s in steps if s.get("result") in ("pass", "fail", "warn")]
+    # a step that could not be measured (worlds that did not play or were cut at the end of their take, a limit run
+    # that could not run) leaves the case not measured, never a warning; a stage with no hard-search test is a WARN
+    unmeasured = [s for s in steps if s.get("result") == "not measured" and not (s.get("name") == "search" and
+                  str(s.get("detail") or "").startswith("no hard-search test"))]
+    if not stopped and unmeasured:
+        stopped, why = None, f"{unmeasured[0]['name']} not measured: {unmeasured[0].get('detail')}"
+        rec.done(result="not measured", stopped=unmeasured[0]["name"], why=why, warns=warns)
+        return rec.d
+    if not stopped and any(w.startswith("the base mode is not named") for w in warns):
+        # nothing failed, but in one mode only: R-02 asks both modes before a case says warning (D12)
+        rec.done(result="not measured", stopped=None, why="the base mode is not named: a case says warning only after both modes",
+                 warns=warns)
+        return rec.d
+    if stopped == "setup" or (not stopped and not measured):
+        rec.done(result="not measured", stopped=stopped, why=why or "nothing could be measured", warns=warns)
+    else:
+        rec.done(result="block" if stopped else "warning", stopped=stopped, why=why, warns=warns)
+    return rec.d
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0 if a else 2
+    opt = lambda k, d=None: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else d
+    if not a[0].isdigit() or not opt("--id"):
+        status("STATUS fail usage: case N --id ID [--rev REV] [--case FILE] [--background] [--detach] [--show]"); return 2
+    n, cid = int(a[0]), opt("--id")
+    L.operator_guard("case")   # what it measures is the operator's (MODELO_V12 §11.44)
+    seat = os.environ.get("DF_SEAT", "")
+    if seat and seat != "verifier" and "--show" not in a:   # one owner of the late cases: the verifier
+        say("NEXT hand the finding to the verifier (a NOTE that names its id and the test that shows it); it runs case and judges it")
+        status(f"STATUS fail the case tool is the verifier's: it is the one owner of the late cases (DF_SEAT={seat})")
+        return 2
+    rc, top = L.git_try(opt("--repo", "."), "rev-parse", "--show-toplevel")
+    if rc:
+        status("STATUS error not inside a git repository"); return 3
+    repo = top.strip()
+    rev = opt("--rev") or L.ready_rev(repo, n)
+    if not rev:
+        status(f"STATUS fail no READY of stage {n} yet: give --rev"); return 2
+    rc, full = L.git_try(repo, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}")
+    if rc or not full.strip():
+        status(f"STATUS fail no revision {rev}"); return 2
+    rev = full.strip()
+    tree = L.product_tree(repo, rev, n)
+    if not tree or not L.stage_tree(repo, rev, n):
+        status(f"STATUS fail stage-{n} is not in {rev[:12]}"); return 2
+    case = None
+    if opt("--case"):
+        try:
+            case = __import__("json").load(open(opt("--case")))
+            assert isinstance(case, dict)
+        except Exception as e:  # noqa: BLE001
+            status(f"STATUS fail the case file cannot be read: {short(e, 120)}"); return 2
+    path = L.receipt_path(repo, "case", key(tree, cid))
+    if "--show" in a:
+        d = L.keyed_receipt(repo, "case", key(tree, cid))
+        st = L.run_state(d)
+        if st != "done":
+            status(f"STATUS {'ok' if st == 'running' else 'fail'} case stage {n} id {cid} rev {rev[:12]}: {st}"); return 0 if st == "running" else 1
+        status(f"STATUS ok case stage {n} id {cid} rev {rev[:12]}: {d.get('result')} ({d.get('mode')}, {d.get('duration_s')} s)"
+               + (f", failed at {d.get('stopped')}: {short(d.get('why'), 120)}" if d.get("stopped") else ""))
+        return 0
+    if "--background" not in a:   # checked always, also inside a take (MODELO_V12 §11.45, N6)
+        other = judgement_case(repo, n, tree, cid)
+        if other is not None:
+            say(f"NOTE one case per READY in the verdict: case {other.get('id')} is that one for this product; {cid} runs in "
+                "the background as class 3 and does not hold the verdict (a block holds the next READY and the close)")
+            a = a + ["--background"]
+    if "--detach" in a:
+        rid = f"case-s{n}-{key(tree, cid)[:60]}-{int(time.time())}"
+        args = [x for x in a if x != "--detach"] + (["--rev", rev] if "--rev" not in a else []) + (["--repo", repo] if "--repo" not in a else [])
+        p = subprocess.run([os.path.join(HERE, "dfdetach"), "start", rid, "--repo", repo, "--max", str(int(RD.env_num("DF_CASE_MAX", 3600))),
+                            "--", sys.executable, os.path.realpath(__file__), *args], capture_output=True, text=True)
+        say(f"RECEIPT {path}")
+        say(f"NEXT case {n} --id {cid} --rev {rev[:12]} --show (a receipt without done is not measured)")
+        status(f"STATUS {'ok' if p.returncode == 0 else 'fail'} case stage {n} id {cid} rev {rev[:12]} detached as {rid}")
+        return 0 if p.returncode == 0 else 3
+    if not L.lock_held() and "--background" not in a:   # a background case takes its own short takes
+        L.KIT.exec_locked(1, f"{os.environ.get('DF_SEAT') or 'seat'} case s{n}", int(RD.env_num("DF_CASE_MAX", 3600)), "case",
+                          [sys.executable, os.path.realpath(__file__), *a])
+    d = run_case(repo, n, rev, tree, cid, case, "--background" in a)
+    res = d["result"]
+    say(f"TREE {tree}")
+    for w in d.get("warns") or []:
+        say(f"WARN {short(w, 200)}")
+    say(f"RECEIPT {path}")
+    if res == "block":
+        say(f"RISK case {cid} of stage {n} says block on {rev[:12]} ({d.get('mode')}): {short(d.get('why'), 140)}")
+        say("NEXT " + ("the finding goes into the BLOCK with its id" if d.get("mode") == "judgement"
+                       else "a block in the background: the next READY must clear it (the readiness tool replays it) and the close waits for it"))
+    elif res == "warning":
+        say(f"NEXT the finding {cid} does not show on what the graders generate: it goes into a PASS as a warn: line, never into a BLOCK")
+    else:
+        say(f"NEXT not measured: run it again ({short(d.get('why'), 120)})")
+    status(f"STATUS {'ok' if res in ('block', 'warning') else 'error'} case stage {n} id {cid} rev {rev[:12]}: {res} "
+           f"({d.get('mode')}, class {d.get('class')}, {d.get('duration_s')} s)")
+    return 0 if res in ("block", "warning") else 3
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        RD.HELD.clear()
+        print(f"STATUS error case not evaluated ({type(e).__name__}: {short(e, 160)})")
+        sys.exit(3)

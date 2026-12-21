@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""vigia ROOM [--repo REPO] [--interval 60] [--dry-run] [--once] [options passed on to bandup]
+The operator's watch loop, run outside the room for the whole run.
+
+Every --interval seconds it runs `bandup ROOM --backoff`: docker and the room daemon are started if
+they are down, and a seat with an unsettled message and no live process is restarted, with a wait
+that grows between restarts of the same seat (2, 4, 8, then 10 minutes). That also covers a shared
+usage window that ran out: the restart is tried again until the window renews. A seat that dies
+again before a commit of its own is restarted at most 3 times per stage (the newest STAGE commit of
+--repo); then the incident log gets a REPORT line for the lead and it is not restarted again.
+Each unread message of a seat goes to the incident log with its id and time as soon as it is seen, and again when it
+is read (R-40): the lead's watch tool (dfwatch) ends its wait on the lead's unread message older than 3 min.
+With --repo it also notes in the incident log every seat that has an unsettled message, a live
+process and no commit for --stale-min minutes (20), and relaunches a hung seat (a live process that does
+not answer) only by R-08 (`bandup --relaunch`): SILENT (its oldest unsettled message waiting 15 min
+with no commit of its own since it arrived), then a wake NOTE that names it (a message whose addressee
+the room client does not show is not a NOTE: no relaunch, written down), then 10 min with that NOTE
+unanswered, while the seat is not working (no CPU of its own process or of a child for 5 min, not on
+the machine lock or in its queue, no detached measurement of its own with a live heartbeat). Never without a wake NOTE first. Once per fall:
+the fall ends with a commit of the relaunched seat; a second fall in the same stage is not relaunched and
+the incident log gets a REPORT line for the lead. The relaunch is `band restart` of the same seat (same
+handle, configuration, model and mandate); the watch sends it nothing.
+A dead quiet room (MODELO_V12 §11.58 b, R-45): DF_WATCH_STALL_MIN (20) min with no commit of any seat, the machine
+lock idle and no live process of any seat: the lead is relaunched the same way (no message; its open work from git,
+R-09), at most once every 30 min (60, 120 while no seat commits), "QUIET room: lead relaunched" in the incident log;
+with no commit of the lead DF_WATCH_TURN_MIN (15) min later, the stall owner (§11.57 i) is relaunched, once.
+
+It NEVER writes to the room or to the repository. Everything it does goes to the incident log
+(UTC time | cause | command | result), which the operator cites in FACTORY.md.
+
+Options
+  --interval S       seconds between looks (60; never less than 1)
+  --once             one look and exit
+  --max-cycles N     stop after N looks (tests)
+  --dry-run          print what each look would do; change nothing
+  --log FILE         incident log (default DF_INCIDENT_LOG or ~/df/incidents.log)
+  --state FILE       restart counters (default: next to the incident log)
+  --silent-min, --wake-min, --cpu-min, --beat-min: the R-08 thresholds (15, 10, 5, 2 minutes; tests)
+  --stale-min M, --owner, --prefix, --profile, --skip-docker: as in bandup --help
+  --restart-stale    accepted and ignored: a live seat is relaunched only by R-08
+A failure of one look is written down and the loop goes on: the watch never stops by itself.
+Only one watch runs per incident log: a second one says so and exits with code 1."""
+import argparse, datetime, fcntl, os, signal, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+
+
+def iso():
+    v = os.environ.get("DF_NOW", "")
+    try:
+        t = float(v) if v else time.time()
+    except ValueError:
+        t = time.time()
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def say(text, flush=True):
+    """Print for the operator. A closed terminal or pipe must not stop the watch: from then on it is silent."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
+def log_line(path, dry, cause, command, result):
+    line = f"{iso()} | {cause} | {command} | {result}"
+    if dry:
+        say("WOULD log " + line, flush=True)
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        say(f"WARN incident log not written: {e}", flush=True)
+
+
+def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("room")
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--interval", type=int, default=60)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--max-cycles", type=int, default=0)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--log", default=os.environ.get("DF_INCIDENT_LOG") or os.path.join(HOME, "df", "incidents.log"))
+    ap.add_argument("--state", default="")
+    ap.add_argument("--stale-min", type=int, default=20)
+    ap.add_argument("--restart-stale", action="store_true")
+    ap.add_argument("--owner")
+    ap.add_argument("--prefix")
+    ap.add_argument("--profile")
+    ap.add_argument("--skip-docker", action="store_true")
+    for k, v in (("silent-min", 15), ("wake-min", 10), ("cpu-min", 5), ("beat-min", 2)):
+        ap.add_argument("--" + k, type=float, default=v)
+    a = ap.parse_args()
+    state = a.state or (a.log + ".state")
+    if a.interval < 1:
+        say("WARN --interval below 1 s; using 1 s", flush=True)
+        a.interval = 1
+    # One watch per incident log: two would restart the same seat twice. If the guard itself
+    # cannot be set up, the watch runs anyway.
+    guard = None
+    if not a.dry_run:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
+            guard = open(a.log + ".watch", "a")
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"STATUS fail another watch already runs on {a.log}; stop it first or give another --log")
+            return 1
+        except OSError as e:
+            say(f"WARN single-watch guard not set: {e.strerror}", flush=True)
+    bandup = os.path.join(os.path.dirname(os.path.realpath(__file__)), "bandup")
+    cmd = [bandup, a.room, "--backoff", "--state", state, "--log", a.log]
+    if a.repo:
+        cmd += ["--repo", a.repo, "--stale-min", str(a.stale_min), "--relaunch"]
+        for k in ("silent_min", "wake_min", "cpu_min", "beat_min"):
+            cmd += ["--" + k.replace("_", "-"), str(getattr(a, k))]
+    if a.restart_stale:  # R-08: a live seat is relaunched only after SILENT, its wake NOTE and 10 minutes
+        say("WARN --restart-stale ignored: a seat with a live process is relaunched only by R-08", flush=True)
+    if a.skip_docker:
+        cmd.append("--skip-docker")
+    if a.dry_run:
+        cmd.append("--dry-run")
+    for k in ("owner", "prefix", "profile"):
+        if getattr(a, k):
+            cmd += ["--" + k, getattr(a, k)]
+    stop = {"now": False}
+
+    def on_signal(signum, _frame):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    say(f"STATUS ok watching room {a.room} every {a.interval} s" + (" (dry run)" if a.dry_run else ""), flush=True)
+    say(f"LOG {a.log}", flush=True)
+    log_line(a.log, a.dry_run, "watch started", "vigia " + a.room, f"interval {a.interval} s")
+    cycles, last = 0, None
+    while not stop["now"]:
+        cycles += 1
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(a.interval * 5, 300))
+            out = p.stdout or ""
+            head = out.splitlines()[0] if out.strip() else f"no output (rc={p.returncode})"
+            # Print a look only when it did something or its state changed: the terminal stays short.
+            did = [l for l in out.splitlines() if l.startswith(("ACTION ", "WOULD ", "WARN ", "REPORT "))]
+            if did or head != last:
+                say(f"{iso()} {head}", flush=True)
+                for l in did[:10]:
+                    say("  " + l, flush=True)
+            if head != last and not head.startswith("STATUS ok"):
+                log_line(a.log, a.dry_run, "look not ok", "bandup " + a.room, head)
+            last = head
+        except subprocess.TimeoutExpired:
+            log_line(a.log, a.dry_run, "look timed out", "bandup " + a.room, "killed, loop goes on")
+            say(f"{iso()} WARN look timed out", flush=True)
+        except Exception as e:  # noqa: BLE001  the watch never stops by itself
+            log_line(a.log, a.dry_run, "look failed", "bandup " + a.room, f"{type(e).__name__}: {e}")
+            say(f"{iso()} WARN look failed: {e}", flush=True)
+        if a.once or (a.max_cycles and cycles >= a.max_cycles):
+            break
+        end = time.time() + a.interval
+        while time.time() < end and not stop["now"]:
+            time.sleep(min(1.0, max(end - time.time(), 0.01)))
+    log_line(a.log, a.dry_run, "watch stopped", "vigia " + a.room, f"{cycles} look(s)")
+    say(f"STOPPED after {cycles} look(s)", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

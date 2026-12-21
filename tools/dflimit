@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""dflimit N [--rev REV | --folder DIR | --url URL] [--runs FILE] [--margin 0.7] [--tries 2] [--repo R] [--keep]
+dflimit N --declared        the limits declared for stage N        dflimit N --runs-form    how to write the runs file
+(limit tool) Every stated limit, measured as it will be judged: the product served alone under the declared
+resources, every declared count at its upper bound at once, the declared number of requests in flight; the worst
+time of each stated time limit against the limit with a margin. A gate: the gate tool asks for a passing run of
+the revision before READY (the builder's run) and before a PASS (the verifier's own run).
+
+Declared limits: lines of the statement list (the seat that writes the list declares them; stages 1..N add up):
+  limit resource cpu: 1                 limit resource memory: 512m
+  limit time NAME: SECONDS              a stated time; every answer the tool sees is held to the smallest one
+  limit time NAME: SECONDS | METHOD PATH, ...     the time of those requests only (a path prefix)
+  limit bound NAME: COUNT | source: WORDS   a stated count at its upper bound, with the specification's own words
+                                        that state it; "concurrent" is the requests in flight
+  limits: none                          the specification states no limit
+Runs file (your own; default plan/stage-N-limits.txt for the builder, verification/limits-N.txt otherwise):
+  run NAME: COMMAND      {url} the product (through this tool, which times every answer itself), {name} the
+                         container (for a kill and start with the serving tool), {folder} the folder served.
+  Each run gets a fresh product. COMMAND brings the product to the declared bounds and sends the requests; it
+  prints `BOUND NAME VALUE` for each declared count it reached and may print `TIME NAME SECONDS` for a stated
+  time the tool cannot see. Requests in flight and answer times are measured here, never taken from COMMAND.
+  After each run the product is killed and started again with what the run left on disk: `start` is measured.
+Result (first line `STATUS ok|fail|busy limit ...`, then RESOURCES, RUN, TIME, ROUTE, BOUND, NEXT lines):
+  pass       every declared bound reached at once in one run, every stated time at or under MARGIN x limit
+  thin       a worst time between MARGIN x limit and the limit: a slower or busier machine fails it. A warning,
+             not a failure (exit 0): the receipt and the plan's Ready line carry it
+  over       a worst time over its limit (exit 1)
+  unreached  a declared bound no run reached, or a stated time nothing measured (exit 1)
+             Over and unreached stop READY and PASS. They never hold a stage open alone: once DF_LIMIT_EXCEPT_SHARE
+             (0.5) of the stage's time has gone, or from the 4th counted BLOCK, the lead may record the line this
+             tool prints ("Limit exception: stage N rev R | what fails") for the revision with the fewest failures
+  busy       a time failed, by less than half its limit, while other work used the machine: not judged; it is tried
+             again (--tries) once the machine is quiet, and exit 3 means it still could not be judged (never a pass,
+             never a failure). A time more than DF_LIMIT_BUSY_FACTOR (1.5) times its limit is judged whatever the machine did
+  R-59       a thin or over reading is read again once on a quiet machine (DF_LIMIT_REPEAT, 1; 0: never) before it counts:
+             the worse of the two counts, REPEAT lines give both and their difference, and a NOTE says when the
+             difference is DF_LIMIT_NOISE_SHARE (0.1) of the limit or more (the machine's noise, not the product);
+             SAME PRODUCT lines name earlier readings of the same stage folder at other revisions
+  --margin   share of a limit a worst time may use (default DF_LIMIT_MARGIN, 0.7).
+  --rev      a revision of the repository (default HEAD): leaves the receipt the gate tool reads.
+  --folder   a folder as it is on disk (no receipt): for work in progress and for the cycle tool's guard.
+  --url      a product already running (no receipt for a gate: its resources are not the declared ones).
+Other work leaves out the container plumbing (dockerd, containerd, its shims, docker-proxy, runc), which carries the
+run's own traffic (DF_LIMIT_PLUMBING=off counts it). Runs under the machine lock. DF_LIMIT_MAX: seconds for the whole
+job (default 2400)."""
+import hashlib
+import argparse, http.client, json, os, re, shlex, subprocess, sys, tempfile, threading, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import die, short
+T_START = time.time()   # the receipt's start and duration (R3: every measure)
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding",
+       "upgrade", "content-length", "host"}
+RUNS_FORM = """run NAME: COMMAND
+# One line per run; each run starts from a fresh product. In COMMAND: {url} {name} {folder}.
+# COMMAND fills the product up to every declared bound at once, then sends its requests with the declared number
+# in flight, for each kind of request, the costliest forms included (the largest inputs the specification allows).
+# It prints, on lines of their own:   BOUND NAME VALUE   (each declared count it reached)
+#                                     TIME NAME SECONDS   (a stated time the tool cannot see; optional)
+#                                     REFUSED METHOD /PATH   (a kind of request whose only answer in flight is a refusal, with
+#                                                             the specification's reason after it; else the run is `unreached`)
+# Answer times and requests in flight are measured by the tool on the way through {url}. A kind of request sent in flight
+# is measured on the answers the product ACCEPTS: when most of a burst is refused (the same item asked many times at once,
+# say), the cost of an accepted one with the others in flight was not measured. Send each on an item of its own."""
+
+
+def env_num(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return float(default)
+
+
+# ---------------------------------------------------------------- the measuring pass-through
+class Meter:
+    def __init__(self, host, port, timeout):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.lock = threading.Lock(); self.active = {}; self.seq = 0; self.rows = []; self.peak = 0
+        self.seen = set(); self.again = []; self.last_again = []   # the same request sent again (same method, path, headers, body)
+
+    def begin(self):
+        with self.lock:
+            self.seq += 1; k = self.seq
+            self.active[k] = 0
+            now = len(self.active)
+            for j in self.active:
+                if self.active[j] < now:
+                    self.active[j] = now
+            self.peak = max(self.peak, now)
+            return k
+
+    def end(self, k, method, path, status, dt, mark=None):
+        with self.lock:
+            most = self.active.pop(k)
+            self.again.append(mark is not None and mark in self.seen)
+            if mark is not None:
+                self.seen.add(mark)
+            self.rows.append((method, path, status, dt, most))
+
+    def take(self):
+        with self.lock:
+            rows, peak = self.rows, self.peak
+            self.last_again = self.again
+            self.rows, self.peak, self.again, self.seen = [], 0, [], set()
+            return rows, peak
+
+
+class Pass(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):  # noqa: D401
+        pass
+
+    def _do(self):
+        m = self.server.meter
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else None
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        mark = None
+        if body and self.command not in ("GET", "HEAD"):
+            mark = hashlib.sha1(repr((self.command, self.path, sorted(hdrs.items()), body)).encode("utf-8", "replace")).digest()
+        k = m.begin(); t = time.monotonic(); c = None
+        try:
+            c = http.client.HTTPConnection(m.host, m.port, timeout=m.timeout)
+            c.request(self.command, self.path, body, hdrs)
+            r = c.getresponse(); data = r.read(); status, back = r.status, r.getheaders()
+        except Exception as e:  # noqa: BLE001  the product did not answer: the caller sees a 502, the time counts
+            status, data, back = 502, f"no answer from the product: {type(e).__name__}".encode(), []
+        dt = time.monotonic() - t
+        m.end(k, self.command, self.path, status, dt, mark)
+        try:
+            if c:
+                c.close()
+            self.send_response(status)
+            for h, v in back:
+                if h.lower() not in HOP:
+                    self.send_header(h, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except Exception:  # noqa: BLE001  the caller went away
+            self.close_connection = True
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _do
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 1024
+
+
+def route_of(method, path):
+    """A request's kind: its method and path with the parts that name one thing replaced, and its query names."""
+    u = urllib.parse.urlsplit(path)
+    parts = ["{}" if (re.search(r"\d", p) or len(p) > 24) else p for p in u.path.split("/")]
+    q = sorted({k for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)})
+    return f"{method} {'/'.join(parts) or '/'}" + (f"?{'&'.join(q)}" if q else "")
+
+
+# ---------------------------------------------------------------- who used the machine
+def _stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            s = f.read()
+        f2 = s[s.rindex(")") + 2:].split()
+        return int(f2[1]), int(f2[11]) + int(f2[12]), int(f2[13]) + int(f2[14])   # ppid, own ticks, reaped children's
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def tree_ticks(roots):
+    """CPU ticks used so far by the processes under each root (the root included)."""
+    kids, own = {}, {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            st = _stat(d)
+            if st:
+                kids.setdefault(st[0], []).append(int(d)); own[int(d)] = st[1] + st[2]
+    total, todo, seen = 0, list(roots), set()
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p); total += own.get(p, 0); todo += kids.get(p, [])
+    return total
+
+
+PLUMBING = ("dockerd", "containerd", "docker-proxy", "runc")   # and every containerd-shim*
+
+
+def plumbing_ticks():
+    """CPU ticks used so far by the container plumbing (dockerd, containerd and its shims, docker-proxy, runc): the
+    test's own traffic passes through them, so they are not other work on the machine (DF_LIMIT_PLUMBING=off counts them)."""
+    if os.environ.get("DF_LIMIT_PLUMBING", "") == "off":
+        return 0
+    total = 0
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                s = f.read()
+            comm = s[s.index("(") + 1:s.rindex(")")]
+            if comm in PLUMBING or comm.startswith("containerd-shim"):
+                f2 = s[s.rindex(")") + 2:].split()
+                total += int(f2[11]) + int(f2[12])
+        except Exception:  # noqa: BLE001
+            continue
+    return total
+
+
+def machine_ticks():
+    with open("/proc/stat") as f:
+        v = [int(x) for x in f.readline().split()[1:9]]
+    return sum(v) - v[3] - v[4]
+
+
+class Watch(threading.Thread):
+    """Twice a second: CPUs used by the product, by this job, and by everything else on the machine."""
+    def __init__(self, product_pid, cgroup):
+        super().__init__(daemon=True)
+        self.pid, self.cg, self.stop, self.samples = product_pid, cgroup, threading.Event(), []
+        self.tck = os.sysconf("SC_CLK_TCK"); self.held0 = self._held(); self.last = None
+
+    def _product(self):
+        if self.cg:
+            try:
+                for line in open(self.cg):
+                    if line.startswith("usage_usec"):
+                        return int(line.split()[1]) / 1e6
+            except Exception:  # noqa: BLE001
+                pass
+        return tree_ticks([self.pid]) / self.tck if self.pid else 0.0
+
+    def _held(self):
+        try:
+            for line in open(self.cg):
+                if line.startswith("throttled_usec"):
+                    return int(line.split()[1]) / 1e6
+        except Exception:  # noqa: BLE001
+            pass
+        return 0.0
+
+    def _sample(self):
+        try:
+            cur = (time.monotonic(), machine_ticks() / self.tck, self._product(),
+                   (tree_ticks([os.getpid()]) + plumbing_ticks()) / self.tck)
+        except Exception:  # noqa: BLE001
+            return
+        last, self.last = self.last, cur
+        if last and cur[0] - last[0] >= 0.2:
+            dt = cur[0] - last[0]
+            prod = max(0.0, (cur[2] - last[2]) / dt); mine = max(0.0, (cur[3] - last[3]) / dt)
+            self.samples.append((prod, max(0.0, (cur[1] - last[1]) / dt - prod - mine)))
+        elif last:
+            self.last = last
+
+    def run(self):
+        self._sample()
+        while not self.stop.wait(0.5):
+            self._sample()
+
+    def result(self):
+        self.stop.set(); self.join(3); self._sample()
+        s = self.samples or [(0.0, 0.0)]
+        over = env_num("DF_LIMIT_OTHERS", 0.5)
+        return {"product": sum(x[0] for x in s) / len(s), "product_peak": max(x[0] for x in s),
+                "others": sum(x[1] for x in s) / len(s), "others_share": sum(1 for x in s if x[1] > over) / len(s),
+                "held": max(0.0, self._held() - self.held0)}
+
+
+def others_now(seconds=3.0):
+    tck = os.sysconf("SC_CLK_TCK"); a = (machine_ticks(), tree_ticks([os.getpid()]) + plumbing_ticks()); time.sleep(seconds)
+    b = (machine_ticks(), tree_ticks([os.getpid()]) + plumbing_ticks())
+    return max(0.0, ((b[0] - a[0]) - (b[1] - a[1])) / tck / seconds)
+
+
+def wait_quiet(limit):
+    """Wait until the rest of the machine is quiet (or the wait is over). Returns the CPUs others still use."""
+    t0, o = time.time(), others_now()
+    while o > env_num("DF_LIMIT_OTHERS", 0.5) / 2 and time.time() - t0 < limit:
+        o = others_now(5.0)
+    return o
+
+
+# ---------------------------------------------------------------- serving
+def sh(*c, **kw):
+    return subprocess.run(list(c), capture_output=True, text=True, **kw)
+
+
+def serve(folder, cpus, memory):
+    """(url, name, lines) through the serving tool, under the declared resources."""
+    c = [os.path.join(HERE, "dfserve"), folder]
+    if cpus:
+        c += ["--cpus", f"{cpus:g}"]
+    if memory:
+        c += ["--memory", str(memory)]
+    r = sh(*c)
+    m = re.search(r"^STATUS ok url (\S+) name (\S+)", r.stdout, re.M)
+    if not m:
+        return None, None, (r.stdout + r.stderr).strip().splitlines()[-12:]
+    return m.group(1), m.group(2), []
+
+
+def product_place(name):
+    """(pid, cpu.stat path or None) of a container."""
+    pid = sh("docker", "inspect", "-f", "{{.State.Pid}}", name).stdout.strip()
+    pid = int(pid) if pid.isdigit() and int(pid) > 0 else None
+    cg = None
+    try:
+        for line in open(f"/proc/{pid}/cgroup"):
+            a = line.strip().split(":", 2)
+            if a[0] == "0" and len(a) == 3:
+                p = os.path.join("/sys/fs/cgroup", a[2].lstrip("/"), "cpu.stat")
+                if os.path.isfile(p) and a[2].strip("/"):
+                    cg = p
+    except Exception:  # noqa: BLE001
+        pass
+    return pid, cg
+
+
+def restart(name):
+    """Seconds from a kill to the product ready again, or None."""
+    sh(os.path.join(HERE, "dfserve"), "--kill", name)
+    t = time.monotonic()
+    r = sh(os.path.join(HERE, "dfserve"), "--start", name)
+    m = re.search(r"^STATUS ok url (\S+)", r.stdout, re.M)
+    return (time.monotonic() - t, m.group(1)) if m else (None, None)
+
+
+# ---------------------------------------------------------------- runs
+def read_runs(path):
+    try:
+        text = open(path, encoding="utf-8").read()
+    except OSError:
+        return None, [f"no runs file {path}"]
+    rows, bad = [], []
+    for l in text.splitlines():
+        s = l.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^run\s+([^:]+?)\s*:\s*(\S.*)$", s)
+        if m:
+            rows.append((m.group(1), m.group(2)))
+        else:
+            bad.append(f"line not understood: {short(s, 70)}")
+    if not rows:
+        bad.append(f"{path} has no `run NAME: COMMAND` line")
+    return rows, bad
+
+
+def one_run(a, name, command, folder, limits, worst_limit):
+    """Serve a fresh product, pass the run's requests through the meter, read its report. Returns a dict."""
+    res = {"name": name, "rows": [], "peak": 0, "bounds": {}, "times": {}, "rc": None, "error": None, "load": None, "seconds": 0}
+    cname = None
+    if a.url:
+        url, served = a.url.rstrip("/"), "url"
+    else:
+        url, cname, lines = serve(folder, limits["cpu"], limits["memory"])
+        served = "limits"
+        if not url:
+            res["error"] = "the product did not start: " + short(" / ".join(lines), 300)
+            return res
+    res["served"] = served
+    u = urllib.parse.urlsplit(url)
+    meter = Meter(u.hostname, u.port or 80, max(30.0, worst_limit * 6))
+    srv = Server(("127.0.0.1", 0), Pass); srv.meter = meter
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    through = f"http://127.0.0.1:{srv.server_address[1]}"
+    pid, cg = product_place(cname) if cname else (a.pid, None)
+    watch = Watch(pid, cg); watch.start()
+    vals = {"url": through, "name": cname or "", "folder": folder or ""}
+    cmd = [x.format_map(vals) if "{" in x else x for x in shlex.split(command)]
+    t0 = time.time()
+    try:
+        env = dict(os.environ, NO_PROXY="*", no_proxy="*")
+        with tempfile.TemporaryFile() as o:
+            p = subprocess.Popen(cmd, stdout=o, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=a.repo or None, env=env)
+            try:
+                res["rc"] = p.wait(timeout=a.run_max)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait(); res["rc"] = 124
+                res["error"] = f"the run did not end in {a.run_max:.0f} s"
+            o.seek(0); text = o.read().decode("utf-8", "replace")
+    except OSError as e:
+        text = ""; res["rc"] = 127; res["error"] = f"the run could not start: {short(e, 120)}"
+    res["seconds"] = time.time() - t0
+    res["load"] = watch.result()
+    res["rows"], res["peak"] = meter.take(); res["again"] = meter.last_again
+    for l in text.splitlines():
+        m = re.match(r"^\s*BOUND\s+(.+?)\s+(\d[\d,]*)\s*$", l)
+        if m:
+            k = " ".join(m.group(1).lower().split()); res["bounds"][k] = max(res["bounds"].get(k, 0), int(m.group(2).replace(",", "")))
+        m = re.match(r"^\s*TIME\s+(.+?)\s+(\d+(?:\.\d+)?)\s*s?\s*$", l)
+        if m:
+            k = " ".join(m.group(1).lower().split()); res["times"][k] = max(res["times"].get(k, 0.0), float(m.group(2)))
+        m = re.match(r"^\s*REFUSED\s+([A-Z]+)\s+(/\S*)", l)
+        if m:
+            res.setdefault("refused", []).append(route_of(m.group(1), m.group(2)))
+    res["tail"] = [short(x, 200) for x in text.strip().splitlines()[-6:]]
+    if res["rc"] and not res["error"]:
+        res["error"] = f"the run ended with rc={res['rc']}"
+    if cname:
+        if not res["error"]:
+            dt, _ = restart(cname)
+            if dt is not None:
+                res["times"]["start"] = max(res["times"].get("start", 0.0), dt)
+            else:
+                res["error"] = "the product did not come back after a kill and start with the run's state on disk"
+        if not a.keep:
+            sh(os.path.join(HERE, "dfserve"), "--stop", cname)
+        else:
+            res["kept"] = cname
+    srv.shutdown(); srv.server_close()
+    return res
+
+
+def judge(runs, decl, margin):
+    """Lines and the result word from the runs and the declared limits."""
+    times = [x for x in decl if x["kind"] == "time"]
+    bounds = [x for x in decl if x["kind"] == "bound"]
+    routed = [x for x in times if x["routes"]]
+    plain = sorted((x for x in times if not x["routes"] and x["name"] != "start"), key=lambda x: x["value"])
+    general = plain[0] if plain else None            # every answer seen is held to the smallest stated time
+    lines, words, worst_fact = [], set(), {}
+    obs = {x["name"]: [] for x in times}             # name -> [(seconds, run, route, most in flight)]
+    per_route = {}
+    for r in runs:
+        for method, path, status, dt, most in r["rows"]:
+            hit = next((x for x in routed if any(method == m and urllib.parse.urlsplit(path).path.startswith(p) for m, p in x["routes"])), general)
+            route = route_of(method, path)
+            if hit:
+                obs[hit["name"]].append((dt, r["name"], route, most))
+            d = per_route.setdefault((hit["name"] if hit else "-", route), {"n": 0, "lat": [], "alone": [], "worst": (0, 0), "codes": {}})
+            d["n"] += 1; d["lat"].append(dt); d["codes"][status] = d["codes"].get(status, 0) + 1
+            if most <= 1:
+                d["alone"].append(dt)
+            if dt > d["worst"][0]:
+                d["worst"] = (dt, most)
+        for k, v in r["times"].items():
+            if k in obs:
+                obs[k].append((v, r["name"], "reported by the run" if k != "start" else "kill and start with the run's state", 0))
+    for x in times:
+        got = sorted(obs[x["name"]], reverse=True)
+        lim, edge = x["value"], x["value"] * margin
+        if not got:
+            words.add("unreached")
+            lines.append(f"TIME {x['name']} (limit {lim:g} s): nothing measured it -> unreached")
+            continue
+        w = got[0]
+        word = "over" if w[0] > lim else "thin" if w[0] > edge else "ok"
+        if word != "ok":
+            words.add(word)
+        worst_fact[x["name"]] = f"{w[0]:.3f}/{lim:g}"
+        n_over, n_thin = sum(1 for g in got if g[0] > lim), sum(1 for g in got if g[0] > edge)
+        lines.append(f"TIME {x['name']} (limit {lim:g} s, margin {edge:g} s): worst {w[0]:.3f} s in run {w[1]}, {w[2]}"
+                     + (f", {w[3]} in flight" if w[3] else "") + f"; {len(got)} measured, {n_thin} over the margin, {n_over} over the limit -> {word}")
+        rs = sorted(((k[1], d) for k, d in per_route.items() if k[0] == x["name"]), key=lambda kv: -kv[1]["worst"][0])
+        for route, d in rs[:6 if word != "ok" else 3]:
+            lat = sorted(d["lat"])
+            codes = " ".join(f"{c}x{k}" for c, k in sorted(d["codes"].items()))
+            lines.append(f"ROUTE {route}: n {d['n']} worst {d['worst'][0]:.3f} s with {d['worst'][1]} in flight, median {lat[len(lat) // 2]:.3f} s, "
+                         + (f"alone {max(d['alone']):.3f} s" if d["alone"] else "never sent alone") + f" | status {codes}")
+    best = None
+    for r in runs:
+        reached = dict(r["bounds"]); reached["concurrent"] = r["peak"]
+        miss = [(b["name"], reached.get(b["name"], 0), b["value"]) for b in bounds if reached.get(b["name"], 0) < b["value"]]
+        if best is None or len(miss) < len(best[1]):
+            best = (r, miss, reached)
+    if bounds and best:
+        r, miss, reached = best
+        for b in bounds:
+            got = reached.get(b["name"], 0)
+            how = "measured" if b["name"] == "concurrent" else ("reported" if b["name"] in r["bounds"] else "not reported")
+            lines.append(f"BOUND {b['name']}: {got} of {b['value']} in run {r['name']} ({how})" + ("" if got >= b["value"] else " -> unreached"))
+        if miss:
+            words.add("unreached")
+        top = next((x["value"] for x in bounds if x["name"] == "concurrent"), None)
+        if top and r["peak"] > top:
+            lines.append(f"NOTE run {r['name']} had {r['peak']} requests in flight, more than the declared {top:g}: its times are harder than the stated limit asks")
+    top = next((x["value"] for x in bounds if x["name"] == "concurrent"), None)
+    stated = {x for r in runs for x in r.get("refused", [])}
+    for (name, route), d in sorted(per_route.items(), key=lambda kv: kv[0][1]):
+        no = sum(k for c, k in d["codes"].items() if c >= 400)
+        if d["n"] >= 10 and no * 2 > d["n"]:
+            lines.append(f"NOTE {route}: {no} of {d['n']} answers were refusals or errors (status 400 and up): the time of a refused request does not show the time of an accepted one")
+        # A kind of request sent in flight but accepted (almost) only alone: its cost under the declared load was never measured.
+        if top and route not in stated:
+            half = max(2, top / 2)
+            rows_ = [(st, most, ag, dt_) for r in runs for (m_, p_, st, dt_, most), ag in zip(r["rows"], r.get("again") or [False] * len(r["rows"]))
+                     if route_of(m_, p_) == route]
+            busy = [x for x in rows_ if x[0] >= 400]
+            first = [x for x in rows_ if x[0] < 400 and not x[2]]      # accepted, and not the same request sent again
+            ok_busy = sum(1 for x in first if x[1] >= half)
+            lim = next((x["value"] for x in times if x["name"] == name), None)
+            dear = bool(first) and bool(lim) and sorted(x[3] for x in first)[len(first) // 2] >= 0.05 * lim   # an accepted one is not cheap
+            # refusals outnumber the accepted requests, an accepted one costs something (or none was), and never were half
+            # the declared number of accepted ones in flight
+            if len(busy) >= 10 and len(busy) > len(first) and ok_busy < half and (dear or not first):
+                words.add("unreached")
+                lines.append(f"BOUND concurrent, {route}: {len(busy)} of {len(rows_)} answers were refusals and {ok_busy} accepted answer(s) had {half:g} or more in flight "
+                             f"(the same request sent again is not counted) "
+                             f"-> unreached: the time of an accepted request of this kind with the declared number in flight was not "
+                             f"measured. Send them so that the product accepts each (an item of its own for each), or, where a refusal "
+                             f"is the only answer the specification allows there, let the run print 'REFUSED {route}' and why")
+    for word in ("over", "unreached", "thin"):
+        if word in words:
+            return word, lines, worst_fact
+    return "pass", lines, worst_fact
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("n", nargs="?"); ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--rev"); ap.add_argument("--folder"); ap.add_argument("--url"); ap.add_argument("--runs")
+    ap.add_argument("--margin", type=float); ap.add_argument("--tries", type=int); ap.add_argument("--repo", default=".")
+    ap.add_argument("--keep", action="store_true"); ap.add_argument("--declared", action="store_true")
+    ap.add_argument("--runs-form", action="store_true"); ap.add_argument("--pid", type=int)
+    a = ap.parse_args()
+    if a.help or (not a.n and not a.runs_form):
+        print(__doc__); sys.exit(2)
+    if a.runs_form:
+        print(RUNS_FORM); sys.exit(0)
+    if not str(a.n).isdigit() or int(a.n) < 1:
+        die("N is the stage number", 2)
+    n = int(a.n)
+    if not a.declared:
+        L.operator_guard("dflimit")   # what it measures and its take are the operator's (MODELO_V12 §11.44)
+    a.repo = L.toplevel(a.repo)
+    d = L.read_limits(a.repo, n, "WORKTREE" if a.declared else "HEAD")
+    decl = d["rows"]
+    res = {x["name"]: x["value"] for x in decl if x["kind"] == "resource"}
+    limits = {"cpu": res.get("cpu"), "memory": res.get("memory")}
+    form = [f"limit {x['kind']} {x['name']}: {x['value']:g}" if not isinstance(x["value"], str) else f"limit {x['kind']} {x['name']}: {x['value']}" for x in decl]
+    for i, x in enumerate(decl):
+        if x["routes"]:
+            form[i] += " | " + ", ".join(f"{m} {p}" for m, p in x["routes"])
+        form[i] += f"   (stage {x['stage']})"
+    if a.declared:
+        if d["errors"]:
+            die(f"{len(d['errors'])} limit line(s) not understood", error=d["errors"][:8], declared=form or None)
+        L.out("ok" if d["declared"] else "fail", declared=form or ("limits: none" if d["none"] else None),
+              failed=None if d["declared"] else f"no limit declared in the statement lists of stages 1..{n}",
+              next=None if d["declared"] else f"the seat that writes the statement list adds the stated limits to {L.statements_path(n)} ({L.LIMIT_FORM}) and commits it")
+        sys.exit(0 if d["declared"] else 1)
+    if d["none"]:
+        L.out("ok limit stage %d: no limit stated (limits: none)" % n); sys.exit(0)
+    if not d["declared"] or not any(x["kind"] == "time" for x in decl):
+        die(f"no time limit declared for stage {n}", 2,
+            next=f"the seat that writes the statement list adds the stated limits to {L.statements_path(n)} ({L.LIMIT_FORM}) and commits it; dflimit {n} --declared shows what is read")
+    seat = os.environ.get("DF_SEAT", "")
+    runs_path = a.runs or os.path.join(a.repo, f"plan/stage-{n}-limits.txt" if seat in ("builder", "") else f"verification/limits-{n}.txt")
+    runs, bad = read_runs(runs_path)
+    if bad:
+        die("the runs cannot be read", 2, error=bad[:6], next=f"write {os.path.relpath(runs_path, a.repo)}: dflimit {n} --runs-form prints the form")
+    if not L.lock_held():   # one timed job at a time on the machine, asked with the tool's witness (§11.45)
+        # A seat's runs file is a seat's commands: class 3 with its cap (MODELO_V12 §11.45, N7, §11.56(a) A7), the
+        # builder's default file too. Class 1 only for the verifier on the tool's own orders (its runs file, no --runs)
+        # and for the operator (no seat).
+        seat_ = os.environ.get("DF_SEAT", "")
+        k = 1 if not seat_ or (seat_ == "verifier" and not a.runs) else 3
+        L.KIT.exec_locked(k, "dflimit", int(env_num("DF_LIMIT_MAX", 2400)) if k == 1 else L.take_max(), "dflimit",
+                          [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    margin = a.margin if a.margin is not None else env_num("DF_LIMIT_MARGIN", 0.7)
+    if not 0 < margin <= 1:
+        die("--margin is a share of the limit, above 0 and at most 1", 2)
+    tries = max(1, a.tries if a.tries is not None else int(env_num("DF_LIMIT_TRIES", 2)))
+    a.run_max = env_num("DF_LIMIT_RUN_MAX", 1500)
+    worst_limit = max(x["value"] for x in decl if x["kind"] == "time")
+    tmp = tempfile.mkdtemp(prefix="dflimit-"); rev = None
+    if a.url:
+        folder = None
+    elif a.folder:
+        folder = os.path.realpath(a.folder)
+        if not os.path.isdir(folder):
+            die(f"{a.folder} is not a folder", 2)
+    else:
+        rc, full = L.git_try(a.repo, "rev-parse", "--verify", f"{a.rev or 'HEAD'}^{{commit}}")
+        if rc:
+            die(f"no revision {a.rev}", 2)
+        rev = full.strip()
+        ar = subprocess.Popen(["git", "-C", a.repo, "archive", rev, f"stage-{n}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        tar = subprocess.run(["tar", "-x", "-C", tmp], stdin=ar.stdout)
+        if ar.wait() or tar.returncode:
+            die(f"stage-{n} is not in {rev[:12]}", 2)
+        folder = os.path.join(tmp, f"stage-{n}")
+    ncpu = os.cpu_count() or 1
+    head = (f"RESOURCES cpu {limits['cpu']:g}" if limits["cpu"] else "RESOURCES cpu not declared (the serving tool's default)") + \
+           (f" memory {limits['memory']}" if limits["memory"] else " memory not declared (the serving tool's default)") + \
+           (" as declared" if not a.url else " NOT applied (--url: a product already running)") + f"; machine {ncpu} CPUs"
+    word = lines = worst = None; results = []
+    t_r3, mid = time.time(), L.measure_id("limit", rev or "")
+    if rev and not a.url:   # register R3 (MODELO_V12 R-18): a start, and an end with the same id; no end = cut
+        L.record(a.repo, "R3", event="start", id=mid, tool="limit", stage=n, rev=rev, seat=seat)
+    for attempt in range(1, tries + 1):
+        if attempt > 1:
+            left = wait_quiet(env_num("DF_LIMIT_QUIET_WAIT", 180))
+            print(f"TRY {attempt} of {tries}: the rest of the machine now uses {left:.1f} CPU", flush=True)
+        results = []
+        for name, command in runs:
+            results.append(one_run(a, name, command, folder, limits, worst_limit))
+        word, lines, worst = judge(results, decl, margin)
+        failed_run = [r for r in results if r["error"]]
+        busy = [r for r in results if r["load"] and (r["load"]["others_share"] > 0.2 or r["load"]["others"] > env_num("DF_LIMIT_OTHERS", 0.5))]
+        if failed_run:
+            word = "error"
+        if word in ("over", "thin", "error") and busy:
+            far = [k for k, v in worst.items() if float(v.split("/")[0]) > float(v.split("/")[1]) * env_num("DF_LIMIT_BUSY_FACTOR", 1.5)]
+            # ... unless it left the product less than the declared CPUs: then nothing of the run says what the product does
+            room = env_num("DF_LIMIT_NCPU", ncpu) - (limits["cpu"] or 0)
+            short_of = [r for r in busy if limits["cpu"] and r["load"]["others"] > max(0.0, room)]
+            if far and short_of and word != "error":
+                lines.append(f"NOTE other work used {max(r['load']['others'] for r in short_of):.2f} of the machine's {env_num('DF_LIMIT_NCPU', ncpu):g} CPUs during the run: "
+                             f"the product did not have its {limits['cpu']:g} declared CPUs, so no time of this run is judged, however far over")
+                far = []
+            if far and word != "error":   # other work slows an answer; it does not multiply it
+                lines.append(f"NOTE other work used the machine during the run, but {', '.join(far)} is more than "
+                             f"{env_num('DF_LIMIT_BUSY_FACTOR', 1.5):g} times its limit: that is the product, and it is judged")
+                break
+            word = "busy"
+            continue
+        break
+    # R-59 (ANALISIS_RUN5 F7): a thin or over reading is read again once, on a quiet machine, before it counts. In run 5
+    # the same product read 0.665 s and then 0.84 s, and the builder changed code over a margin that was the machine's
+    # noise. The worse of the two readings counts; both, and their difference, are said.
+    def _far(wd):   # a time this far over its limit is the product, whatever the machine did: not read again
+        try:
+            return any(float(v.split("/")[0]) > float(v.split("/")[1]) * env_num("DF_LIMIT_BUSY_FACTOR", 1.5) for v in (wd or {}).values())
+        except (ValueError, IndexError):
+            return False
+    if word in ("thin", "over") and env_num("DF_LIMIT_REPEAT", 1) >= 1 and not _far(worst):
+        left = wait_quiet(env_num("DF_LIMIT_QUIET_WAIT", 180))
+        rep_head = f"REPEAT a {word} reading is read again once before it counts (R-59); the rest of the machine used {left:.1f} CPU before it"
+        results2 = [one_run(a, name, command, folder, limits, worst_limit) for name, command in runs]
+        word2, lines2, worst2 = judge(results2, decl, margin)
+        if any(r["error"] for r in results2):
+            word2 = "error"
+        order = ("pass", "thin", "over", "unreached", "error")
+        rank = lambda w: order.index(w) if w in order else len(order)
+        spread = []
+        for k in sorted(set(worst) | set(worst2)):
+            try:
+                w1, lim = (float(x) for x in worst[k].split("/"))
+                w2 = float(worst2[k].split("/")[0])
+            except (KeyError, ValueError, IndexError):
+                continue
+            d = abs(w1 - w2)
+            spread.append((k, w1, w2, d, lim))
+            if w2 > w1:
+                worst[k] = worst2[k]
+        if rank(word2) > rank(word):
+            word, lines, results = word2, lines2, results2
+        lines.append(rep_head)
+        for k, w1, w2, d, lim in spread:
+            lines.append(f"REPEAT {k}: reading 1 worst {w1:.3f} s, reading 2 worst {w2:.3f} s, difference {d:.3f} s "
+                         f"({100 * d / lim:.0f}% of its limit {lim:g} s); the worse counts")
+        big = [x for x in spread if x[4] and x[3] / x[4] >= env_num("DF_LIMIT_NOISE_SHARE", 0.1)]
+        if big:
+            lines.append("NOTE the same product read twice differs by " + ", ".join(f"{100 * d / lim:.0f}% ({k})" for k, _a, _b, d, lim in big)
+                         + " of its limit: that is the machine's noise; a change of the product smaller than that cannot be told "
+                           "from it. Do not change code for a margin of this size: change it for a cost you found (--keep)")
+    if rev and not a.url:   # R-59: the same product read before (another revision, the same stage folder)
+        try:
+            same = L.limit_same_product(a.repo, n, rev)
+        except Exception:  # noqa: BLE001
+            same = []
+        for d in same[:2]:
+            lines.append(f"SAME PRODUCT as {d['rev'][:12]}, read {d.get('result')} (worst {d.get('worst')}): a difference "
+                         "between the two is the machine, not the product")
+    import shutil
+    shutil.rmtree(tmp, ignore_errors=True)
+    print_result(a, n, rev, word, head, results, lines, margin, runs_path, limits)
+    failed = [re.sub(r"\s*\(.*?\)", "", l.split(":", 1)[0]).lower() + " " + l.rsplit("-> ", 1)[1] for l in lines if l.endswith(("-> over", "-> unreached"))]
+    thin = [re.sub(r"\s*\(.*?\)", "", l.split(":", 1)[0]).lower() for l in lines if l.endswith("-> thin")]
+    if rev and not a.url:
+        L.write_receipt(a.repo, "limit", rev, {"rev": rev, "stage": n, "state": "done", "started": T_START, "ended": time.time(),
+                                               "duration_s": int(time.time() - T_START), "lock_pid": L.lock_pid_now(), "result": word, "worst": " ".join(f"{k} {v}" for k, v in sorted(worst.items())),
+                                               "served": "limits", "margin": margin, "seat": seat, "runs": [r["name"] for r in results],
+                                               "failures": len(failed), "failed": failed[:12], "warn": [f"thin: {t}" for t in thin][:12],
+                                               "state": "done", "duration_s": int(time.time() - t_r3)})
+        L.record(a.repo, "R3", event="end", id=mid, tool="limit", stage=n, rev=rev, seat=seat, duration_s=int(time.time() - t_r3),
+                 result=word, failures=len(failed))
+        if word in ("over", "unreached", "error"):   # a stated limit never holds a stage open alone
+            ex = L.limit_excepted(a.repo, n, rev)
+            if ex["ok"]:
+                print(f"NEXT {ex['text']}: the gate lets {rev[:12]} through with the exception stated")
+            elif ex["hint"]:
+                print(f"NEXT if this cannot be cleared in the stage's time: {ex['hint']}")
+    sys.exit(0 if word in ("pass", "thin") else 3 if word == "busy" else 1)
+
+
+def print_result(a, n, rev, word, head, results, lines, margin, runs_path, limits):
+    what = f"rev {rev[:12]}" if rev else (f"url {a.url}" if a.url else f"folder {a.folder}")
+    status = "ok" if word in ("pass", "thin") else "busy" if word == "busy" else "fail"
+    print(f"STATUS {status} limit stage {n} {what}: {word}")
+    print(head)
+    for r in results:
+        ld = r["load"]
+        print(f"RUN {r['name']}: {len(r['rows'])} answers in {r['seconds']:.0f} s, most in flight {r['peak']}"
+              + (f", product used {ld['product']:.2f} CPU on average, {ld['product_peak']:.2f} at most"
+                 + (f" (held back at its allowance for {ld['held']:.0f} s)" if ld["held"] >= 1 else "")
+                 + f", other work on the machine {ld['others']:.2f} CPU ({ld['others_share'] * 100:.0f}% of the time over {env_num('DF_LIMIT_OTHERS', 0.5):g})" if ld else "")
+              + (f" | FAILED: {r['error']}" if r["error"] else "") + (f" | left running: {r['kept']}" if r.get("kept") else ""))
+        if r["error"]:
+            for t in r.get("tail", []):
+                print(f"LOG {t}")
+    for l in lines:
+        print(l)
+    again = f"dflimit {n}" + (f" --rev {rev[:12]}" if rev else f" --url {a.url}" if a.url else f" --folder {a.folder}")
+    if word in ("pass", "thin") and (a.url or not rev):
+        if True:
+            print(f"NEXT a gate asks for the run of a committed revision: dflimit {n} --rev REV")
+    if word == "pass":
+        pass
+    elif word == "busy":
+        print("NEXT not judged: a time failed while other work used the machine, so the figure is not the product's. "
+              f"Run it again when the machine is quiet (dflock --wait returns when the lock is free): {again}")
+    elif word == "error":
+        print(f"NEXT a run did not finish: fix the run in {os.path.relpath(runs_path, a.repo)} or the fault it shows in the product, then {again}")
+    else:
+        if any("-> unreached" in l for l in lines):
+            print("NEXT unreached: one run must bring the product to every declared bound at once and print `BOUND NAME VALUE` for each, "
+                  "with the declared requests in flight for every kind of request; a stated time nobody measured needs a request of its "
+                  f"route in a run, or a `TIME NAME SECONDS` line. The run is yours: {os.path.relpath(runs_path, a.repo)}")
+        if word == "thin":
+            print(f"WARN thin: a worst time is over {margin:g} of its limit and within it. Not a failure: the receipt and the Ready line carry it. "
+                  "A slower or busier machine fails it, so the cost is worth finding while there is time:")
+        if word in ("over", "thin") or any("-> over" in l or "-> thin" in l for l in lines):
+            print(f"NEXT a worst time is over {margin:g} of its limit under the declared resources" + (": the product is not ready" if word != "thin" else "") + ". Find the cost before "
+                  "changing anything: bring a copy to the same state (--keep leaves the product of a run up), send the slowest ROUTE alone and "
+                  "then with the declared number in flight under a profiler, and see where the time goes and how it grows with what is stored "
+                  "and with the requests in flight (`alone` against `worst` above tells waiting from work). Cut or bound that cost so the "
+                  "answer stays the same, keep the measure and the tests where they were, then run this again.")
+            print(f"NEXT {again}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001  a fault of the tool is never a verdict on the product
+        print(f"STATUS error limit not evaluated ({type(e).__name__}: {short(e, 160)})")
+        sys.exit(3)

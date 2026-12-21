@@ -1,0 +1,1152 @@
+#!/usr/bin/env python3
+"""dfreport [--repo R] [--json]   Run facts from the product repo's git history (run inside it or pass --repo).
+dfreport --lessons [N] [--repo R] [--json]   What stage N (default: the newest stage) leaves for the next one.
+
+Per stage N: start (first "STAGE stage N" commit, else the first commit touching stage-N/), the Define time
+(STAGE commit to the "Defined:" line of the stage plan; "-" when the plan has none), the time to the first READY
+(from the start and from the Defined line, against the "First READY target" of STATUS.md when it has one),
+close (the commit that added "Closed: stage N at rev H" to STATUS.md) with its rev and whether it was degraded,
+READY count, BLOCK and PASS counts, median verification time (READY commit to its first VERDICT), AUDIT count
+and duration. Then the wall time (first commit to last) and commits per seat. Every figure names its source
+commit(s). Times are committer times. --json prints the same facts as JSON after the STATUS line.
+
+--lessons prints "Lessons: stage N" and at most 5 lines (plus up to 4 from the improvement notebook of the stage, when
+it has one: the changes kept, larger gain first, and the families that did not pay), ready to copy into STATUS.md: the finding families of
+the stage's BLOCK verdicts (from the lines "finding: ID | REF | family | summary" each VERDICT commit added
+under verification/, or every such line of a verdict file the commit rewrote; a finding id counts once; a BLOCK without such lines, or a line without a family, counts
+as "unclassified"), what was not passed (the findings of the BLOCK on the closing revision, or of the last
+verdict when the stage is open or its closing revision has no verdict), and the plan's assumptions that
+STATUS.md gives no reading for. The lines name no statement id. It never fails on what it cannot read
+(not even a directory that is not a repository): it says so in a WARN line, prints what it has and exits 0.
+
+Per stage, also (MODELO_V12 R-30 and section 11), each from a rule, never from a judgement:
+  time     per seat: commits in the stage, first and last, the span between them, the largest gap between two of its
+           commits (with the two commits) and how many gaps exceed ten minutes (MODELO_V12 §11.55(c): the mandates'
+           "commit progress every ten minutes" is read here, never enforced), the seconds its receipts measured
+           and its takes of the machine lock (held and waited, from the lock log)
+  spend    per seat: input, output, cache-read and cache-write tokens and turns, from the transcripts given with
+           --transcripts (a turn is a prompt that is not a tool result; an answer counts once by its message id).
+           Money is never recorded. Without transcripts: "spend not measured".
+  caught   a BLOCK changed the work when the next READY of the stage changes a file its findings cite (or the test
+           that reproduces it), against the revision the BLOCK judged; a BLOCK that cites no file, whose next READY
+           changes none of the cited files, or with no READY after it does not count. Also: the cases that said
+           block (case receipts), the improvements withdrawn (receipts with state withdrawn; zero only in a stage whose
+           quality lane was recorded active or closed, lane/stage-N.json, else not measured), the restarts of the
+           watch (incident log) and the degraded closes. A source that is missing is "not measured", never zero.
+  coverage (R-32) the verifier's own checks per area of the specification: the area lines of the stage's latest VERDICT
+           (area: NAME | checks K | passed P | new J, the definition tool's table) against every area the statement
+           lists of stages 1..N declare; an area the verdict gives no line has 0 checks. No verdict: not measured.
+  receipts without a take (section 11.35) the finished receipts of ready, case and the quick reading whose take of
+           the machine lock the lock log does not hold (they never count at the gates); no lock log: not measured.
+Times of receipts, lock takes, restarts and transcripts go to the stage whose window holds them (its start to its
+close; an open stage to the next stage's start or to the last commit); the rest is "outside".
+Sources: receipts <git dir>/df/{ready,case}/ (--receipts DIR), the lock log (--lock-log, else DF_LOCK_LOG, else
+/tmp/df-lock.log), the incident log (--incidents, else DF_INCIDENT_LOG, else ~/df/incidents.log), --transcripts
+[SEAT=]PATH (repeatable; a file or a folder of .jsonl; without SEAT= the seat is the part of the path that names one).
+--logs DIR reads all of them from a folder written by --pack.
+
+dfreport --pack DIR [sources]   (R-25) copy the base information of the run into DIR, which must be OUTSIDE the
+product repository (it goes to the development repository, never to the delivered one): receipts/ready,
+receipts/case, receipts/gain, receipts/improve, receipts/lane, receipts/quick, receipts/limit, receipts/full (the full measures
+of the close and of the anchor), receipts/close, receipts/records (the registers R3-R11 the tools write, MODELO_V12 R-18), lock.log and incidents.log (the lines from the first commit on), transcripts/<seat>/ (only with
+--transcripts), report.txt, report.json and MANIFEST.txt. It never commits.
+dfreport --deliver FILE [--json] --private F [--private F]... [--vocab F]...   the aggregated report (times, spend,
+counts) for the delivered repository, written only when it passes the scan, which always runs: no machine path, no
+line of the --private lists (the operator's kit keeps them; the factory holds no pattern of what is private) and no
+term of the vocabulary files (--vocab, else VOCABS, else the challenge package under DF_PACKAGE). Without --private
+or without a vocabulary file it is refused. A refused write is STATUS fail, exit 1, and the file is not written.
+The operator delivers after the run, never a seat.
+The --pack folder must not be one the seats read: with DF_DENY_READ (the folders denied to the seats, colon list, as
+the operator's kit exports it) it must lie inside one of them; without it the check cannot be made (a WARN says so)."""
+import argparse, calendar, glob, json, os, re, shutil, statistics, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import SEATS, COMMIT_HEADER, STAGE_DIR, CLOSED, die
+import _dfkit as _KIT; _KIT.guard("dfreport")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+ap = argparse.ArgumentParser(usage=__doc__)
+ap.add_argument("--repo", default=".")
+ap.add_argument("--json", action="store_true")
+ap.add_argument("--lessons", nargs="?", type=int, const=0, metavar="N")
+ap.add_argument("--receipts")
+ap.add_argument("--lock-log")
+ap.add_argument("--incidents")
+ap.add_argument("--transcripts", action="append", default=[])
+ap.add_argument("--logs")
+ap.add_argument("--pack")
+ap.add_argument("--deliver")
+ap.add_argument("--vocab", action="append", default=[])
+ap.add_argument("--private", action="append", default=[])
+ap.add_argument("--no-vocab", action="store_true", help=argparse.SUPPRESS)   # refused: the delivery is always scanned
+a = ap.parse_args()
+S = lambda h: h[:12] if h else None
+WARNS = []
+
+
+def no_lessons(n, why):
+    """--lessons never stops a close: what it cannot compute is a WARN line and an exit 0."""
+    WARNS.append(why)
+    return {"stage": n, "blocks": 0, "findings": 0, "families": [], "not_passed": [], "assumed": [],
+            "lines": ["findings: not available"], "sources": {"verdicts": [], "plan": None}}
+
+
+def print_lessons(doc):
+    n = doc["stage"]
+    print(f"STATUS ok lessons stage {n} blocks {doc['blocks']} findings {doc['findings']} families {len(doc['families'])}"
+          f" not passed {len(doc['not_passed'])} assumed {len(doc['assumed'])}")
+    for w in WARNS:
+        print(f"WARN {cut(w, 200)}")
+    if a.json:
+        print(json.dumps(doc, indent=1)); sys.exit(0)
+    print(f"Lessons: stage {n}")
+    for l in doc["lines"]:
+        print(f"- {l}")
+    src = doc["sources"]
+    print(f"SOURCE verdict commits {' '.join(S(h) for h in src['verdicts']) or '-'} plan {src['plan'] or '-'}")
+    sys.exit(0)
+
+
+def cut(text, n=180):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n - 3] + "..."
+
+
+def run_git(*args):
+    """(returncode, stdout, stderr); bytes that are not text are replaced, path names are never quoted."""
+    try:
+        p = subprocess.run(["git", "-C", repo, "-c", "core.quotepath=off", *args], capture_output=True, text=True,
+                           errors="replace")
+        return p.returncode, p.stdout, p.stderr.strip()
+    except Exception as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+
+
+def show(rev, path):
+    rc, o, _ = run_git("show", f"{rev}:{path}")
+    return o if rc == 0 else None
+
+
+repo = a.repo
+rc, top, err = run_git("rev-parse", "--show-toplevel")
+if rc:
+    if a.lessons is not None:
+        print_lessons(no_lessons(a.lessons or 0, f"{a.repo} is not inside a git repository"))
+    die(f"{a.repo} is not inside a git repository")
+repo = top.strip()
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t is not None else None
+
+
+def dur(s):
+    if s is None:
+        return "-"
+    s = int(round(s)); h, r = divmod(abs(s), 3600); m, sec = divmod(r, 60)
+    return f"{s}s ({'-' if s < 0 else ''}{h}h{m:02d}m{sec:02d}s)"
+
+
+# One pass over the history, oldest first: hash, author, committer time, subject, files.
+rc, raw, err = run_git("log", "--reverse", "--first-parent", "--format=%x1e%H%x1f%an%x1f%ae%x1f%ct%x1f%s", "--name-only")
+if rc and a.lessons is not None:
+    print_lessons(no_lessons(a.lessons or 0, f"history not read: {err[:160]}"))
+if rc:
+    die(f"git log: {err[:400]}")
+commits = []
+for block in raw.split("\x1e")[1:]:
+    head, _, files = block.partition("\n")
+    h, an, ae, ct, subj = head.split("\x1f", 4)
+    commits.append({"idx": len(commits), "hash": h, "author": an, "email": ae, "time": int(ct), "subject": subj.strip(),
+                    "files": [f for f in files.splitlines() if f.strip()]})
+if not commits:
+    if a.lessons is not None:
+        print_lessons(no_lessons(a.lessons or 0, "the repository has no commits"))
+    die("the repository has no commits")
+by_hash = {c["hash"]: c for c in commits}
+
+stages, events = set(), []
+for c in commits:
+    m = COMMIT_HEADER.match(c["subject"])
+    if m:
+        if m.group(1):
+            ev = (m.group(1), int(m.group(2)), None, None)
+        elif m.group(3):
+            ev = ("VERDICT", int(m.group(4)), m.group(5), m.group(6))
+        else:
+            ev = ("AUDIT", int(m.group(8)), m.group(9), None)
+        c["event"] = ev; stages.add(ev[1])
+    for f in c["files"]:
+        k = STAGE_DIR.match(f)
+        if k:
+            stages.add(int(k.group(1)))
+
+# Close lines: the first commit whose STATUS.md holds "Closed: stage N".
+closes, prev = {}, {}
+for c in commits:
+    if "STATUS.md" not in c["files"]:
+        continue
+    text = show(c["hash"], "STATUS.md") or ""
+    now = {int(n): (rev, bool(d)) for n, rev, d in CLOSED.findall(text)}
+    for n, (rev, deg) in now.items():
+        if n not in prev and n not in closes:
+            closes[n] = {"commit": c["hash"], "time": c["time"], "rev": rev, "degraded": deg}
+        stages.add(n)
+    prev = now
+
+# ---------------------------------------------------------------- Define time, first READY, lessons
+# These read files the v5.3 runs do not have: every reader returns None or [] instead of failing.
+DEFINED_LINE = re.compile(r"^Defined: stage (\d+) at (\S+) (ok|box)\b", re.M)
+TARGET_LINE = r"^[\s>*\-]*First READY target: stage %d\b[^\n\d]*(\d+)\s*min"
+FINDING = re.compile(r"^[\s>*\-`]*finding:\s*(.*?)[\s`]*$", re.I)
+STATEMENT_ID = re.compile(r"^S-\d+\.\d+$")
+REF_KINDS = ("interface", "quality", "shape")
+LESSON_LINES = 5
+
+
+def defined(n):
+    """The first commit whose plan of stage n holds its "Defined:" line: {"time", "how", "commit", "source"}.
+    The time is the one the line gives (when the gate passed); the commit time when the line's cannot be read."""
+    path = f"plan/stage-{n}.md"
+    for c in commits:
+        if path not in c["files"]:
+            continue
+        m = next((m for m in DEFINED_LINE.finditer(show(c["hash"], path) or "") if int(m.group(1)) == n), None)
+        if not m:
+            continue
+        try:
+            t, src = calendar.timegm(time.strptime(m.group(2), "%Y-%m-%dT%H:%M:%SZ")), "Defined line"
+        except ValueError:
+            t, src = c["time"], "commit of the Defined line"
+        return {"time": t, "how": m.group(3), "commit": c["hash"], "source": src}
+    return None
+
+
+def ready_target(n):
+    m = re.search(TARGET_LINE % n, show("HEAD", "STATUS.md") or "", re.M)
+    return int(m.group(1)) if m else None
+
+
+def findings_added(c):
+    """(findings, counts) of a VERDICT commit, from the files it changed under verification/ (the statement lists
+    apart). A file the commit only added lines to (a new file, a register that grows) gives the added lines; a file
+    it rewrote (lines removed) gives every line it holds at that commit: a finding kept from the verdict before
+    still stands. A finding is {"id", "ref", "family", "summary"}; a line with fewer than three fields has family
+    "unclassified"."""
+    files = [f for f in c["files"] if f.startswith("verification/") and not re.match(r"verification/statements-\d+\.md$", f)]
+    lines = []
+    for path in files:
+        _, diff, _ = run_git("show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", c["hash"], "--", path)
+        body = [l for l in diff.splitlines() if not l.startswith(("+++", "---"))]
+        added = [l[1:] for l in body if l.startswith("+")]
+        if any(l.startswith("-") for l in body):
+            added = (show(c["hash"], path) or "").splitlines() or added
+        lines += added
+    found, counts = [], None
+    for l in lines:
+        k = re.match(r"^[\s>*\-`]*counts:\s*(yes|no)\b", l, re.I)
+        if k:
+            counts = k.group(1).lower()
+        m = FINDING.match(l)
+        if not m:
+            continue
+        f = [x.strip() for x in m.group(1).split("|", 3)]
+        good = len(f) >= 3 and all(f[:3])
+        ref = f[1] if good else ""
+        kind = "statement" if STATEMENT_ID.match(ref) else ref.lower() if ref.lower() in REF_KINDS else "other reference"
+        found.append({"id": f[0] if good else None, "ref": ref or None, "kind": kind if good else "line without a family",
+                      "family": " ".join(f[2].lower().split()) if good else "unclassified",
+                      "summary": (f[3] if len(f) > 3 else "") if good else m.group(1)})
+    return found, counts
+
+
+NOTE_LINE = re.compile(r"^- \S+ \| (.*?) \| (.*?) \| (\S+) -> \S+(?: \(([^)]*)\))? \| (kept|dropped)\b")
+
+
+def improvement(n):
+    """What the improvement phase of stage n leaves, from its notebook (the cycle tool's lines): the changes kept,
+    larger gain first (at most 3), and the families tried with nothing kept. No notebook: no line."""
+    try:
+        text = show("HEAD", f"plan/stage-{n}-notebook.md")
+    except Exception:  # noqa: BLE001
+        text = None
+    rows = [m.groups() for m in (NOTE_LINE.match(l.strip()) for l in (text or "").splitlines()) if m]
+    rows = [(re.sub(r" \[seen:? .*\]$", "", r[0]),) + r[1:] for r in rows if r[2] != "-"]   # not the starting point; the change, not what was seen
+    if not rows:
+        return []
+    def g(r):
+        try:
+            return float(r[3])
+        except (TypeError, ValueError):
+            return 0.0
+    kept = sorted((r for r in rows if r[4] == "kept"), key=lambda r: -g(r))
+    paid = {r[1] for r in kept}
+    lost = {}
+    for r in rows:
+        if r[4] == "dropped" and r[1] not in paid and r[1] != "-":
+            lost[r[1]] = lost.get(r[1], 0) + 1
+    out = [cut(f"paid in the improvement phase ({r[1]}, {g(r):+.2f}): {r[0]}") for r in kept[:3]]
+    if not kept:
+        out.append(f"improvement phase: {len(rows)} experiment(s), nothing kept")
+    if lost:
+        out.append(cut("did not pay: " + ", ".join(f"{k} ({v} form{'s' if v > 1 else ''})" for k, v in sorted(lost.items()))))
+    return out
+
+
+def lessons(n):
+    verdicts = [c for c in commits if c.get("event", (None, None))[:2] == ("VERDICT", n)]
+    blocks = [c for c in verdicts if c["event"][3] == "BLOCK"]
+    # What was not passed: the findings of the verdict on the closing revision when the stage is closed and has
+    # one (a degraded close ends on a revision that is not the last judged), else those of the last verdict.
+    cl = closes.get(n)
+    final = ([c for c in verdicts if cl and c["event"][2] == cl["rev"]] or verdicts or [None])[-1]
+    fams, seen, total, last = {}, set(), 0, []
+    for c in blocks:
+        try:
+            found, _ = findings_added(c)
+        except Exception as e:
+            WARNS.append(f"verdict {S(c['hash'])} unreadable: {e}"); found = []
+        if not found:
+            found = [{"id": None, "ref": None, "kind": "BLOCK without finding lines", "family": "unclassified",
+                      "summary": f"verdict commit {S(c['hash'])}"}]
+        if c is final:
+            last = found
+        for f in found:
+            if f["id"] is not None and f["id"] in seen:
+                continue  # the same finding in a later BLOCK
+            seen.add(f["id"]); total += 1
+            d = fams.setdefault(f["family"], {"family": f["family"], "count": 0, "kinds": {}})
+            d["count"] += 1; d["kinds"][f["kind"]] = d["kinds"].get(f["kind"], 0) + 1
+    order = sorted(fams.values(), key=lambda d: (-d["count"], d["family"]))
+    # Assumptions of the plan the status file gives no reading for (an id has a reading when the file names it).
+    assumed, plan_src = [], None
+    try:
+        from _dflib import parse_plan, has_reading
+        plan = show("HEAD", f"plan/stage-{n}.md")
+        if plan is not None:
+            plan_src = f"plan/stage-{n}.md"
+            status = show("HEAD", "STATUS.md") or ""
+            assumed = [{"id": i, "text": t} for i, t in parse_plan(plan)["assumptions"].items() if not has_reading(status, i)]
+    except Exception as e:
+        WARNS.append(f"plan of stage {n} not read: {e}")
+    kinds = lambda d: ", ".join(f"{k} {v}" for k, v in sorted(d["kinds"].items()))
+    lines = [f"{d['family']}: {d['count']} ({kinds(d)})" for d in order[:3 if len(order) <= 3 else 2]]
+    if len(order) > 3:
+        lines.append("other families: " + ", ".join(f"{d['family']} {d['count']}" for d in order[2:]))
+    if not order:
+        lines.append("findings: none" + ("" if verdicts else " (no verdict yet)"))
+    if last:
+        fl = sorted({f["family"] for f in last})
+        lines.append(f"not passed: {len(last)} ({', '.join(fl)}): " + "; ".join(f["summary"] or f["family"] for f in last))
+    if assumed:
+        lines.append(f"assumed without a reading: {len(assumed)}: " + "; ".join(x["text"] or "(no text)" for x in assumed))
+    if not last and not assumed:
+        lines.append("open risks: none")
+    # A statement id written into the status file would read as a reading of it: the lines never carry one.
+    lines = [re.sub(r"\bS-(\d+\.\d+)", r"statement \1", cut(l)) for l in lines][:LESSON_LINES]
+    lines += improvement(n)
+    return {"stage": n, "blocks": len(blocks), "findings": total, "families": order, "not_passed": last,
+            "assumed": assumed, "lines": lines,
+            "sources": {"verdicts": [c["hash"] for c in blocks], "plan": plan_src}}
+
+
+if a.lessons is not None:
+    n = a.lessons or (max(stages) if stages else 0)
+    try:
+        doc = lessons(n)
+    except Exception as e:  # never stop a close on this tool's own failure
+        doc = no_lessons(n, f"lessons not computed: {type(e).__name__}: {e}")
+    print_lessons(doc)
+
+report = []
+for n in sorted(stages):
+    ev = lambda kind: [c for c in commits if c.get("event", (None, None))[:2] == (kind, n)]
+    stage_c = ev("STAGE")
+    if stage_c:
+        start, start_src = stage_c[0], "first STAGE commit"
+    else:
+        touching = [c for c in commits if any(STAGE_DIR.match(f) and int(STAGE_DIR.match(f).group(1)) == n
+                                              for f in c["files"])]
+        start, start_src = (touching[0], f"first commit touching stage-{n}/") if touching else (None, "none")
+    readies, verdicts, audits = ev("READY"), ev("VERDICT"), ev("AUDIT")
+    blocks = [c for c in verdicts if c["event"][3] == "BLOCK"]
+    passes = [c for c in verdicts if c["event"][3] == "PASS"]
+    # Verification time: each READY to the first VERDICT that names it (the READY commit is the rev);
+    # a VERDICT naming another rev goes to the latest READY of the stage before it that has none yet.
+    pairs, used = [], set()
+    for v in verdicts:
+        r = by_hash.get(v["event"][2])
+        if r is None or r not in readies:
+            earlier = [x for x in readies if x["idx"] < v["idx"]]
+            r = earlier[-1] if earlier else None
+        if r is not None and r["hash"] not in used:
+            used.add(r["hash"])
+            pairs.append({"ready": r["hash"], "verdict": v["hash"], "seconds": v["time"] - r["time"]})
+    med = statistics.median(p["seconds"] for p in pairs) if pairs else None
+    cl = closes.get(n)
+    end = cl["time"] if cl else None
+    # Define: STAGE commit to the Defined line. First READY: from the start and, when there is one, from Defined.
+    define, first = None, None
+    try:
+        df = defined(n)
+        if df:
+            define = dict(df, seconds=(df["time"] - stage_c[0]["time"]) if stage_c else None,
+                          **{"from": stage_c[0]["hash"] if stage_c else None})
+        if readies:
+            target = ready_target(n)
+            after = (readies[0]["time"] - df["time"]) if df else None
+            first = {"commit": readies[0]["hash"], "seconds": (readies[0]["time"] - start["time"]) if start else None,
+                     "from": start["hash"] if start else None, "after_defined_seconds": after, "target_minutes": target,
+                     "target_met": (after <= target * 60) if after is not None and target is not None else None}
+    except Exception as e:
+        WARNS.append(f"stage {n} define and first READY not computed: {type(e).__name__}: {e}")
+    report.append({
+        "stage": n,
+        "start": {"time": start["time"], "commit": start["hash"], "source": start_src} if start else None,
+        "define": define,
+        "first_ready": first,
+        "close": cl,
+        "degraded": cl["degraded"] if cl else None,
+        "ready": {"count": len(readies), "commits": [c["hash"] for c in readies]},
+        "block": {"count": len(blocks), "commits": [c["hash"] for c in blocks]},
+        "pass": {"count": len(passes), "commits": [c["hash"] for c in passes]},
+        "verification": {"median_seconds": med, "pairs": pairs},
+        "audit": {"count": len(audits), "commits": [c["hash"] for c in audits]},
+        "duration_seconds": (end - start["time"]) if start and end is not None else None,
+        "open": cl is None,
+    })
+
+first, last = commits[0], commits[-1]
+seats = {}
+for c in commits:
+    seats.setdefault(c["author"], []).append(c["hash"])
+order = [s for s in SEATS if s in seats] + sorted(s for s in seats if s not in SEATS)
+doc = {"repo": repo, "commits": len(commits), "stages": report,
+       "wall": {"seconds": last["time"] - first["time"], "first": first["hash"], "last": last["hash"],
+                "from": iso(first["time"]), "to": iso(last["time"])},
+       "seats": {s: len(seats[s]) for s in order}}
+
+# ---------------------------------------------------------------- R-30: time per seat, spend, what the factory caught
+# Readers of files beside git. Each returns None when its source is missing (not measured), never raises.
+NOT = "not measured"
+COMMIT_GAP_S = 600   # MODELO_V12 §11.55(c): "commit progress every ten minutes" stays a sentence; the report reads its gap
+
+
+def seat_of(c):
+    """The seat of a commit: its author name, else the local part of its email, when it is one of the seats."""
+    for x in (c["author"], (c.get("email") or "").split("@")[0]):
+        if x in SEATS:
+            return x
+    return c["author"]
+
+
+def parse_utc(text):
+    try:
+        return calendar.timegm(time.strptime(text[:20].rstrip("Z") + "Z", "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError):
+        try:
+            return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, TypeError):
+            return None
+
+
+def git_dir_df():
+    rc, d, _ = run_git("rev-parse", "--absolute-git-dir")
+    return os.path.join(d.strip(), "df") if rc == 0 else None
+
+
+SRC = {"receipts": a.receipts, "lock_log": a.lock_log, "incidents": a.incidents, "transcripts": list(a.transcripts)}
+if a.logs:
+    SRC["receipts"] = SRC["receipts"] or os.path.join(a.logs, "receipts")
+    SRC["lock_log"] = SRC["lock_log"] or os.path.join(a.logs, "lock.log")
+    SRC["incidents"] = SRC["incidents"] or os.path.join(a.logs, "incidents.log")
+    tdir = os.path.join(a.logs, "transcripts")
+    if not SRC["transcripts"] and os.path.isdir(tdir):
+        SRC["transcripts"] = [f"{s}={os.path.join(tdir, s)}" for s in sorted(os.listdir(tdir))
+                              if os.path.isdir(os.path.join(tdir, s))]
+SRC["receipts"] = SRC["receipts"] or git_dir_df()
+SRC["lock_log"] = SRC["lock_log"] or os.environ.get("DF_LOCK_LOG") or "/tmp/df-lock.log"
+SRC["incidents"] = SRC["incidents"] or os.environ.get("DF_INCIDENT_LOG") or os.path.join(os.path.expanduser("~"), "df", "incidents.log")
+
+
+def read_receipts(kind):
+    """[receipt] of a kind from the receipts folder (each with "run": done | running | not measured), or None when
+    the folder of that kind does not exist."""
+    folder = os.path.join(SRC["receipts"] or "", kind)
+    if not SRC["receipts"] or not os.path.isdir(folder):
+        return None
+    try:
+        from _dflib import run_state
+    except Exception:  # noqa: BLE001
+        run_state = lambda d: "done" if d.get("state") == "done" else NOT
+    res = []
+    for f in sorted(os.listdir(folder)):
+        if not f.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            WARNS.append(f"{kind} receipt {f[:40]} unreadable"); continue
+        if isinstance(d, dict):
+            d["run"] = run_state(d); d["file"] = f
+            res.append(d)
+    res.sort(key=lambda d: float(d.get("started") or 0))
+    return res
+
+
+def read_lines(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError as e:
+        WARNS.append(f"{path} not read: {e}"); return None
+
+
+LOCK_END = re.compile(r"^(\S+) END .* seat=(\S*) tool=(\S*) wait=(\d+)s dur=(\d+)s")
+
+
+def lock_takes():
+    """[{"time" (start of the take), "seat", "tool", "wait", "dur"}] from the END lines of the lock log, or None."""
+    lines = read_lines(SRC["lock_log"])
+    if lines is None:
+        return None
+    out = []
+    for l in lines:
+        m = LOCK_END.match(l)
+        t = parse_utc(m.group(1)) if m else None
+        if m and t is not None:
+            out.append({"time": t - int(m.group(5)), "seat": m.group(2) or "operator", "tool": m.group(3),
+                        "wait": int(m.group(4)), "dur": int(m.group(5))})
+    return out
+
+
+def restarts():
+    """[{"time", "seat", "result", "cause"}] of the watch's restarts (a 'restart' command in the incident log), or None."""
+    lines = read_lines(SRC["incidents"])
+    if lines is None:
+        return None
+    out = []
+    for l in lines:
+        p = [x.strip() for x in l.split(" | ")]
+        if len(p) < 4 or not re.search(r"(^|\s)restart(\s|$)", p[2]):
+            continue
+        m = re.match(r"seat (\S+?):", p[1])
+        t = parse_utc(p[0])
+        if t is not None:
+            out.append({"time": t, "seat": m.group(1) if m else "unknown", "result": p[3], "cause": cut(p[1], 120)})
+    return out
+
+
+def transcript_files():
+    """[(seat, file)] from the --transcripts arguments; a missing path is a WARN."""
+    res = []
+    for arg in SRC["transcripts"]:
+        seat, _, path = arg.partition("=") if re.match(r"^[A-Za-z][\w-]*=", arg) else ("", "", arg)
+        if not os.path.exists(path):
+            WARNS.append(f"transcripts {path} not found"); continue
+        files = [path] if os.path.isfile(path) else sorted(glob.glob(os.path.join(path, "**", "*.jsonl"), recursive=True))
+        for f in files:
+            s = seat or next((x for x in SEATS if any(x in part for part in os.path.abspath(f).split(os.sep))), "unknown")
+            res.append((s, f))
+    return res
+
+
+def transcript_events():
+    """[{"time", "seat", "kind": "turn" | "answer", tokens...}] or None without transcripts. An answer counts once per
+    message id (its lines repeat the usage; the largest of each figure is kept)."""
+    files = transcript_files()
+    if not SRC["transcripts"]:
+        return None
+    ev, answers, bad = [], {}, 0
+    for seat, f in files:
+        try:
+            fh = open(f, encoding="utf-8", errors="replace")
+        except OSError:
+            bad += 1; continue
+        with fh:
+            for i, line in enumerate(fh):
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    bad += line.strip() != ""; continue
+                if not isinstance(d, dict):
+                    continue
+                t = parse_utc(str(d.get("timestamp") or ""))
+                msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+                if t is None:
+                    continue
+                if d.get("type") == "user" and not d.get("isMeta"):
+                    c = msg.get("content")
+                    if isinstance(c, str) or (isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in c)
+                                              and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)):
+                        ev.append({"time": t, "seat": seat, "kind": "turn"})
+                u = msg.get("usage")
+                if d.get("type") == "assistant" and isinstance(u, dict):
+                    k = (seat, msg.get("id") or d.get("requestId") or f"{f}:{i}")
+                    e = answers.setdefault(k, {"time": t, "seat": seat, "kind": "answer", "input": 0, "output": 0,
+                                                "cache_read": 0, "cache_write": 0})
+                    for field, key in (("input", "input_tokens"), ("output", "output_tokens"),
+                                       ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens")):
+                        try:
+                            e[field] = max(e[field], int(u.get(key) or 0))
+                        except (TypeError, ValueError):
+                            pass
+    if bad:
+        WARNS.append(f"transcripts: {bad} line(s) or file(s) not read")
+    return ev + list(answers.values())
+
+
+# Stage windows: start to close; an open stage to the next stage's start, or to the last commit.
+starts = sorted((r["start"]["time"], r["stage"]) for r in report if r["start"])
+WIN = {}
+for r in report:
+    if not r["start"]:
+        continue
+    t0 = r["start"]["time"]
+    i0 = by_hash[r["start"]["commit"]]["idx"]
+    if r["close"]:
+        t1, i1 = r["close"]["time"], by_hash[r["close"]["commit"]]["idx"]
+    else:
+        later = [(t, n) for t, n in starts if t > t0]
+        t1 = later[0][0] if later else last["time"]
+        nxt = next((x for x in report if later and x["stage"] == later[0][1]), None)
+        i1 = by_hash[nxt["start"]["commit"]]["idx"] - 1 if nxt else last["idx"]
+    WIN[r["stage"]] = (t0, t1, i0, i1)
+
+
+def stage_at(t):
+    """The stage whose window holds time t (the latest started of them), or None (outside)."""
+    best = None
+    for n, (t0, t1, _, _) in WIN.items():
+        if t0 <= t <= t1 and (best is None or t0 > WIN[best][0]):
+            best = n
+    return best
+
+
+def cited_paths(c):
+    """The path-like words of the findings a verdict commit added (every line it added under verification/ when it
+    has no finding line): file names, paths and test ids (the part before '::')."""
+    try:
+        found, _ = findings_added(c)
+    except Exception:  # noqa: BLE001
+        found = []
+    texts = [" ".join(str(f.get(k) or "") for k in ("id", "ref", "summary")) for f in found]
+    if not found:
+        for path in [f for f in c["files"] if f.startswith("verification/")]:
+            _, diff, _ = run_git("show", "--format=", "--unified=0", "--no-color", "--no-ext-diff", c["hash"], "--", path)
+            texts += [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    words = set()
+    for t in texts:
+        for w in re.findall(r"[\w./-]+(?:::[\w\[\].-]+)?", t):
+            w = w.split("::")[0].strip("./")
+            if STATEMENT_ID.match(w) or re.fullmatch(r"[\d.]+", w):
+                continue   # a statement id or a number is no file
+            if re.search(r"[\w-]\.[A-Za-z0-9]{1,8}$", w) or "/" in w:
+                words.add(w)
+    return sorted(words)
+
+
+def tree_files(rev):
+    rc, o, _ = run_git("ls-tree", "-r", "--name-only", rev)
+    return set(o.splitlines()) if rc == 0 else set()
+
+
+def block_changed(n, v, readies):
+    """Did BLOCK v change the work? {"block", "judged", "next_ready", "cited", "changed", "counts", "why"}."""
+    judged = by_hash.get(v["event"][2])
+    if judged is None:
+        earlier = [x for x in readies if x["idx"] < v["idx"]]
+        judged = earlier[-1] if earlier else None
+    nxt = next((x for x in readies if x["idx"] > v["idx"]), None)
+    res = {"block": v["hash"], "judged": judged["hash"] if judged else None, "next_ready": nxt["hash"] if nxt else None,
+           "cited": [], "changed": [], "counts": False, "why": ""}
+    words = cited_paths(v)
+    if nxt is None or judged is None:
+        res["why"] = "no READY after it" if nxt is None else "no judged revision"
+        res["cited"] = words
+        return res
+    files = tree_files(judged["hash"]) | tree_files(nxt["hash"])
+    # A full path counts as it is; any other name only when it matches one single file of the product (MODELO_V12
+    # 11.25): an ambiguous name does not count, "caught" goes to the prudent side.
+    cited, ambiguous = set(), []
+    for w in words:
+        if w in files:
+            cited.add(w); continue
+        m = {f for f in files if f == f"stage-{n}/{w}" or f.endswith("/" + w)}
+        if len(m) == 1:
+            cited |= m
+        elif m:
+            ambiguous.append(w)
+    cited = sorted(cited)
+    res["cited"], res["ambiguous"] = cited, ambiguous
+    if not cited:
+        res["why"] = ("its findings cite no file" if not words else "a name it cites matches more than one file"
+                      if ambiguous else "the files it cites are not in the product")
+        return res
+    _, o, _ = run_git("diff", "--name-only", "--no-renames", judged["hash"], nxt["hash"], "--")
+    res["changed"] = sorted(set(o.splitlines()) & set(cited))
+    res["counts"] = bool(res["changed"])
+    res["why"] = "the next READY changes a cited file" if res["counts"] else "the next READY changes none of the cited files"
+    return res
+
+
+def improvements(n):
+    """{"kept", "dropped"} readings of the stage's notebook (dfcycle), or None without a notebook."""
+    text = show("HEAD", f"plan/stage-{n}-notebook.md")
+    if text is None:
+        return None
+    rows = [m.group(5) for m in (NOTE_LINE.match(l.strip()) for l in text.splitlines()) if m and m.group(3) != "-"]
+    return {"kept": rows.count("kept"), "dropped": rows.count("dropped")}
+
+
+def withdrawals():
+    """{stage: count} of the receipts with state 'withdrawn' under the receipts folder (any kind: the improvement gate
+    of C5/C8 writes them, MODELO_V12 11.19), or None while there is none: until that tool exists, not measured."""
+    root = SRC["receipts"]
+    if not root or not os.path.isdir(root):
+        return None
+    out = {}
+    for f in glob.glob(os.path.join(root, "*", "*.json")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("state") == "withdrawn":
+            try:
+                out[int(d.get("stage") or 0)] = out.get(int(d.get("stage") or 0), 0) + 1
+            except (TypeError, ValueError):
+                pass
+    return out or None
+
+
+def lanes():
+    """{stage: signal} of the quality lane's signal receipts (lane/stage-N.json, written by the improvement tool and the
+    cycle tool, MODELO_V12 R-19, R-27): a stage whose lane was active counts its withdrawals, zero included; a stage with
+    no signal has them not measured."""
+    root = SRC["receipts"]
+    out = {}
+    for f in glob.glob(os.path.join(root, "lane", "stage-*.json")) if root and os.path.isdir(root) else []:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict) and d.get("state") in ("active", "closed"):
+                out[int(d.get("stage") or 0)] = d
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def add_spend(acc, e):
+    d = acc.setdefault(e["seat"], {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "turns": 0})
+    if e["kind"] == "turn":
+        d["turns"] += 1
+    else:
+        for k in ("input", "output", "cache_read", "cache_write"):
+            d[k] += e[k]
+
+
+def rounds(n):
+    """C8 (MODELO_V12 §11.52 b): the rounds the cap counts in stage n, by the one count of the tools
+    (_dflib.counted_blocks, as dfgate, dfstage and dfwatch): every BLOCK before the first PASS. None when not read."""
+    try:
+        import _dflib as L
+        return {"counted": L.counted_blocks(repo, n), "cap": L.MAX_BLOCKS}
+    except Exception as e:  # noqa: BLE001  a report never fails on what it cannot read
+        WARNS.append(f"rounds of stage {n} not read: {type(e).__name__}")
+        return None
+
+
+def coverage(n):
+    """R-32: the verifier's own checks per area of the specification, from the area lines of the stage's latest VERDICT
+    commit ("area: NAME | checks K | passed P | new J", the definition tool's table) against the areas the statement
+    lists of stages 1..n declare at that commit. {"verdict", "areas": [{"name", "stage", "checks", "passed", "new"}]}
+    (an area the verdict gives no line: checks 0), {"verdict": None} with no verdict, None when it cannot be read."""
+    try:
+        import _dflib as L
+        vs = [c for c in commits if c.get("event", (None,))[0] == "VERDICT" and c["event"][1] == n and seat_of(c) == "verifier"]
+        if not vs:
+            return {"verdict": None, "areas": []}
+        c = vs[-1]
+        files = [f for f in c["files"] if f.startswith("verification/") and not re.match(r"verification/statements-\d+\.md$", f)]
+        got, _ = L.verdict_table("\n".join(show(c["hash"], f) or "" for f in files))
+        rows = []
+        for ar in L.read_defs(repo, n, c["hash"])["areas"]:
+            k = got.get(ar["name"])
+            rows.append({"name": ar["name"], "stage": ar["stage"], "checks": k[0] if k else 0, "passed": k[1] if k else 0,
+                         "new": k[2] if k else None})
+        return {"verdict": c["hash"], "areas": rows}
+    except Exception as e:  # noqa: BLE001  a report never fails on what it cannot read
+        WARNS.append(f"coverage of stage {n} not read: {type(e).__name__}")
+        return None
+
+
+def untaken(n, kinds, takes):
+    """MODELO_V12 section 11.35: the finished receipts of stage n (ready, case, quick reading) whose take of the machine
+    lock the lock log does not hold; they do not count at the gates, and the report counts them.
+    {"checked", "without", "by_kind": {kind: [file, ...]}}, or None without the lock log or the receipts."""
+    if takes is None or all(v is None for v in kinds.values()):
+        return None
+    import _dflib as L
+    res = {"checked": 0, "without": 0, "by_kind": {}}
+    for kind, recs in kinds.items():
+        for d in recs or []:
+            if int(d.get("stage") or 0) != n or d["run"] != "done" or d.get("result") == NOT:
+                continue
+            res["checked"] += 1
+            took, _why = L.receipt_take(d, takes)
+            if took == "no":
+                res["without"] += 1
+                res["by_kind"].setdefault(kind, []).append(d.get("file"))
+    return res
+
+
+def extras():
+    rr, cr = read_receipts("ready"), read_receipts("case")
+    wd, ln = withdrawals(), lanes()
+    takes, rel, tev = lock_takes(), restarts(), transcript_events()
+    qr = read_receipts("quick")
+    try:
+        import _dflib as L
+        ltakes = L.lock_log_takes(SRC["lock_log"])
+    except Exception:  # noqa: BLE001
+        ltakes = None
+    doc["sources"] = {"receipts": SRC["receipts"] if (rr is not None or cr is not None) else None,
+                      "lock_log": SRC["lock_log"] if takes is not None else None,
+                      "incidents": SRC["incidents"] if rel is not None else None,
+                      "transcripts": len(transcript_files()) if tev is not None else None}
+    outside = {"spend": {} if tev is not None else None, "restarts": [] if rel is not None else None}
+    for r in report:
+        n = r["stage"]
+        w = WIN.get(n)
+        ev = lambda kind: [c for c in commits if c.get("event", (None, None))[:2] == (kind, n)]
+        readies = ev("READY")
+        # time per seat: commits in the window, receipts, lock takes
+        st = {}
+        for c in commits:
+            if w and w[2] <= c["idx"] <= w[3]:
+                d = st.setdefault(seat_of(c), {"commits": 0, "first": c["time"], "last": c["time"], "gap_max_seconds": 0,
+                                               "gap_from": None, "gap_to": None, "gaps_over_10_min": 0, "_prev": c})
+                gap = c["time"] - d["_prev"]["time"]   # §11.55(c): the gap between two commits of the same seat
+                if gap > d["gap_max_seconds"]:
+                    d["gap_max_seconds"], d["gap_from"], d["gap_to"] = gap, d["_prev"]["hash"], c["hash"]
+                d["gaps_over_10_min"] += gap > COMMIT_GAP_S
+                d["commits"] += 1; d["last"] = c["time"]; d["_prev"] = c
+        for d in st.values():
+            d["span_seconds"] = d["last"] - d["first"]
+            d.pop("_prev", None)
+        for rec in (rr or []) + (cr or []):
+            if int(rec.get("stage") or 0) == n and rec.get("duration_s") is not None:
+                d = st.setdefault(rec.get("seat") or "unknown", {"commits": 0, "first": None, "last": None, "span_seconds": None})
+                d["receipt_seconds"] = d.get("receipt_seconds", 0) + int(rec["duration_s"])
+        for t in takes or []:
+            if stage_at(t["time"]) == n:
+                d = st.setdefault(t["seat"], {"commits": 0, "first": None, "last": None, "span_seconds": None})
+                d["lock_held_seconds"] = d.get("lock_held_seconds", 0) + t["dur"]
+                d["lock_wait_seconds"] = d.get("lock_wait_seconds", 0) + t["wait"]
+                d["lock_takes"] = d.get("lock_takes", 0) + 1
+        r["seat_time"] = {"seats": st, "lock_log": takes is not None, "receipts": rr is not None or cr is not None}
+        # spend
+        if tev is None:
+            r["spend"] = None
+        else:
+            acc = {}
+            for e in tev:
+                if stage_at(e["time"]) == n:
+                    add_spend(acc, e)
+            r["spend"] = acc
+        # caught
+        blocks = [c for c in ev("VERDICT") if c["event"][3] == "BLOCK"]
+        bl = [block_changed(n, v, readies) for v in blocks]
+        cases = None if cr is None else [
+            {"id": c.get("id"), "rev": c.get("rev"), "mode": c.get("mode"), "seat": c.get("seat"),
+             "result": c.get("result") if c["run"] == "done" else c["run"], "duration_seconds": c.get("duration_s")}
+            for c in cr if int(c.get("stage") or 0) == n]
+        rs = None if rr is None else [c for c in rr if int(c.get("stage") or 0) == n]
+        ready_runs = None if rs is None else {k: sum(1 for c in rs if (c.get("result") if c["run"] == "done" else NOT) == k)
+                                              for k in ("pass", "fail", "error", NOT)}
+        if ready_runs is not None:
+            ready_runs[NOT] += sum(1 for c in rs if c["run"] == "done" and c.get("result") not in ("pass", "fail", "error"))
+            ready_runs["count"] = len(rs)
+        rl = None if rel is None else [x for x in rel if stage_at(x["time"]) == n]
+        r["caught"] = {
+            "blocks_changed": sum(1 for b in bl if b["counts"]), "blocks": bl,
+            "case_block": None if cases is None else sum(1 for c in cases if c["result"] == "block"), "cases": cases,
+            "ready_runs": ready_runs,
+            "withdrawn": (wd or {}).get(n, 0) if wd or n in ln else None,
+            "withdrawn_source": ("withdrawal receipts" if wd and (n in wd or n not in ln) else
+                                 f"quality lane {ln[n].get('state')}" + (f" ({ln[n].get('reason')})" if ln[n].get("reason") else "")
+                                 + ", none withdrawn" if n in ln else "no quality lane recorded in this stage"),
+            "improvements": improvements(n),
+            "restarts": None if rl is None else len(rl), "restart_list": rl,
+            "degraded": r["degraded"],
+        }
+        r["rounds"] = rounds(n)
+        r["coverage"] = coverage(n)
+        r["untaken"] = untaken(n, {"ready": rr, "case": cr, "quick": qr}, ltakes)
+    if tev is not None:
+        for e in tev:
+            if stage_at(e["time"]) is None:
+                add_spend(outside["spend"], e)
+    if rel is not None:
+        outside["restarts"] = [x for x in rel if stage_at(x["time"]) is None]
+    doc["outside"] = outside
+    if tev is not None:
+        tot = {}
+        for e in tev:
+            add_spend(tot, e)
+        doc["spend_total"] = tot
+    else:
+        doc["spend_total"] = None
+
+
+try:
+    extras()
+except Exception as e:  # noqa: BLE001  the old figures are printed whatever happens here
+    WARNS.append(f"time, spend and caught not computed: {type(e).__name__}: {e}")
+
+# ---------------------------------------------------------------- output
+OUT = []
+emit = OUT.append
+closed_n = sum(1 for r in report if r["close"])
+emit(f"STATUS ok stages {len(report)} closed {closed_n} commits {len(commits)} wall {dur(doc['wall']['seconds'])}")
+for w in WARNS:
+    emit(f"WARN {cut(w, 200)}")
+L = lambda hs: " ".join(S(h) for h in hs) if hs else "-"
+tok = lambda d: (f"input {d['input']} output {d['output']} cache read {d['cache_read']} cache write {d['cache_write']}"
+                 f" turns {d['turns']}")
+for r in report:
+    n = r["stage"]; st, cl = r["start"], r["close"]
+    emit(f"STAGE {n} start {iso(st['time']) if st else '-'} commit {S(st['commit']) if st else '-'}"
+         f" ({r['start']['source'] if st else 'no commit'})")
+    d, f = r["define"], r["first_ready"]
+    if d:
+        emit(f"STAGE {n} define {dur(d['seconds'])} to {iso(d['time'])} ({d['source']}, {d['how']})"
+             f" from {S(d['from']) or '-'}->{S(d['commit'])}" + ("" if d["from"] else " (no STAGE commit)"))
+    else:
+        emit(f"STAGE {n} define - (no Defined line in plan/stage-{n}.md)")
+    if f:
+        tg = "" if f["target_minutes"] is None else (f" target {f['target_minutes']} min "
+             + {True: "met", False: "missed", None: "not measured"}[f["target_met"]])
+        emit(f"STAGE {n} first ready {dur(f['seconds'])} from {S(f['from']) or '-'}->{S(f['commit'])}"
+             f" after Defined {dur(f['after_defined_seconds'])}{tg}")
+    else:
+        emit(f"STAGE {n} first ready - (no READY commit)")
+    if cl:
+        emit(f"STAGE {n} close {iso(cl['time'])} commit {S(cl['commit'])} rev {cl['rev']}"
+             f" degraded {'yes' if cl['degraded'] else 'no'}")
+    else:
+        emit(f"STAGE {n} close - (no Closed line in STATUS.md; open)")
+    emit(f"STAGE {n} ready {r['ready']['count']} commits {L(r['ready']['commits'])}")
+    emit(f"STAGE {n} block {r['block']['count']} commits {L(r['block']['commits'])}")
+    emit(f"STAGE {n} pass {r['pass']['count']} commits {L(r['pass']['commits'])}")
+    v = r["verification"]
+    pv = ", ".join(f"{S(p['ready'])}->{S(p['verdict'])} {p['seconds']}s" for p in v["pairs"]) or "-"
+    emit(f"STAGE {n} verification median {dur(v['median_seconds'])} pairs {pv}")
+    emit(f"STAGE {n} audit {r['audit']['count']} commits {L(r['audit']['commits'])}")
+    src = f"{S(st['commit'])}->{S(cl['commit'])}" if st and cl else "-"
+    emit(f"STAGE {n} duration {dur(r['duration_seconds'])} from {src}")
+    # R-30
+    tm = r.get("seat_time")
+    for s in sorted((tm or {}).get("seats", {}), key=lambda s: (SEATS.index(s) if s in SEATS else 9, s)):
+        x = tm["seats"][s]
+        line = f"STAGE {n} time seat {s} commits {x['commits']}"
+        if x["first"] is not None:
+            line += f" first {iso(x['first'])} last {iso(x['last'])} span {x['span_seconds']}s"
+            if x.get("gap_from"):
+                line += (f" max gap {x['gap_max_seconds']}s ({S(x['gap_from'])}->{S(x['gap_to'])})"
+                         f" gaps over 10 min {x['gaps_over_10_min']}")
+        line += f" receipts {x['receipt_seconds']}s" if "receipt_seconds" in x else ""
+        if tm["lock_log"]:
+            line += f" lock held {x.get('lock_held_seconds', 0)}s wait {x.get('lock_wait_seconds', 0)}s takes {x.get('lock_takes', 0)}"
+        emit(line)
+    if tm is not None and not tm["lock_log"]:
+        emit(f"STAGE {n} time lock {NOT} (no lock log)")
+    if "spend" in r:
+        if r["spend"] is None:
+            emit(f"STAGE {n} spend {NOT} (no transcripts given; money is never recorded)")
+        elif not r["spend"]:
+            emit(f"STAGE {n} spend none in the transcripts")
+        for s, x in sorted((r["spend"] or {}).items()):
+            emit(f"STAGE {n} spend seat {s} {tok(x)}")
+    k = r.get("caught")
+    if k:
+        nb = len(k["blocks"])
+        cb = NOT if k["case_block"] is None else f"{k['case_block']} of {len(k['cases'])}"
+        rl = NOT if k["restarts"] is None else str(k["restarts"])
+        emit(f"STAGE {n} caught blocks that changed the work {k['blocks_changed']} of {nb}, case block {cb},"
+             f" withdrawn {NOT if k['withdrawn'] is None else k['withdrawn']}, restarts {rl}, degraded {'-' if k['degraded'] is None else 'yes' if k['degraded'] else 'no'}")
+        for b in k["blocks"]:
+            files = " ".join(b["changed"] if b["counts"] else b["cited"]) or "-"
+            emit(f"STAGE {n} caught block {S(b['block'])} {'changed the work' if b['counts'] else 'not counted'}:"
+                 f" {b['why']} ({S(b['judged']) or '-'}->{S(b['next_ready']) or '-'} files {files})")
+        for c in k["cases"] or []:
+            emit(f"STAGE {n} case {c['id']} {c['result']} mode {c['mode'] or '-'} rev {S(c['rev']) or '-'}"
+                 f" {c['duration_seconds'] if c['duration_seconds'] is not None else '-'}s seat {c['seat'] or '-'}")
+        rr_ = k["ready_runs"]
+        emit(f"STAGE {n} ready runs " + (f"{NOT} (no receipts)" if rr_ is None else
+             f"{rr_['count']} (pass {rr_['pass']}, fail {rr_['fail']}, error {rr_['error']}, not measured {rr_[NOT]})"))
+        im = k["improvements"]
+        emit(f"STAGE {n} improvements withdrawn {NOT if k['withdrawn'] is None else k['withdrawn']} ({k['withdrawn_source']})"
+             + ("" if im is None else f"; notebook kept {im['kept']} dropped {im['dropped']}"))
+        for x in k["restart_list"] or []:
+            emit(f"STAGE {n} restart seat {x['seat']} at {iso(x['time'])} {x['result']}")
+    if "rounds" in r:
+        rd = r["rounds"]
+        emit(f"STAGE {n} rounds counted " + (f"{NOT}" if rd is None else f"{rd['counted']}/{rd['cap']} (every BLOCK before the first PASS)"))
+    cv = r.get("coverage", False)
+    if cv is None:
+        emit(f"STAGE {n} coverage {NOT} (the verdict or the statement lists cannot be read)")
+    elif cv is not False and cv["verdict"] is None:
+        emit(f"STAGE {n} coverage {NOT} (no verdict)")
+    elif cv is not False and not cv["areas"]:
+        emit(f"STAGE {n} coverage none: the statement lists declare no area (verdict {S(cv['verdict'])})")
+    elif cv is not False:
+        emit(f"STAGE {n} coverage {sum(1 for x in cv['areas'] if x['checks'])} of {len(cv['areas'])} areas with own checks"
+             f" (verdict {S(cv['verdict'])})")
+        for x in cv["areas"]:
+            emit(f"STAGE {n} coverage area {x['name']} (stage {x['stage']}) checks {x['checks']} passed {x['passed']}"
+                 + ("" if x["new"] is None else f" new {x['new']}"))
+    if "untaken" in r:
+        u = r["untaken"]
+        emit(f"STAGE {n} receipts without a take " + (f"{NOT} (no lock log or no receipts)" if u is None else
+             f"{u['without']} of {u['checked']}" + "".join(f"; {kd} {' '.join(str(f)[:40] for f in fs[:3])}"
+                                                           for kd, fs in sorted(u["by_kind"].items()))))
+w = doc["wall"]
+emit(f"WALL {dur(w['seconds'])} from {w['from']} commit {S(w['first'])} to {w['to']} commit {S(w['last'])}")
+for s in order:
+    emit(f"SEAT {s} {len(seats[s])} commits (first {S(seats[s][0])} last {S(seats[s][-1])})")
+if "spend_total" in doc:
+    if doc["spend_total"] is None:
+        emit(f"SPEND {NOT} (no transcripts given; money is never recorded)")
+    for s, x in sorted((doc["spend_total"] or {}).items()):
+        emit(f"SPEND seat {s} {tok(x)}")
+    for s, x in sorted(((doc.get("outside") or {}).get("spend") or {}).items()):
+        emit(f"SPEND outside the stages seat {s} {tok(x)}")
+    for x in (doc.get("outside") or {}).get("restarts") or []:
+        emit(f"RESTART outside the stages seat {x['seat']} at {iso(x['time'])} {x['result']}")
+
+# ---------------------------------------------------------------- R-25 pack, delivered report
+MACHINE_PATH = re.compile(r"(?<![\w.-])(?:/(?:root|home|tmp|Users|var|etc|opt|mnt|srv|private)(?:/|\b)|~/|[A-Za-z]:\\)")
+
+
+def inside(path, top):
+    p, t = os.path.realpath(path), os.path.realpath(top)
+    return p == t or p.startswith(t + os.sep)
+
+
+def copy_log(src, dst, t0):
+    """Copy the lines of a log from time t0 on (a line whose time cannot be read is kept). Returns the line count."""
+    lines = read_lines(src)
+    if lines is None:
+        return None
+    keep = [l for l in lines if (parse_utc(l.split(" ", 1)[0]) or t0) >= t0]
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("".join(l + "\n" for l in keep))
+    return len(keep)
+
+
+def pack(dest):
+    if inside(dest, repo):
+        die(f"--pack {dest} is inside the product repository: the base information goes to the development repository")
+    denied = [d for d in os.environ.get("DF_DENY_READ", "").split(":") if d]
+    if denied and not any(inside(dest, d) for d in denied):
+        die("--pack destination is a folder the seats can read (it is in no DF_DENY_READ folder)")
+    man = [f"run {first['hash']}..{last['hash']} {iso(first['time'])} to {iso(last['time'])}"]
+    os.makedirs(dest, exist_ok=True)
+    for kind in ("ready", "case", "gain", "improve", "lane", "quick", "limit", "full", "close", "records"):   # records: the registers R3-R11 (R-18)
+        src = os.path.join(SRC["receipts"] or "", kind)
+        if SRC["receipts"] and os.path.isdir(src):
+            os.makedirs(os.path.join(dest, "receipts", kind), exist_ok=True)
+            fs = [f for f in sorted(os.listdir(src)) if f.endswith((".json", ".jsonl"))]
+            for f in fs:
+                shutil.copy2(os.path.join(src, f), os.path.join(dest, "receipts", kind, f))
+            man.append(f"receipts/{kind} {len(fs)} file(s)")
+        else:
+            man.append(f"receipts/{kind} {NOT} (none)")
+    for name, key in (("lock.log", "lock_log"), ("incidents.log", "incidents")):
+        k = copy_log(SRC[key], os.path.join(dest, name), first["time"])
+        man.append(f"{name} {NOT} (none)" if k is None else f"{name} {k} line(s)")
+    tf = transcript_files() if a.transcripts else []
+    for seat, f in tf:
+        d = os.path.join(dest, "transcripts", seat)
+        os.makedirs(d, exist_ok=True)
+        shutil.copy2(f, os.path.join(d, os.path.basename(f)))
+    man.append(f"transcripts {len(tf)} file(s)" if a.transcripts else "transcripts not copied (no --transcripts)")
+    with open(os.path.join(dest, "report.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(OUT) + "\n")
+    with open(os.path.join(dest, "report.json"), "w", encoding="utf-8") as f:
+        f.write(json.dumps(doc, indent=1) + "\n")
+    with open(os.path.join(dest, "MANIFEST.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(man) + "\n")
+    print(f"STATUS ok packed into {dest}: " + "; ".join(man[1:]))
+    if not denied:
+        print("WARN DF_DENY_READ not set: whether the seats can read the --pack destination was not checked")
+    sys.exit(0)
+
+
+def vocab_terms():
+    files = list(a.vocab) or os.environ.get("VOCABS", "").split() or sorted(glob.glob(os.path.join(
+        os.environ.get("DF_PACKAGE") or "/root/df/starfield-buildathon-2026", "challenges", "*", "vocabulary.json")))
+    terms = set()
+    for p in files:
+        try:
+            d = json.load(open(p, encoding="utf-8"))
+            items = d if isinstance(d, list) else (d.get("terms") or d.get("vocabulary") or list(d))
+            terms |= {str(t).lower() for t in items if str(t).strip()}
+        except (OSError, ValueError, AttributeError) as e:
+            die(f"vocabulary file {os.path.basename(p)} not read: {type(e).__name__}")
+    return (terms if files else None)
+
+
+def deliver(dest):
+    """Write the aggregated report for the delivered repository after the scan; refuse otherwise."""
+    if a.no_vocab:
+        die("--no-vocab is not accepted: the delivered report is always scanned (give a vocabulary file with --vocab)")
+    if not a.private:
+        die("--deliver needs --private: the private list of the operator's kit (seeds, internal notes, reference material)")
+    pub = {k: v for k, v in doc.items() if k not in ("repo", "sources")}
+    text = json.dumps(pub, indent=1) + "\n" if a.json else "\n".join(OUT) + "\n"
+    hits = []
+    if MACHINE_PATH.search(text):
+        hits.append("a machine path")
+    for p in a.private:
+        try:
+            words = [l.strip() for l in open(p, encoding="utf-8", errors="replace") if l.strip() and not l.startswith("#")]
+        except OSError:
+            die(f"private list {os.path.basename(p)} not read")
+        n_ = sum(1 for wd in words if wd in text)   # a seed or a note is private wherever it appears
+        if n_:
+            hits.append(f"{n_} entr{'y' if n_ == 1 else 'ies'} of the private list {os.path.basename(p)}")
+    terms = vocab_terms()
+    if terms is None:
+        die("no vocabulary file to scan the delivered report with (--vocab, VOCABS or DF_PACKAGE)")
+    low = text.lower()
+    th = sorted(t for t in terms or () if re.search(r"(?<![\w-])" + re.escape(t) + r"(?![\w-])", low))
+    if th:
+        hits.append(f"{len(th)} term(s) of the vocabulary")
+    if hits:   # never echo what was found: the hit itself may be private
+        die("the delivered report was not written: it carries " + "; ".join(hits))
+    if not inside(dest, repo):
+        WARNS.append(f"--deliver writes outside the product repository")
+    with open(dest, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"STATUS ok delivered report written ({len(text.splitlines())} lines; scan: machine paths, "
+          f"{len(a.private)} private list(s), vocabulary {len(terms)} term(s))")
+    for w_ in WARNS:
+        print(f"WARN {cut(w_, 200)}")
+    sys.exit(0)
+
+
+if a.pack:
+    pack(a.pack)
+if a.deliver:
+    deliver(a.deliver)
+if a.json:
+    print(OUT[0])
+    for l in OUT[1:]:
+        if l.startswith("WARN "):
+            print(l)
+    print(json.dumps(doc, indent=1)); sys.exit(0)
+print("\n".join(OUT))

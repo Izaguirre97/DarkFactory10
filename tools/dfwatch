@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""dfwatch [--repo R] [--max SECONDS] [--audit N] | dfwatch --open [SEAT]
+Wait until any seat commits in the product repo, a new signal for the lead comes, or --max seconds pass (default 480,
+at most 540).
+Signals (the lead's, MODELO_V12 R-16, R-20), each a SIGNAL line with its generated action, the first time at once:
+  SILENT     the watch (setup/vigia) wrote "SILENT seat S" in its incident log (DF_INCIDENT_LOG, else
+             ~/df/incidents.log) and nothing answered it yet (no wake NOTE the watch saw in the room addressed to S,
+             no relaunch, no commit of S since): the wake NOTE to send S, as it is, addressed to S's handle. Generated
+             is not seen (MODELO_V12 §11.48 a): the line comes back at every call, and in the lead's --open, until the
+             watch sees that NOTE in the room. For the lead itself: end the turn, a message waits for it (the room
+             delivers only between turns); the watch relaunches a hung lead without a NOTE (§11.48 d).
+  REPORT     a REPORT line of the watch (a seat that fell again in its stage after its relaunch) with no REPORT commit
+             of the lead after it, or a stage at the cap of counted BLOCK rounds before any PASS that no revision claims
+             (gate 5): send the REPORT with that block.
+  NOCONVERGE the DF_NOCONVERGE_ROUNDS (3) round without a PASS: the NOTE that asks the builder to review the design,
+             with the battery categories that fail. Once per round (§11.48 b): off once the watch saw its NOTE in the
+             room addressed to the builder, back only with a new BLOCK.
+Each NOTE of a signal ends with "[watch signal KEY]": the watch (setup/bandup) knows it in the room by that key and
+writes "seat S: NOTE KEY seen in the room" in its incident log. The watch tool writes there, once per signal, that it
+generated the NOTE, to whom and when (§11.36); it writes nothing else, and nothing in the repository but its own
+<git dir>/df/watch/given.json.
+The occupation of the machine is never a signal (the lock's classes rule it). RISK lines: the risk register that the
+case tool fills by itself (every case that said warning), information only. NEXT says what the lead does now: the
+actions, end the turn (only when a message waits for it), call the watch tool again while there is open work, or end
+the turn when nothing is open. Signals already given are repeated at the end of each call, but only a new one ends a
+wait at once (the given ones are kept in <git dir>/df/watch/given.json).
+--open [SEAT] (default DF_SEAT): the seat's open work, from git and the receipts only, never from the room: OPEN lines,
+each with its next step (builder: the last BLOCK with no READY after it, a case that said block, no READY yet;
+verifier: the READY with no VERDICT, the seal still due; auditor: the READY with no AUDIT, open diagnosis items; every
+seat: its measurements that were cut; lead: every stage not closed and every signal without its action), and
+UNCHECKED lines for what it cannot read yet. Every seat gets it when it starts or is relaunched (the start hook of
+seatenv runs dfhook open) and runs it when in doubt.
+With --audit N it waits instead for the AUDIT commit of the latest READY of stage N, and its first line says
+AUDIT yes COMMIT or AUDIT no; once the audit wait after the READY commit has passed (DF_AUDIT_WAIT_MIN, 30 min,
+or the run's longest earlier READY-to-AUDIT time + 10 min, at most DF_AUDIT_WAIT_MAX, 90), "AUDIT no: wait over":
+judge without it. Each call waits at most --max; repeat it until yes or wait over.
+No mode skips the signals (MODELO_V12 §11.48 c, §11.51): --audit prints the SIGNAL lines too, and in the
+lead's call (DF_SEAT lead or unset) a new one ends the wait; another seat's call prints them as information only, and
+neither marks them given nor writes their NOTE records.
+Then print, per seat, how long ago it last committed and the subject of that commit.
+Also: RUN ends in M min (from "Run ends:" in STATUS.md) and, while the open stage is in its define
+phase, DEFINE left M min (the box of the stage); after its Defined line and before its first READY,
+READY target M min left | passed M min ago (from "First READY target:" in STATUS.md, counted from
+the Defined line), and STAGE N ends in M min | over M min ago (from "Stage ends: stage N at ..." in
+STATUS.md, else the stage's share of the time from its STAGE commit to Run ends: equal, or by a "Stage weights:" line). Clock: DF_NOW when set.
+The improvement phase of v11 is retired (MODELO_V12 §11.51 G-C (10)): the quality lane is the auditor's (the improvement
+tool), so there is no --phase wait, no PHASE line and no NOTE that starts a quality cycle of the builder.
+From DF_SEAL_REMIND_MIN (30) minutes after the open stage's STAGE commit while the stage has no sealed battery: a SEAL
+line with the categories the battery lacks and the NOTE that asks the verifier for the seal; from DF_SEAL_MIN (45),
+the same line says the readiness tool now runs without the battery and every hard-search or limits finding asks for the case tool.
+Rounds (the lead's): ROUNDS stage N: K BLOCK round(s) before its first PASS (or with no PASS yet), and from the
+DF_NOCONVERGE_ROUNDS (3) round without a PASS, "ROUNDS NOCONVERGE stage N does not converge", with the battery
+categories that failed in the readiness receipts of those rounds (the design category among them) and the families of
+their findings, and the NOTE the lead sends the builder (review the design against those categories): information,
+never a block.
+Interface lane (R-22, R-38): LANE stage N interface lane open | cut by the tool (15 walks, 3 dropped in a row, or its
+clock min(first PASS + 30 min, Stage ends - 40 min)); at the cut, the step for the builder: bring the lane's patch
+(audit/stage-N/ui/best.patch) into one READY. Stage 2 has the lane; stage 4 only once its quality lane closed by
+stagnation with more than 45 min left; a seat never closes it.
+Messages (MODELO_V12 §11.57 c, R-40), the lead's call only: the watch (setup/vigia) writes in its incident log each
+unread message of a seat, with its id and time. An unread message of the lead older than DF_WATCH_UNREAD_MIN (operator.env,
+3) min ends the wait (EVENT
+message), and NEXT says: end the turn now: a message waits for you (it starts your next turn); then call the watch tool
+again. Once per message id (kept in given.json): a message the room does not deliver does not end every wait. A MESSAGE
+line stays while it is unread; only reading it takes it off, never a commit of the lead's own.
+Stall and the turn's cap (MODELO_V12 §11.57 f, i, R-42), the lead's plain call only (DF_SEAT=lead, no --audit, no --open; an event of the call comes first): no commit of any seat for
+DF_WATCH_STALL_MIN (operator.env, 20) min and no take of the machine lock in progress or queued ends the wait (EVENT stall,
+a STALL line) with NEXT end the turn now; ask SEAT for its state in the room, SEAT the owner of the next step: no READY,
+the builder; a READY without its verdict, the verifier; a PASS, the auditor while its quality lane is open, else the lead
+itself (NEXT end the turn now; close stage N: gate 5). Once per quiet spell. At DF_WATCH_BLOCK_MIN (40) min the watch
+writes BLOQUEO sala quieta in its incident log: a BLOCK line, and NEXT says to put it in STATUS.md (Open risks) until a
+commit of a seat ends the quiet spell. Each wait of the lead within one turn has a cap of DF_WATCH_TURN_MIN (15) min in all (the calls since the last one that told it to end the
+turn, kept in <git dir>/df/watch/turn.json): a call waits at most what is left, and at the cap NEXT says end the turn now.
+A timeout is information, never a verdict on a seat: a long build is not a dead seat."""
+import argparse, json, os, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import SEATS, out, git, toplevel
+import _dfkit as _KIT; _KIT.guard("dfwatch")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+ap = argparse.ArgumentParser(usage=__doc__); ap.add_argument("--repo", default="."); ap.add_argument("--max", type=int, default=480); ap.add_argument("--audit", type=int)
+ap.add_argument("--open", nargs="?", const="", default=None, metavar="SEAT")
+a = ap.parse_args(); repo = toplevel(a.repo); limit = min(a.max, 540)
+if a.open is not None:
+    # R-09: a seat's open work at its start or relaunch, from git and the receipts (never from the room)
+    import _dflib as L
+    who = a.open or os.environ.get("DF_SEAT", "")
+    if who not in SEATS:
+        L.die(f"--open needs a seat ({', '.join(SEATS)}): give it or set DF_SEAT", 2)
+    items, unchecked = L.open_work(repo, who)
+    out(f"ok open work of the {who}: {len(items)} item(s), from git and the receipts", open=items or None,
+        unchecked=unchecked or None,
+        next=(f"do the first OPEN item now; run dfwatch --open again when in doubt" if items else
+              f"nothing open for the {who} in git and the receipts: do what your next message asks"))
+    sys.exit(0)
+head = git(repo, "rev-parse", "HEAD").strip(); t0 = time.time(); event = "timeout"
+# MODELO_V12 §11.48 c, §11.51: no mode of the watch tool skips the signals. They are the lead's: a call of another seat
+# (DF_SEAT) prints them as information and neither marks them given nor writes their NOTE records
+LEAD_CALL = os.environ.get("DF_SEAT", "") in ("", "lead")
+# MODELO_V12 §11.57 f (the judge's VEREDICTO_F57, G2): EVENT stall, BLOQUEO and the cap of the waits of one turn are the
+# lead's plain call only (DF_SEAT=lead, no --audit, no --open): a verifier's or builder's watch, an audit wait or an open
+# look never gives them, and an event of the call itself (AUDIT, a commit) comes before a stall.
+STALL_CALL = os.environ.get("DF_SEAT", "") == "lead" and a.audit is None and a.open is None
+
+
+def new_message(shown, at):
+    """MODELO_V12 §11.57 c, R-40: the key of the lead's first unread message older than 3 min (the watch's incident log)
+    not given before, else None. Only reading it takes it off; a given one does not end a wait again."""
+    import _dflib as L
+    return next((m["key"] for m in L.unread_messages("lead", at=at) if m["key"] not in shown), None) if LEAD_CALL else None
+
+
+def new_stall(shown, at):
+    """MODELO_V12 §11.57 f, R-42: the key of a stall (no commit of any seat for 20 min, the lock idle) not given before."""
+    import _dflib as L
+    st = L.stall_state(repo, at=at) if STALL_CALL else None
+    return st["key"] if st and st["key"] not in shown else None
+
+
+# R-42: each wait of the lead within one turn has a cap of 15 min in all (the watch calls since the last one that told
+# it to end the turn): this call waits at most what is left of it
+WAITED0 = 0.0
+if STALL_CALL:
+    import _dflib as _L0
+    WAITED0 = _L0.turn_wait(repo, None)
+    limit = max(0, min(limit, int(_L0.turn_wait_min() * 60 - WAITED0)))
+if a.audit is not None:
+    import _dflib as L
+    ready = L.ready_rev(repo, a.audit)
+    def audited():
+        o = git(repo, "log", "-1", "--author=auditor@factory.local", f"--grep=^AUDIT stage {a.audit} rev {ready}", "--format=%H", check=False).strip()
+        return o
+    found = audited() if ready else ""
+    ends = None
+    if ready:  # the audit wait: until wait minutes after the READY commit, never more than --max in one call
+        wait, how = L.audit_wait(repo, ready)
+        rct = git(repo, "log", "-1", "--format=%ct", ready, check=False).strip()
+        ends = int(rct) + wait * 60 if rct.isdigit() else None
+    def clock():
+        return L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)
+    shown = L.given_signals(repo) if LEAD_CALL else set()
+    newmsg = new_message(shown, clock())
+    newstall = None if newmsg else new_stall(shown, clock())
+    newsig = newmsg or newstall or (L.new_signal(repo, shown, at=clock()) if LEAD_CALL else None)
+    tick = 0
+    while not newsig and ready and not found and time.time() - t0 < limit and (ends is None or clock() < ends):
+        time.sleep(3); found = audited(); tick += 1
+        if LEAD_CALL and tick % 20 == 0:
+            newmsg = new_message(shown, clock())
+            newstall = None if newmsg else new_stall(shown, clock())
+            newsig = newmsg or newstall or L.new_signal(repo, shown, at=clock())
+    if newmsg and not found:
+        print(f"AUDIT no: the wait ended by a message waiting for you ({newmsg}): end the turn now, then call the watch "
+              f"tool with --audit {a.audit} again"); event = "message"
+    elif ready and not found and ends is not None and clock() >= ends:   # the lead's next step is known: judge without it
+        print(f"AUDIT no: wait over: none for READY {ready} {wait} min after it ({how}); judge without it, writing audit: none")
+        event = "audit wait over"
+    elif newstall and not found:
+        print(f"AUDIT no: the wait ended because the room stands still ({newstall}): see the STALL line"); event = "stall"
+    elif newsig and not found:
+        print(f"AUDIT no: the wait ended by a new signal for the lead ({newsig}): do the action of each SIGNAL line now, then "
+              f"call the watch tool with --audit {a.audit} again"); event = "signal"
+    elif not ready:
+        print(f"AUDIT no: stage {a.audit} has no READY commit yet")
+    elif found:
+        print(f"AUDIT yes {found} for READY {ready} after {int(time.time() - t0)}s"); event = "audit"
+    elif ends is not None and clock() >= ends:
+        print(f"AUDIT no: wait over: none for READY {ready} {wait} min after it ({how}); judge without it, writing audit: none")
+        event = "audit wait over"
+    else:
+        left = f"; wait ends in {max(0, round((ends - clock()) / 60))} min ({how}): call again" if ends else ""
+        print(f"AUDIT no: none for READY {ready} after {int(time.time() - t0)}s{left}")
+else:
+  # The lead's wait: a commit, or a signal not given before (SILENT, REPORT, no convergence: R-16, R-20), ends it.
+  import _dflib as L
+  def sclock():
+      return L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)
+  def inc_stamp():
+      try:
+          st = os.stat(L.incident_log()); return (st.st_size, st.st_mtime)
+      except OSError:
+          return None
+  shown = L.given_signals(repo); stamp = inc_stamp()
+  if new_message(shown, sclock()):
+      event = "message"
+  elif new_stall(shown, sclock()):
+      event = "stall"
+  elif L.new_signal(repo, shown, at=sclock()):
+      event = "signal"
+  tick = 0
+  while event not in ("signal", "message", "stall") and time.time() - t0 < limit:
+    if git(repo, "rev-parse", "HEAD").strip() != head:
+        event = "commit"; break
+    tick += 1
+    if inc_stamp() != stamp or tick % 20 == 0:   # the incident log grew, or once a minute
+        stamp = inc_stamp()
+        if new_message(shown, sclock()):
+            event = "message"; break
+        if tick % 20 == 0 and new_stall(shown, sclock()):   # the lock's state once a minute
+            event = "stall"; break
+        if L.new_signal(repo, shown, at=sclock()):
+            event = "signal"; break
+    time.sleep(3)
+now = int(float(os.environ["DF_NOW"])) if os.environ.get("DF_NOW", "").replace(".", "").isdigit() else int(time.time()); lines = []
+for s in SEATS:
+    l = git(repo, "log", "-1", f"--author={s}@factory.local", "--format=%ct %s").strip()
+    lines.append(f"{s} last commit {(now-int(l.split()[0]))//60} min ago: {l.split(' ',1)[1][:90]}" if l else f"{s} no commit yet")
+new = git(repo, "log", "--format=%an: %s", f"{head}..HEAD").splitlines()
+run = define = target = stage = close = None
+try:  # clocks of the run: information only, never a reason to fail the watch
+    import _dflib as L
+    clock = L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)
+    ends = L.run_ends(repo)
+    if ends is not None:
+        left = int((ends - clock) // 60)
+        run = f"ends in {left} min" if left >= 0 else f"ended {-left} min ago"
+    n = L.open_stage(repo)
+    se = L.stage_ends(repo, n) if n is not None else None
+    if se is not None:
+        left = int((se - clock) // 60)
+        stage = f"{n} ends in {left} min" if left >= 0 else f"{n} over {-left} min ago"
+        if left < 0 and L.best_close(repo, n)["best"] is None:   # R-53: past Stage ends, no verdict claims the stage
+            nv = L.no_verdict_close(repo, n)
+            close = (f"lead: stage {n} is over with no verdict that claims it: close it now with 'Closed: stage {n} at rev "
+                     f"{nv['rev']} degraded {L.NV_MARK}' in STATUS.md (dfstage best {n}), then dfgate 5 {n} (R-53)" if nv else
+                     f"lead: stage {n} is over and no revision has a readiness run past its check: send REPORT {n} naming what blocks")
+    if n is not None and not L.plan_defined(L.show(repo, "HEAD", L.plan_path(n)) or "", n):
+        box = L.define_box(repo, n, at=clock)
+        define = f"left {int(max(0, box['left'] or 0) // 60)} min (stage {n}, box {box['minutes']} min" + (", over)" if box["expired"] else ")")
+    elif n is not None and not L.ready_rev(repo, n):
+        import calendar, re
+        m = re.search(r"^[\s>*\-]*First READY target: stage %d\b[^\n\d]*(\d+)\s*min" % n, L.show(repo, "HEAD", "STATUS.md") or "", re.M)
+        d = (L.read_plan(repo, n) or {}).get("defined") or {}
+        if m and d.get("at"):
+            left = int((calendar.timegm(time.strptime(d["at"], "%Y-%m-%dT%H:%M:%SZ")) + int(m.group(1)) * 60 - clock) // 60)
+            target = f"target {left} min left (stage {n})" if left >= 0 else f"target passed {-left} min ago (stage {n})"
+except Exception as e:
+    print(f"WARN run clocks not evaluated ({type(e).__name__})")
+seal = None
+try:  # the sealed battery of the open stage: a reminder to the verifier from DF_SEAL_REMIND_MIN (30) minutes, with what it lacks
+    import _dflib as L
+    n = L.open_stage(repo)
+    st = L.seal_state(repo, n, at=L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)) if n is not None else None
+    if st and st["seal"] is None and st["minutes"] is not None and st["minutes"] >= L._env_num("DF_SEAL_REMIND_MIN", 30):
+        lack = "; ".join(st["missing"][:4]) or "the SEAL commit"
+        if st["due"]:
+            seal = (f"stage {n} has no sealed battery {st['minutes']} min after its STAGE commit: the readiness tool runs the limits and "
+                    f"the worlds with WARN no sealed battery, and every hard-search or limits finding of a verdict asks for the case tool. Send the verifier a "
+                    f"NOTE now, its prose: Needs: seal the battery of stage {n} (dfdefine seal {n}, then the SEAL commit); missing: {lack}")
+        else:
+            seal = (f"stage {n} has no sealed battery {st['minutes']} min after its STAGE commit (due at {int(L.seal_min())}). Send the "
+                    f"verifier a NOTE now, its prose: Needs: seal the battery of stage {n} by minute {int(L.seal_min())} "
+                    f"(dfdefine seal {n}, then the SEAL commit); missing: {lack}")
+except Exception:  # noqa: BLE001
+    seal = None
+rounds = None
+try:  # R-16: the rounds of the open stage's judgement, and "does not converge" from the third round without a PASS
+    import _dflib as L
+    n = L.open_stage(repo)
+    rs = L.rounds_state(repo, n) if n is not None else None
+    if rs and (rs["rounds"] or rs["passed"]):
+        k = int(L._env_num("DF_NOCONVERGE_ROUNDS", 3))
+        rounds = [f"stage {n}: {rs['rounds']} BLOCK round(s) " + (f"before its first PASS ({rs['passed']['rev'][:12]})" if rs["passed"]
+                  else f"and no PASS yet; cap {L.MAX_BLOCKS} counted rounds before the first PASS")]
+        if rs["passed"] is None and rs["rounds"] >= k:
+            rounds.append(f"NOCONVERGE stage {n} does not converge: {rs['rounds']} rounds without a PASS. Failing battery categories: "
+                          + (", ".join(rs["categories"]) or "none recorded") + "; finding families: " + (", ".join(rs["families"][:8]) or "none")
+                          + ". Patching case by case does not converge: the design is what these categories try (the builder reviews it). "
+                          + f"Send the builder a NOTE now, its prose: Needs: review the design of stage {n} against the failing battery "
+                          + "categories (" + (", ".join(rs["categories"]) or "none recorded") + "): give each element its own guard and "
+                          + "caps, independent of the load, before the next READY")
+except Exception:  # noqa: BLE001
+    rounds = None
+signals, risks, nxt, incwarn, messages, stall, block = None, None, None, None, None, None, None
+if True:   # every mode: the plain wait and --audit (§11.48 c, §11.51)
+    try:  # R-16, R-20: the lead's signals with their generated actions, the risk register, and what to do now
+        import _dflib as L
+        clk = L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)
+        sg = L.watch_signals(repo, at=clk)
+        signals = [s["line"] for s in sg] or None
+        # §11.57 c, R-40: the lead's unread messages older than 3 min (the watch's incident log); a new one ends the
+        # turn, once per message id (given.json); only reading it takes it off, never a commit
+        msgs = L.unread_messages("lead", at=clk) if LEAD_CALL else []
+        given0 = L.given_signals(repo) if msgs else set()
+        fresh = [m for m in msgs if m["key"] not in given0]
+        messages = [f"lead: message {m['id']} unread for {m['min']} min (since {L.iso(m['since'])}, the watch's incident log): "
+                    + ("the room delivers it only between turns: end the turn now" if m in fresh else
+                       "already given once: it does not end the wait again; the room delivers it at your next turn")
+                    for m in msgs] or None
+        # §11.57 f, R-42: the room stands still (no commit of any seat for 20 min, the lock idle): the lead ends its turn and
+        # asks the seat that owns the next step for its state in the room. Once per quiet spell (its key in given.json)
+        stl = L.stall_state(repo, at=clk) if STALL_CALL else None
+        stall_new = bool(stl) and stl["key"] not in (L.given_signals(repo) if stl else set())
+        if stl:
+            stall = (f"no commit of any seat for {stl['minutes']} min (since {L.iso(stl['since'])}) and no take of the machine "
+                     f"lock in progress or queued: the room stands still; the {stl['owner']} owns the next step"
+                     + ("" if stall_new else "; already given once: it does not end the wait again"))
+        # §11.57 f, i, R-42: the watch's BLOQUEO sala quieta (40 min), while the quiet spell it names is on
+        blk = L.room_block(repo) if STALL_CALL else None
+        block_new = False
+        if blk:
+            st_txt = L.git_try(repo, "show", "HEAD:STATUS.md")
+            block_new = "BLOQUEO sala quieta" not in (st_txt[1] if st_txt[0] == 0 else "")
+            block = (f"{blk['text']} (the watch's incident log, {L.iso(blk['t'])}): "
+                     + ("put it in STATUS.md, Open risks, now" if block_new else "in STATUS.md (Open risks)"))
+        # §11.36: each NOTE the watch tool generates (the wake NOTE of a SILENT, the NOTE of a NOCONVERGE) goes to R8
+        # once, to whom and when, with its signal key; generated is not seen (§11.48 a): the signal stays until the watch
+        # sees that NOTE in the room
+        for why, s_ in (L.record_given(repo, sg + [{"key": m["key"], "kind": "MESSAGE"} for m in msgs]
+                                                + ([{"key": stl["key"], "kind": "STALL"}] if stl else []), at=clk) if LEAD_CALL else []):
+            incwarn = (f"the NOTE for the {s_['seat']} not written in the incident log ({why}); the signal stays until the "
+                       f"watch sees the NOTE in the room")
+        n = L.open_stage(repo)
+        risks = L.case_risks(repo, n) if n is not None else []
+        risks = risks or None
+        if L.incidents() is None:
+            incwarn = f"the watch's incident log {L.incident_log()} cannot be read: SILENT and REPORT not evaluated"
+        work, _u = L.open_work(repo, "lead", at=clk)
+        if not LEAD_CALL:
+            nxt = (f"the SIGNAL lines are the lead's actions, information for you" if sg else None)
+        elif fresh or any(s["kind"] == "SILENT" and s["seat"] == "lead" for s in sg):
+            nxt = "end the turn now: a message waits for you (it starts your next turn); then call the watch tool again"
+        elif stall_new:
+            nxt = (f"end the turn now; close stage {n}: gate 5 (a PASS and the quality lane closed: you own the next step)"
+                   if stl["owner"] == "lead" else f"end the turn now; ask the {stl['owner']} for its state in the room")
+        elif block_new:
+            nxt = ("write BLOQUEO sala quieta in STATUS.md (Open risks) and commit it now (no live seat is relaunched); "
+                   "then call the watch tool again")
+        elif STALL_CALL and WAITED0 + (time.time() - t0) >= L.turn_wait_min() * 60 - 1:
+            nxt = (f"end the turn now: you have waited {L.turn_wait_min():g} min in this turn (the room delivers messages only "
+                   f"between turns); then call the watch tool again")
+        elif a.audit is not None and not sg:
+            nxt = None   # the AUDIT line says what to do
+        elif any(s["kind"] == "SILENT" and s["seat"] == "lead" for s in sg):
+            nxt = "end the turn now: a message waits for you (it starts your next turn); then call the watch tool again"
+        elif sg:
+            nxt = "do the action of each SIGNAL line now (a NOTE or a REPORT as it is written), then call the watch tool again"
+        elif work:
+            nxt = (f"call the watch tool again: open work ({len(work)}): " + "; ".join(L.short(w, 90) for w in work[:3])
+                   + ". End the turn only when the watch tool says so")
+        else:
+            nxt = "nothing open (no stage open, no signal, no REPORT owed): end the turn"
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN signals not evaluated ({type(e).__name__})")
+measure = None
+if LEAD_CALL:
+    try:  # §11.51 G-B (3): the anchor's full measure cut before the closing reserve is started again here, once, and (F3 (2))
+        # one never started (its limit receipt came after the PASS) is started here (gate 5: fallback)
+        import _dflib as L
+        clk = L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)
+        # the open stage, and a stage whose Closed line gate 5 has not passed yet (its close may still need the anchor)
+        closing = [L.open_stage(repo)] + [k for k, rv in sorted((L.closed_stages(repo, "HEAD") or {}).items()) if not L.close_passed(repo, k, rv)]
+        measure = [x for x in (L.anchor_relaunch(repo, k, at=clk) for k in closing if k is not None) if x] or None
+    except Exception:  # noqa: BLE001
+        measure = None
+lane = None
+try:  # R-22, R-38: the interface lane of the open stage, open or cut by the tool (never by a seat), and what the cut asks
+    import _dflib as L
+    n = L.open_stage(repo)
+    ln = L.ui_lane(repo, n, at=L.now() + (time.time() - t0 if os.environ.get("DF_NOW") else 0)) if n is not None else None
+    if ln and ln["exists"]:
+        lane = [f"stage {n} interface lane " + ("open" if ln["open"] else f"cut by the tool: {ln['cut']}")
+                + f": {ln['walks']} walk(s) of {L.LANE_WALKS}, {ln['drops']} dropped in a row"
+                + (f", its clock {L.iso(ln['cut_at'])}" if ln.get("cut_at") else "")]
+        if not ln["open"]:
+            patch = L.ui_patch_rel(n)
+            has = L.show(repo, "HEAD", patch) is not None
+            ps = L.ui_patch_state(repo, n, "HEAD")
+            rule = (f"a READY needs no walk now: the interface step of ready clean (no DEFECT, no MISSING) and no state of "
+                    f"the states file gone back (the gate's rule after the cut)")
+            fit = L.ui_patch_fit(repo, n) if ps["state"] == "pending" and has else None
+            if ps["state"] == "pending" and has:
+                how = (f"git apply {patch} --3way (it no longer applies as written; the three-way merge with HEAD is clean, "
+                       f"R-57)" if fit and fit["state"] == "rebased" else
+                       f"git apply {patch} (R-57: it conflicts with HEAD, {fit['why']}: the auditor runs dfwalk --fit {n} "
+                       f"and commits it, which withdraws it)" if fit and fit["state"] == "conflict" else f"git apply {patch}")
+                lane.append(f"NEXT the builder brings the lane's best kept walk into one READY: {how}, then ready {n} "
+                            f"(send it the NOTE), or the auditor withdraws it; {rule}; the close of stage {n} waits for it")
+            elif ps["state"] == "pending":
+                lane.append(f"NEXT the auditor commits the lane's patch ({patch}) or withdraws it; {rule}")
+            else:
+                lane.append(f"NEXT the lane's patch: {ps['state']} ({ps['why']}); {rule}")
+except Exception:  # noqa: BLE001
+    lane = None
+out("ok", event=f"{event} after {int(time.time()-t0)}s", new=new[:10], seat=lines, run=run, stage=stage, close=close, define=define, ready=target, measure=measure, seal=seal, rounds=rounds, lane=lane,
+    signal=signals, message=messages, stall=stall, block=block, risk=risks, next=nxt, warn=incwarn)
+if STALL_CALL:   # R-42: the lead's waited time in this turn; a call that tells it to end the turn closes it
+    try:
+        import _dflib as L
+        L.turn_record(repo, WAITED0 + (time.time() - t0), bool(nxt) and nxt.startswith(("end the turn", "nothing open")))
+    except Exception:  # noqa: BLE001
+        pass

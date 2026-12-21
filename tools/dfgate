@@ -1,0 +1,2013 @@
+#!/usr/bin/env python3
+"""dfgate G N [--rev REV] [--wait SECONDS] [--record] [--repo R]   (gate tool; G in 0..5)
+
+First line: STATUS ok | STATUS ok (box) (gate 1 only) | STATUS ok (limit unverified) | STATUS fail <condition> (exit 1).
+Then one FACT line per condition or datum, and NEXT lines with the next step when it fails.
+STATUS error <what> (exit 3) means the gate could not be evaluated: run it once more, then report it.
+
+  0 open     STATUS.md (HEAD) has "Define box: stage N" and the commit "STAGE stage N" exists; every
+             earlier stage has a committed Closed line on which gate 5 passed (its close receipt) and is closed
+             «del todo» (MODELO_V12 R-31): no full measure of it still running and its stage folder in HEAD the
+             closed revision (the restore finished)
+  1 define   statement list in HEAD and valid; every open id has a reading (its id in the "## Readings"
+             section of STATUS.md); plan in HEAD with a
+             non-empty "where:" for every id; evaluation note in HEAD. A plan without a written "## Design"
+             section (the design against the stated limits) is a "FACT WARN", never a failure
+  2 build    a passing run of the limit tool on REV when the statement lists declare limits (a run not judged on
+             a busy machine is a WARN, the Ready line says "limit unverified" and the first line of gates 2, 3 and 5
+             is "STATUS ok (limit unverified)"; lists with no limit declared fail, unless the stage was opened before
+             the tools in use were installed and the lead recorded "Carried: stage N | what its lists lack" in the
+             Readings section of STATUS.md: then a WARN and "limit not declared (carried stage)"; a thin run, over the margin and
+             within the limit, is a WARN and the Ready line says "limit thin"; a run over a limit or short of a bound
+             fails, unless the Readings section of STATUS.md carries the lead's "Limit exception: stage N rev R | what
+             fails" for the revision with the fewest limit failures, committed once DF_LIMIT_EXCEPT_SHARE, 0.5, of
+             the stage's time had gone or from the 4th counted BLOCK: then a WARN, and the Ready line says
+             "limit excepted"); check receipt for REV (default HEAD) claims stage N or more; no "Assumption:" whose id
+             already has a reading; every open id has a reading or an "Assumption:"; when the evaluation note says
+             "interface: yes" (or the interface tool was run on REV), the interface tool's receipt for REV says
+             RESULT pass. v12 interface: in a stage with an interface lane (stage 2; stage 4 under R-38) the READY
+             goes without the lane while it is open; once the tool cut it (R-22), the interface files of REV (the
+             states file's "files", else the page's static folders) must be the best kept walk's (R-35: a change of
+             the service alone asks for no walk); from stage 2 on, when the evaluation note of stage 2 says interface: yes, every interface statement of stage 2 (under an
+             area of the interface) needs a state of stage-2/states.json citing it ("sid", R-37). Facts only, never a
+             failure: "clock:" minutes since the last VERDICT of stage N (or its STAGE commit) and minutes left
+             before Stage ends, and a "WARN" line when that VERDICT is a BLOCK with no READY after it for
+             DF_CLOCK_WARN_MIN minutes (45); a "FACT WARN" names the statement ids of readings recorded in STATUS.md after the
+             builder's Defined line that no plan line names with the word "reading" (apply each, then name it so)
+  3 judge    verdict file for REV (default: latest READY) in HEAD with "claimed stage:" and "audit:"; a PASS needs
+             the verifier's own passing run of the limit tool on REV (as gate 2: busy and thin are a WARN, a
+             failing run passes only under the lead's limit exception; a run the builder made does not count);
+             no uncommitted path in stage-N/tests; a PASS with "audit: none" fails when the stage has a
+             measure or an interface (evaluation note "measure: yes" / "interface: yes", or a quality or
+             interface run in the READY's "Ready:" line), unless the verdict came after the audit wait
+             (DF_AUDIT_WAIT_MIN, 30, or the run's longest earlier READY-to-AUDIT time + 10 min, at most
+             DF_AUDIT_WAIT_MAX, 90) with no AUDIT of that READY before it (then a FACT); a PASS fails when the
+             latest AUDIT of REV before it quotes a "STATUS ... NOT ACCEPTABLE" quality line, unless a line of the
+             Readings section of STATUS.md names REV and its quality; a BLOCK with "audit: none" before the audit
+             wait and before any AUDIT is a "FACT WARN"; a PASS whose claimed stage is below N
+             fails; a PASS needs a check receipt of REV (or of the revision its "Ready:" line names) that
+             claims stage N or more; a PASS needs at least one committed test of the verifier in stage-N/tests;
+             a PASS needs, in the verdict file, one line per area and per closed set the statement lists of stages
+             1..N declare ("area: NAME | checks K | passed P | new J", "closed: NAME | ok"; the definition tool's
+             table prints them): a missing line, an area with no check or a closed set not ok fails it; a "FACT
+             WARN" names an area with fewer than DF_AREA_MIN (3) checks, an area with a failing check and an area of
+             an earlier stage with no check on the states new in stage N (in a BLOCK all of this is a "FACT WARN");
+             every verdict, PASS or BLOCK, of a stage after the first needs its cross pass (the definition tool's
+             cross command): each closed set seen on REV, each new element of the stage placed against each earlier
+             area (meets or apart), one tested meeting per earlier area, each changed file of the earlier stage read
+             with its case; a PASS also needs every meeting tested, every element apart with its reason
+             ("apart: NEW = REASON") and no value outside a closed set; DF_CROSS_OPEN_MAX (default 0) is the share
+             of meetings a PASS may leave as "NEW = open REASON". Everything a verdict lacks of this,
+             of its table and of its limit run is stated together: "FACT receipts missing ...", one "FACT receipt
+             KIND: ..." per kind and one NEXT with the steps in order. A BLOCK whose file says "without receipts:
+             WHY" still fails here; the message tool lets it out marked;
+             a missing evaluation note counts as needing an AUDIT; a PASS over a NOT ACCEPTABLE quality receipt
+             it does not answer is a "FACT WARN". Only the verifier's commits are verdicts; an "audit:" value that
+             names no AUDIT of that READY by the auditor counts as none. Gate 5 answers STATUS error, never ok,
+             when the verdict or the degraded limit cannot be read.
+             v12: a PASS also needs, for the product tree of REV (stage-N outside tests), the readiness tool's
+             receipt <git dir>/df/ready/TREE.json done and pass (made by any seat; one without "done" is not
+             measured; a readiness tool fault is a WARN) and the verifier's own conformity run
+             <git dir>/df/conformity/TREE.json (ready N, run by the verifier, writes it), next to its own limit
+             run. In a BLOCK, a late finding (of a hard-search or limits family: a word of the family is search,
+             limit(s), bound(s), load, latency or timing, or the family is no-fix-beside-fix; not a test of
+             the sealed battery; a battery test keeps its battery category whatever the verdict calls it), and a
+             finding of another family without its ground stands only with a case receipt of the same product tree that says
+             block (<git dir>/df/case/TREE-ID.json, case N --id ID): one that says warning goes into a PASS as a
+             warn: line, a receipt of another product does not count, a second case of a READY runs in the
+             background and does not hold the verdict; a BLOCK whose findings are all late without such a receipt
+             fails. Conformity, documentation, interface and any other family never ask for a case, sealed or
+             not, and block as before when they have their ground: an id of the statement lists of stages 1..N
+             as they stood at their STAGE commit (or the list's first commit after it, before the seal); a
+             conformity finding also quotes in "..." words of that statement, which must be in it; the ref
+             interface permits interface findings, never conformity (MODELO_V12 §11.46, §11.49). With no sealed battery every hard-search or limits finding of the verdict
+             asks for the case tool (a WARN).
+             Every receipt gate 3 counts (readiness, case, quick reading) is crossed with the machine lock's log
+             (DF_LOCK_LOG): it counts only when the log holds its take, a START and END of the dflock process it
+             names around it (one take per world for a background case); a receipt without its take does not count
+             (an unreadable log is a WARN). A PASS on a stage that needs an AUDIT (measure or interface) also needs
+             the quick reading's receipt of the READY (<git dir>/df/quick/READY.json, started by the message tool)
+             done, whatever the auditor did: the AUDIT signature is the message tool's (MODELO_V12 §11.34, §11.35).
+             With the run's switch DF_SIMULATOR_USE=off a FACT says the worlds were not applicable (§11.33).
+             Gate 2 fails while a case said block on an earlier product and no later readiness run replayed it
+             (ready replays every open case); gate 5 fails on such a case, on a case still running and on a case
+             cut before its end (not measured) that was not run again: whoever waits for it asks for it again (A9).
+             v12 quality lane (MODELO_V12 R-05, R-13): the cap of 4 counted BLOCKs counts only the BLOCKs up to the
+             first PASS (after it a BLOCK is an objection that withdraws an improvement and spends no round). Gate 5
+             takes a normal close on an improvement the lane accepted (dfimprove gate: ready passed, a gain receipt
+             of that product won over the anchor, no objection in the window). A case that said block after the
+             first PASS has one fix attempt: once a later readiness run replayed it and it still failed, gate 5
+             asks for, and allows, a degraded close at the best revision, with the case as a WARN.
+             v12 lanes at the close (§11.54(b), for every lane): gate 5 waits for the cut of the stage's lane and for
+             its patch integrated in the closed revision or withdrawn by the auditor (git rm, committed): stage 2 its
+             interface lane (dfwalk; the patch audit/stage-2/ui/best.patch), and stage 4's when it opened (R-38;
+             audit/stage-4/ui/best.patch); stages 3 and 4 the quality lane (R-19,
+             R-27: closed by the cycle tool's stagnation, two withdrawals in a row, the 3:4 cut of stage 3 or the
+             closing reserve; every patch of audit/stage-N/patches/ carried by the closed revision with its objection
+             window over, withdrawn (a withdrawal receipt or its file out of HEAD), or measured by the improvement tool and
+             not taken (a done gain receipt, gain or not): only a patch never measured nor withdrawn holds the close). A stage whose quality lane never
+             ran has nothing to wait for. Past Stage ends the clock rules: a FACT, and the close goes on.
+             v12 (R-36, R-29): a finding of the interface (ref interface, or a family naming it and no statement id) stands in a BLOCK
+             only on a tool's detection, quoted in its summary: a DEFECT or MISSING line of the interface tool on REV
+             (or on the product revision of its Ready line), a failing line of the interface step of the readiness
+             receipt, or an interface statement without a state; a finding of maintainability or style only on a
+             line of the readiness receipt's maintainability scan. The rubric, the judge's note and a judgement of
+             style are no ground for a BLOCK (warn: lines); a BLOCK with no finding left fails
+             The class of a finding is the tool's (_dflib.finding_class), from its ref and content (family and
+             summary) against closed lists, never from the word the seat chose: "conformity" (ref a statement id whose
+             text the summary quotes, §11.46), "case" (a hard-search or limits family), then "interface", "upkeep"
+             (maintainability or style) or "other". A word of a list anywhere in the family or the summary, or one
+             of its phrases, puts the finding in that class (interface first: a summary with words of both lists is
+             interface); a family-only word counts only in the family.
+             Interface words: interface ui ux gui usability usable visual visually layout design page pages panel
+             dashboard browser screen screens rubric presentation css html button buttons navigation nav menu font
+             fonts colour colours color colors contrast accessibility a11y responsive cramped cluttered aesthetic
+             aesthetics adoption judge styling typography spacing whitespace polish; phrases: user experience, user
+             interface, front end, front-end, frontend; family only: look looks style styles, when the family has no
+             maintainability or style word below (family "style" alone is upkeep; "styles" or "look" is interface).
+             Maintainability and style words: maintainability maintainable maintenance readability readable
+             unreadable upkeep cleanliness leftover leftovers clarity refactor refactoring idiomatic messy tidy
+             tidiness lint linting smell smells; phrases: code quality, code style, clean code, hard to follow, hard
+             to read, hard to understand, dead code, duplicated code, duplicated block, copy paste, copy-paste,
+             copied code, unused code, unused function, experiment file, module names, variable names, function
+             names; family only: style structure naming dead duplication duplicate duplicated experiment
+             experimental complexity quality.
+  4 correct  facts only: findings of the last BLOCK the plan does not name in "Answers:", verdict pending
+  5 close    "Closed: stage N at rev R" in STATUS.md; stage-N/ outside tests same in HEAD and R; a normal
+             close needs the latest verdict of R (or of the READY carrying it) a PASS that gate 3's verdict part
+             accepts (or a BLOCK that is interface only after two such BLOCKs); a degraded close must name the
+             best revision and come from the 4th counted BLOCK (C8, MODELO_V12 §11.52 b: every BLOCK before the first
+             PASS spends a round; a "counts:" line is ignored) or past Stage ends / Run ends as recorded at the STAGE commit
+             (moved later, never earlier; with no Stage ends at all it fails); every commit since the STAGE commit
+             is by the seat that owns its paths (one made around the commit tool fails the close until that
+             owner commits the path again); the check receipt of R (or of the revision its plan's Ready line names) flags
+             no test of a closed stage (ratchet); when the limits of R rest only on readings taken on a busy
+             machine, no reading was taken since the verdict and Stage ends is DF_LIMIT_QUIET_MIN (10) minutes away
+             or more, it fails once and asks for one quiet reading (otherwise it closes "ok (limit unverified)").
+             v12 (MODELO_V12 R-12, C7): the best revision of a degraded close leaves out every revision whose limit
+             run says over; a closed revision that is over needs the line marked degraded, and when every claiming
+             revision is over the line says "degraded no revision within the limit" (and only then). R-07: with no
+             Closed line, at the cap of counted BLOCKs with no revision that claims the stage, it fails with
+             "REPORT stage N": the lead sends a REPORT naming what blocks. R-14: on a stage with a measure, a close
+             on a revision other than the anchor (the first PASS) needs the full measure of both (dfstage measure):
+             this gate starts the candidate's (detached, class 1; the anchor's is started at the PASS by the message
+             tool, and here only before the closing reserve, DF_CLOSE_RESERVE_MIN 40 min before Stage ends, before
+             Run ends for the last stage); while one runs the close waits; one not measured (cut), or a candidate
+             below the anchor, fails: close at the anchor. When ok, the ratchet
+             seal of stage N starts in the background (dfratchet seal; DF_RATCHET=off: never) and the close
+             receipt of stage N at R is written: the specification tool opens stage N+1 only with it
+
+Box of gate 1: from the STAGE commit, for the minutes of "Define box: stage N, M min" (10 without the
+line). Once it is over, gate 1 passes as "ok (box)" if a non-empty statement list and a plan with a "where:" for
+every id are in HEAD (the box waives other seats' steps, never the builder's own), and lists as
+"FACT assume S-N.k" the open ids without a reading: write each as an "Assumption:" in the plan.
+--wait S   (at most 540; keep S under your shell's own limit, 100 is safe) return when the gate is ok, HEAD changes, the box ends or S seconds pass.
+--record   (gates 1 and 2, only when ok) add the "Defined:" / "Ready:" line to the plan in the
+           working tree; commit the plan afterwards. Gate 2 also needs stage-N/ same in HEAD and REV.
+READY: commit the product (P), run the check tool on P, dfgate 2 N --rev P --record, commit only the
+plan as "READY stage N", then the message tool prints the header.
+Everything is read from HEAD (commit first), plus local receipts keyed by revision under the git dir (df/): check
+receipts from the check tool, close receipts from gate 5. A fresh clone has none: rerun the check tool on the
+revision (and gate 5 on each closed stage) to regenerate them. Clock for tests: DF_NOW (epoch seconds)."""
+import argparse, json, os, re, signal, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+import _dfkit as _KIT; _KIT.guard("dfgate")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+
+class Unevaluable(Exception):
+    """A component of a gate could not be evaluated: STATUS error, exit 3."""
+
+
+class Ctx:
+    """What a gate sees. repo, n, rev (full hash or None), now() (epoch; DF_NOW-based), head."""
+    def __init__(self, repo, n, rev=None):
+        self.repo, self.n, self.rev = repo, n, rev
+        self._base, self._t0 = L.now(), time.monotonic()
+
+    def now(self):
+        return self._base + (time.monotonic() - self._t0)
+
+    @property
+    def head(self):
+        rc, o = L.git_try(self.repo, "rev-parse", "--verify", "-q", "HEAD")
+        if rc or not o.strip():
+            raise Unevaluable("HEAD unreadable")
+        return o.strip()
+
+    def show(self, path, rev="HEAD"):
+        return L.show(self.repo, rev, path)
+
+
+class Result:
+    """Outcome of one evaluation. A gate calls fail()/fact()/next(); box() makes it 'ok (box)'."""
+    def __init__(self):
+        self.failed, self.facts, self.nexts = [], [], []
+        self.by_box = False
+        self.box_expired = None   # True/False for a gate with a box; --wait watches it
+        self.wait_others = False  # box over, yet what fails is another seat's step: --wait still waits for a commit
+        self.own_step = False     # the caller's own step is what fails and it can be done now: --wait returns at once
+        self.data = {}            # what --record needs from the evaluation
+        self.unverified = None    # the revision whose stated limits rest only on readings taken on a busy machine
+        self.receipts = []        # (kind, what is missing) of a verdict's receipts: stated together, with one NEXT
+
+    def fail(self, cond, next=None):
+        self.failed.append(cond)
+        if next:
+            self.nexts.append(next)
+
+    def fact(self, text):
+        self.facts.append(text)
+
+    def next(self, text):
+        self.nexts.append(text)
+
+    def box(self):
+        self.by_box = True
+
+    @property
+    def ok(self):
+        return self.by_box or not self.failed
+
+    @property
+    def status(self):
+        if self.by_box:
+            return "ok (box)"
+        if not self.failed:
+            return "ok (limit unverified)" if self.unverified else "ok"
+        return "fail " + "; ".join(self.failed)
+
+
+def ids_line(ids, limit=12):
+    ids = list(ids)
+    return " ".join(ids[:limit]) + (f" (+{len(ids) - limit} more)" if len(ids) > limit else "")
+
+
+def mins(seconds):
+    return int(round(max(0, seconds))) // 60
+
+
+# ---------------------------------------------------------------- gates
+# A gate is a function gate_K(c: Ctx, r: Result). Hard conditions call r.fail(condition, next);
+# data call r.fact(). Raise Unevaluable(what) when a component cannot be evaluated.
+# Register it in GATES; a gate with --record registers its writer in RECORDERS.
+
+def gate_0(c, r):
+    n = c.n
+    status = c.show("STATUS.md")
+    box = L.define_box(c.repo, n, at=c.now())
+    if status is None:
+        r.fail("no STATUS.md in HEAD", f"the lead commits STATUS.md with the line 'Define box: stage {n}, M min' as 'STAGE stage {n}'")
+    elif not box["declared"]:
+        r.fail(f"STATUS.md has no 'Define box: stage {n}' line",
+               f"copy the 'Define box: stage {n}, M min' line the specification tool prints into STATUS.md and commit it")
+    if box["start"] is None:
+        r.fail(f"no commit 'STAGE stage {n}'", f"commit STATUS.md as the lead with the message 'STAGE stage {n}'")
+        r.fact(f"box {box['minutes']} min, not started")
+    else:
+        r.fact(f"box {box['minutes']} min from {L.iso(box['start'])} (commit {box['stage_rev'][:12]}), "
+               + (f"left {mins(box['left'])} min" if not box["expired"] else "over"))
+    closed = L.closed_stages(c.repo, "HEAD")
+    for k in range(1, n):
+        if k not in closed:
+            r.fail(f"stage {k} is not recorded as closed in STATUS.md", f"close stage {k} first (Closed line, commit, gate 5)")
+            break
+    else:
+        unpassed, notes = L.unclosed_by_gate(c.repo, n, closed)
+        for w in notes:
+            r.fact(f"WARN {w}")
+        if unpassed:
+            k, h = unpassed[0]
+            r.fail(f"the close gate has not passed for stage {k} at rev {h[:12]}",
+                   f"the lead runs dfgate 5 {k} (it leaves the close receipt; a fresh clone needs it run again); if it fails, remove the Closed line, commit and do what it names")
+        else:
+            unfinished = [w for k in range(1, n) for w in L.close_unfinished(c.repo, k, closed.get(k))]
+            if unfinished:   # the stage before is closed «del todo»: closing measure and restore finished (R-31)
+                r.fail(unfinished[0], "wait for the closing measure to end (dfstage measure N shows it) and for the restore of the closed revision; then run this gate again")
+                for w in unfinished[1:3]:
+                    r.fact(w)
+            elif n > 1:
+                r.fact(f"stages 1..{n - 1} closed with gate 5 passed")
+                r.fact("closing measures and restores finished")
+    ends = L.run_ends(c.repo)
+    r.fact(f"run ends {L.iso(ends)}, in {int((ends - c.now()) // 60)} min" if ends else "run ends not recorded")
+    se = L.stage_ends(c.repo, n)
+    if se is not None:
+        left = int((se - c.now()) // 60)
+        r.fact(f"stage ends {L.iso(se)}, " + (f"in {left} min" if left >= 0 else f"over {-left} min ago"))
+
+
+def uncommitted(c, r, n):
+    """A gate reads HEAD: say so when the plan in the working tree is not the one in HEAD."""
+    try:
+        with open(os.path.join(c.repo, L.plan_path(n)), encoding="utf-8") as f:
+            work = f.read()
+    except OSError:
+        return
+    if work != (c.show(L.plan_path(n)) or ""):
+        r.fact(f"{L.plan_path(n)} has changes that are not committed (the gate reads HEAD): commit it first")
+
+
+def gate_1(c, r):
+    n, repo = c.n, c.repo
+    wait = f"dfgate 1 {n} --wait 100"
+    status = c.show("STATUS.md") or ""
+    box = L.define_box(repo, n, at=c.now())
+    r.box_expired = box["expired"]
+    # (a) statement list
+    items, errors = L.read_statements(repo, n)
+    if items is None:
+        r.fail("statement list not in HEAD", f"the verifier commits {L.statements_path(n)}; wait with {wait}")
+        r.fact("statements missing")
+    else:
+        kinds = " ".join(f"{k} {sum(1 for it in items if it['kind'] == k)}" for k in L.STATEMENT_KINDS)
+        if errors:
+            r.fail(f"statement list has {len(errors)} invalid line(s)", f"the verifier fixes the list (dfdefine check {n}); wait with {wait}")
+            r.fact(f"statements invalid: {L.short(errors[0], 110)}")
+        elif not items:  # the header alone is not a definition: nothing would be checked
+            r.fail("statement list has no statements yet", f"the verifier writes the statements and commits the list; wait with {wait}")
+            r.fact("statements empty")
+        else:
+            r.fact(f"statements ok {len(items)} ({kinds}) rev {(L.last_change(repo, L.statements_path(n)) or 'unknown')[:12]}")
+    if items:  # the stated limits are part of the definition
+        try:
+            lim = L.read_limits(repo, n)
+            if lim["errors"]:
+                r.fail(f"{len(lim['errors'])} limit line(s) of the statement lists not understood", f"the verifier fixes them (dfdefine check {n}); wait with {wait}")
+                r.fact(f"limits invalid: {L.short(lim['errors'][0], 110)}")
+            elif not lim["declared"]:
+                car = L.stage_carried(repo, n)
+                if car["ok"]:
+                    r.fact(f"WARN limits not declared: {car['text']}")
+                else:
+                    r.fail("the statement lists declare no limit",
+                           f"the verifier adds the stated limits to {L.statements_path(n)} ({L.LIMIT_FORM}) and commits it; wait with {wait}")
+                    r.fact("limits not declared" + (f"; {car['text']}" if car["text"] else ""))
+                    if car["hint"]:
+                        r.next(car["hint"])
+            else:
+                r.fact("limits " + ("none stated" if lim["none"] else " ".join(f"{k} {sum(1 for x in lim['rows'] if x['kind'] == k)}" for k in ("resource", "time", "bound"))))
+                bad, notes = L.limit_sources([x for x in lim["rows"] if x.get("stage") == n], n)
+                if bad:   # a declared bound comes from the specification's own words
+                    r.fail(f"{len(bad)} declared bound(s) without a source in the specification",
+                           f"the verifier ends each 'limit bound' line of {L.statements_path(n)} with '| source:' and the words of the specification that state the count (dfdefine check {n}); wait with {wait}")
+                    r.fact(f"limits source: {L.short(bad[0], 130)}")
+                for w in notes:
+                    r.fact(f"WARN {L.short(w, 150)}")
+        except Exception as e:  # noqa: BLE001
+            r.fact(f"WARN limits not evaluated ({type(e).__name__})")
+    if items:  # areas and closed sets: stated, never a failure here (the definition tool's check is where they are asked)
+        try:
+            d = L.read_defs(repo, n)
+            loose = [it["id"] for it in items if not it.get("area")]
+            r.fact(f"areas {len(d['areas'])} (stages 1..{n}); closed sets {len(d['closed'])}"
+                   + (f"; WARN {len(loose)} statement(s) of stage {n} under no area (the verifier: dfdefine check {n})" if loose else ""))
+        except Exception as e:  # noqa: BLE001
+            r.fact(f"WARN areas not evaluated ({type(e).__name__})")
+    items = items or []
+    ids = [it["id"] for it in items]
+    # (b) readings of open ids
+    opens = [it["id"] for it in items if it["kind"] == "open"]
+    unread = [i for i in opens if not L.has_reading(status, i)]
+    if unread:
+        r.fail(f"{len(unread)} open id(s) without a reading", f"the lead records a reading that names each id in STATUS.md; wait with {wait}")
+    r.fact(f"readings {len(opens) - len(unread)}/{len(opens)} open ids read" + (f"; unread {ids_line(unread)}" if unread else ""))
+    # (c) plan
+    plan = L.read_plan(repo, n)
+    if plan is None:
+        r.fail("plan not in HEAD", f"dfdefine plan {n}, fill every 'where:', then dfcommit builder -m \"NOTE stage {n} plan\" -- {L.plan_path(n)}")
+        r.fact("plan missing")
+        nowhere = ids
+    else:
+        nowhere = [i for i in ids if not plan["where"].get(i)]
+        if nowhere:
+            r.fail(f"plan lacks 'where:' for {len(nowhere)} id(s)",
+                   f"dfdefine plan {n} (adds the missing ids), fill 'where:' for {ids_line(nowhere, 6)}, commit {L.plan_path(n)}")
+        r.fact(f"plan ok where {len(ids) - len(nowhere)}/{len(ids)}" + (f"; missing {ids_line(nowhere)}" if nowhere else ""))
+        try:  # C2: the plan's Design section is asked for, never a failure: the sealed battery's design category controls
+            if not L.plan_design(plan):
+                r.fact(f"WARN the plan has no written '## Design' section: write the design against the stated limits "
+                       f"(dfdefine plan {n} adds the section); the sealed battery's no-fix-beside-fix category tries it at every READY")
+            else:
+                r.fact(f"design {len(L.plan_design(plan))} line(s)")
+        except Exception as e:  # noqa: BLE001
+            r.fact(f"WARN design not evaluated ({type(e).__name__})")
+    if ids and nowhere:
+        r.own_step = True  # the list is there: the plan is the builder's to finish now, whoever else is still writing
+    uncommitted(c, r, n)
+    # (d) evaluation note
+    ev = c.show(L.evaluation_path(n))
+    ev_rev = L.last_change(repo, L.evaluation_path(n)) if ev is not None else None
+    if ev is None:
+        r.fail("evaluation note not in HEAD", f"the auditor commits {L.evaluation_path(n)}; wait with {wait} (the box bounds this wait)")
+        r.fact("evaluation missing")
+    else:
+        r.fact(f"evaluation ok rev {(ev_rev or 'unknown')[:12]}")
+    # facts
+    if box["start"] is None:
+        r.fact(f"box {box['minutes']} min, no 'STAGE stage {n}' commit: counts as over")
+    elif box["expired"]:
+        r.fact(f"box {box['minutes']} min, over {mins(-box['left'])} min ago")
+    else:
+        r.fact(f"box {box['minutes']} min, left {mins(box['left'])} min")
+    for line in L.last_readings(status):
+        r.fact(f"reading {L.short(line, 120)}")
+    late = []
+    if plan and plan["defined"] and plan["defined"]["stage"] == n:
+        d = plan["defined"]
+        base = L.parse_statements(L.show(repo, d["statements"], L.statements_path(n)) or "", n)[0] if d["statements"] != "none" else []
+        late = [i for i in ids if i not in {b["id"] for b in base}]
+        r.fact(f"defined at {d['at']} ({d['how']})")
+    if late:
+        r.fact(f"late {ids_line(late)}")
+    # box over: the plan alone opens the gate; unread open ids become assumptions
+    # hard cap: three boxes past the STAGE commit with no statements, the gate opens with a loud FACT
+    # rather than holding the builder forever on a silent seat (fail-open against deadlock)
+    hard = box["left"] is not None and box["left"] <= -2 * 60 * box["minutes"]
+    if r.failed and box["expired"] and plan is not None and not ids and not hard:
+        r.wait_others = True  # without statements nothing would be checked: the box does not open the gate
+        r.fact("box over, but the statement list is missing or empty: the box opens nothing without statements")
+        r.next(f"the lead sends a NOTE to the verifier: statement list of stage {n} missing; the gate opens anyway at three boxes")
+    if r.failed and box["expired"] and plan is not None and not ids and hard:
+        r.box()
+        r.nexts = []
+        r.fact("WARN three boxes over and still no statement list: opened so the stage is not held; the verifier's checks must cover the specification")
+    if r.failed and box["expired"] and plan is not None and ids and nowhere:
+        r.fact("box over, but the plan still lacks 'where:' lines: the box waits on other seats, never on the builder's own plan")
+    if r.failed and box["expired"] and plan is not None and ids and not nowhere:
+        r.box()
+        r.nexts = []
+        todo = [i for i in unread if i not in plan["assumptions"]]
+        for i in unread[:6]:
+            r.fact(f"assume {i}")
+        if unread[6:]:
+            r.fact(f"assume {ids_line(unread[6:], 40)}")
+        if todo:
+            r.next(f"write 'Assumption: S-{n}.k | default reading' under '## Assumptions' of the plan for: {ids_line(todo)}")
+        r.fact("passed by box: " + "; ".join(r.failed))
+    r.data = {"how": "box" if r.by_box else "ok",
+              "statements": L.last_change(repo, L.statements_path(n)) if c.show(L.statements_path(n)) is not None else None,
+              "evaluation": ev_rev}
+
+
+def record_1(c, r):
+    """Add 'Defined: stage N at <ISO UTC> ok|box statements <rev|none> evaluation <rev|none>' to the plan."""
+    n, rel = c.n, L.plan_path(c.n)
+    text = c.show(rel, "WORKTREE")
+    if text is None:
+        text = c.show(rel)
+    if text is None:
+        raise Unevaluable(f"{rel} unreadable")
+    commit = f"dfcommit builder -m \"NOTE stage {n} defined\" -- {rel}"
+    if L.plan_defined(text, n):
+        r.fact("record: 'Defined:' line already in the plan")
+        if not L.plan_defined(c.show(rel) or "", n):
+            r.next(f"commit it: {commit}")
+        return
+    line = (f"Defined: stage {n} at {L.iso(c.now())} {r.data['how']} "
+            f"statements {r.data['statements'] or 'none'} evaluation {r.data['evaluation'] or 'none'}")
+    path = os.path.join(c.repo, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(L.plan_append(text, "Gates", line))
+    os.replace(tmp, path)
+    r.fact(f"recorded {L.short(line, 140)}")
+    r.next(f"commit it, then build: {commit}")
+
+
+def _receipt_fact(c, kind, rev):
+    d = L.read_receipt(c.repo, kind, rev)
+    if not d:
+        return "not run"
+    v = str(d.get("result", "unknown"))
+    if kind == "quality" and d.get("mean") is not None:
+        v += f" mean {d.get('mean')}"
+    return L.short(v, 60)
+
+
+def previous_quality(c, rev):
+    """'quality score was S0 at <rev>, now S1' against the last earlier 'Ready:' line of the stage whose revision has
+    a quality receipt (the ratchet between READYs), or None."""
+    def fig(d):
+        if not d:
+            return None
+        v = d.get("score") if d.get("score") is not None else d.get("mean")
+        return f"{v:.4g}" if isinstance(v, (int, float)) else None
+    plan = L.read_plan(c.repo, c.n) or {}
+    for x in reversed([x for x in plan.get("ready", []) if x["stage"] == c.n and x["rev"] != rev]):
+        d0 = L.read_receipt(c.repo, "quality", x["rev"])
+        if fig(d0) is not None:
+            d1 = L.read_receipt(c.repo, "quality", rev)
+            what = "score" if d0.get("score") is not None else "mean"
+            return (f"quality {what} was {fig(d0)} ({d0.get('result')}) at {x['rev'][:12]}, now "
+                    + (f"{fig(d1)} ({d1.get('result')})" if fig(d1) is not None else "not measured")
+                    + f"; compare with dfquality --against {x['rev'][:12]}")
+    return None
+
+
+def gate_2(c, r):
+    n, repo = c.n, c.repo
+    uncommitted(c, r, n)
+    rev = c.rev or c.head
+    status = c.show("STATUS.md") or ""
+    # (a) receipt of the official check for REV
+    d = L.check_receipt(repo, rev, n)
+    claimed = L.receipt_claimed(d) if d else None
+    if d is None:
+        r.fail(f"no check receipt for {rev[:12]}", f"run the check tool on {rev}")
+        r.fact("check not run")
+    elif claimed is None:
+        raise Unevaluable(f"check receipt of {rev[:12]} has no claimed stage")
+    else:
+        if claimed < n:
+            r.fail(f"the check claims stage {claimed}, not {n}", f"fix the product, commit it and run the check tool on the new revision")
+        r.fact(f"check claimed {claimed} state {d.get('state', 'unknown')} rev {rev[:12]} at {d.get('at', 'unknown')}")
+        rat = d.get("ratchet")
+        if isinstance(rat, dict) and rat.get("state") == "flagged":
+            r.fact(f"ratchet {rat.get('flagged')} flagged test(s) of closed stages: a warning now, it blocks the close")
+    # (b) assumptions that already have a reading, (c) open ids with a reading or an assumption
+    plan = L.read_plan(repo, n)
+    assumptions = plan["assumptions"] if plan else {}
+    stale = [i for i in assumptions if L.has_reading(status, i)]
+    if stale:
+        r.fail(f"{len(stale)} assumption(s) already have a reading",
+               f"apply the reading in STATUS.md for {ids_line(stale, 6)}, remove each 'Assumption:' line from the plan and commit")
+        r.fact(f"assumptions with a reading {ids_line(stale)}")
+    items, errors = L.read_statements(repo, n)
+    opens = [it["id"] for it in items or [] if it["kind"] == "open"]
+    bare = [i for i in opens if not L.has_reading(status, i) and i not in assumptions]
+    if bare:
+        r.fail(f"{len(bare)} open id(s) with neither a reading nor an assumption",
+               f"write 'Assumption: S-{n}.k | default reading' in the plan for {ids_line(bare, 6)} and commit it")
+        r.fact(f"open ids uncovered {ids_line(bare)}")
+    if items is None:
+        r.fact("statements missing")
+    else:
+        r.fact(f"open ids {len(opens)}: read {sum(1 for i in opens if L.has_reading(status, i))}, assumed {sum(1 for i in opens if i in assumptions and not L.has_reading(status, i))}"
+               + (f"; list has {len(errors)} invalid line(s)" if errors else ""))
+    # (d) the stated limits: a passing run of the limit tool on REV
+    limit = limit_gate(c, r, rev, "builder")
+    # (e) a case that said block in the background holds this READY until the readiness tool replays it on REV
+    try:
+        for oc in L.open_cases(repo, n):
+            r.fail(f"case {oc.get('id')} said block on product {str(oc.get('tree'))[:12]} ({oc.get('mode')}) and no later readiness run cleared it",
+                   f"fix it, then ready {n} --rev {rev[:12]}: its cases step replays the case's worlds")
+        rd, rstate = L.ready_receipt(repo, n, rev)
+        r.fact(f"readiness {rstate}" + (f" (stopped at {rd.get('stopped')})" if rd and rd.get("stopped") else ""))
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN cases not evaluated ({type(e).__name__})")
+    # facts
+    quality, interface = _receipt_fact(c, "quality", rev), _receipt_fact(c, "ui", rev)
+    r.fact(f"quality {quality}")
+    r.fact(f"interface {interface}")
+    # a stage with an interface: the READY needs the interface tool's pass for this revision
+    note = c.show(L.evaluation_path(n)) or ""
+    asked = (re.search(YESNO % "interface", note, re.M | re.I) or [None, ""])[1].lower() == "yes"
+    if interface.startswith(("defects", "fail", "look")) or (asked and not interface.startswith("pass")):
+        r.fail(f"the interface tool has no RESULT pass for {rev[:12]}" + (" (the evaluation note says interface: yes)" if asked else ""),
+               f"serve {rev[:12]}, run the interface tool with --rev {rev[:12]} on every kind of state at its default widths, and clear "
+               "each DEFECT and MISSING line it prints; fix the product, commit and run again; then answer the look it opens, "
+               "round by round, until RESULT pass")
+    if "not run" in (quality, interface):
+        r.fact(f"a quality or interface run counts for this revision when the tool is given --rev {rev[:12]}")
+    walk_check(c, r, rev, asked)
+    interface_states(c, r, rev)
+    was = previous_quality(c, rev)
+    if was:
+        r.fact(was)
+    tests = plan["selftest"] if plan else []
+    failing = sum(1 for t in tests if t["rc"] != 0)
+    r.fact(f"self test {len(tests)} lines" + (f", {failing} with rc != 0" if failing else ""))
+    if plan is None:
+        r.fact("plan missing")
+    else:
+        nowhere = [it["id"] for it in items or [] if not plan["where"].get(it["id"])]
+        if nowhere:
+            r.fact(f"ids without where {ids_line(nowhere)}")
+    rc, dirty = L.git_try(repo, "status", "--porcelain", "--", f"stage-{n}", f":(exclude)stage-{n}/tests")
+    if rc == 0 and dirty.strip():
+        r.fact(f"uncommitted changes in stage-{n}/: {len(dirty.strip().splitlines())} path(s)")
+    # --record: the READY commit must carry the measured product
+    if getattr(c, "record", False):
+        a, b = L.stage_tree(repo, "HEAD", n), L.stage_tree(repo, rev, n)
+        if a is None or b is None:
+            raise Unevaluable(f"stage-{n} unreadable at HEAD or {rev[:12]}")
+        if a != b:
+            diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+            r.fail(f"stage-{n}/ differs between HEAD and {rev[:12]}",
+                   f"run the check tool on the last product commit and record that revision (dfgate 2 {n} --rev HEAD --record)")
+            r.fact(f"differs {L.short(' '.join(diff[:4]), 120)}")
+    late_readings(c, r, n)
+    for line in L.clock_lines(repo, n, at=c.now()):  # informs, never fails the gate
+        r.fact(line)
+    r.data = {"rev": rev, "claimed": claimed, "quality": quality, "interface": interface, "selftest": len(tests), "limit": limit}
+
+
+def limit_gate(c, r, rev, who, also=None):
+    """The stated limits at a gate: fails without a passing run of the limit tool on rev (or on `also`, the product
+    revision a READY names). A thin run (over the margin, within the limit) passes with a WARN that the Ready line
+    carries. A run that could not be judged on a busy machine is a WARN: the next gate asks again. A failing run
+    passes only under the lead's recorded limit exception (L.limit_excepted), stated as a WARN. For the verifier the
+    run must be its own: the builder's receipt of the same revision does not count. Returns the short text of the
+    plan's Ready line."""
+    n = c.n
+    try:
+        state, text = L.limit_fact(c.repo, n, rev)
+        if state == "missing" and also and also != rev:
+            state, text = L.limit_fact(c.repo, n, also)
+            rev = also if state != "missing" else rev
+        if who == "verifier" and state in ("pass", "thin", "busy") and (L.read_receipt(c.repo, "limit", rev) or {}).get("seat") == "builder":
+            state, text = "missing", "run by the builder only"
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN limit not evaluated ({type(e).__name__})")
+        return "not evaluated"
+    run = f"dflimit {n} --rev {rev[:12]}"
+    if state == "undeclared":
+        car = L.stage_carried(c.repo, n)
+        if car["ok"]:   # a stage opened before the tools asked for declared limits, recorded as such by the lead
+            r.fact(f"WARN limit not declared: {car['text']}; nothing is measured against a stated limit in this stage")
+            r.fact("limit not declared (carried stage)")
+            return "not declared (carried stage)"
+        r.fail("the statement lists declare no limit",
+               f"the verifier adds the stated limits to {L.statements_path(n)} ({L.LIMIT_FORM}) and commits it; then {run}")
+        if car["text"]:
+            r.fact(car["text"])
+        if car["hint"]:
+            r.next(car["hint"])
+    elif state == "missing":
+        mine = " by the verifier (the builder's run does not count for a PASS)" if text.startswith("run by the builder") else ""
+        todo = f"{run} (the stated limits under the declared resources, every declared bound at once; your runs file: dflimit {n} --runs-form)"
+        if who == "verifier":   # one of the verdict's receipts: stated with the others
+            r.fail(f"no limit run for {rev[:12]}" + mine)
+            r.receipts.append(("limit run", f"none for {rev[:12]}" + mine, todo))
+        else:
+            r.fail(f"no limit run for {rev[:12]}", todo)
+    elif state == "fail":
+        ex = L.limit_excepted(c.repo, n, rev)
+        if ex["ok"]:
+            r.fact(f"WARN {ex['text']}: {rev[:12]} goes on with a stated limit failing ({L.short(text, 70)})")
+            r.fact(f"limit {text}")
+            return f"excepted ({L.short(text, 60)})"
+        r.fail(f"the limit run of {rev[:12]} did not pass: {L.short(text, 90)}",
+               ("do what its NEXT lines name, commit the product, then the check tool and " + run.rsplit(" ", 1)[0] + " REV on the new revision") if who == "builder"
+               else f"the verifier judges {rev[:12]} again: a BLOCK with a finding that quotes the limit run, or a PASS only after a passing run")
+        if ex["text"]:
+            r.fact(f"limit exception not accepted: {ex['text']}")
+        if ex["hint"]:
+            r.next(ex["hint"] + ("; send the lead a NOTE with this line when that time comes" if who == "builder" else ""))
+    elif state == "busy":
+        r.unverified = rev
+        r.fact(f"WARN limit unverified for {rev[:12]}: its only reading was taken on a busy machine and judges nothing; {run} again when it is "
+               f"quiet (dflock --wait returns when the lock is free). Until then the {'READY' if who == 'builder' else 'PASS'} says 'limit unverified', "
+               "and the close asks for one quiet reading when there is time")
+    elif state == "thin":
+        r.fact(f"WARN limit thin for {rev[:12]}: a worst time is over the margin and within its limit ({L.short(text, 70)}); "
+               "a slower or busier machine fails it. Not a block: recorded in the Ready line")
+    r.fact(f"limit {text}")
+    return {"pass": "pass", "thin": "thin", "none": "none stated", "busy": "unverified", "nolist": "not declared"}.get(state, state) + (f" ({text})" if state in ("pass", "thin") else "")
+
+
+def late_readings(c, r, n):
+    """Readings recorded in the Readings section of STATUS.md after the commit that put the builder's Defined line of
+    stage n in the plan, whose statement ids no line of the plan (as on disk) names together with the word "reading": a WARN fact, never a failure. A
+    reading that reaches the builder after it started building may need the product changed before the READY."""
+    try:
+        rc, o = L.git_try(c.repo, "log", "--reverse", "--author=" + L.BUILDER, "--format=%H", "-S", f"Defined: stage {n} at",
+                          "HEAD", "--", L.plan_path(n))
+        first = o.split()[0] if rc == 0 and o.split() else None
+        if first is None:
+            return
+        sec = lambda text: [l.strip() for l in (L.readings_section(text or "") or "").splitlines() if l.strip()]
+        before = set(sec(L.show(c.repo, first, "STATUS.md")))
+        # the ids a reading is about: those before its first colon ("- Reading S-2.4 / S-2.5 (stage 2): ..."), not
+        # the ones its text cites
+        ids = [i for l in sec(c.show("STATUS.md")) if l not in before for i in re.findall(r"\bS-\d+\.\d+\b", l.split(":", 1)[0])]
+        plan = c.show(L.plan_path(n), "WORKTREE") or c.show(L.plan_path(n)) or ""
+        said = [l for l in plan.splitlines() if "reading" in l.lower()]  # every id has a where: line; a line that
+        todo = [i for i in dict.fromkeys(ids)                              # also says reading acknowledges it
+                if not any(re.search(r"(?<![\w.\-])" + re.escape(i) + r"(?!\d)", l) for l in said)]
+        if todo:
+            r.fact(f"WARN readings recorded after your Defined line ({first[:12]}): {ids_line(todo, 8)}: apply each "
+                   "before the READY and name it in the plan on a line with the word reading")
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN late readings not evaluated ({type(e).__name__})")
+
+
+def walk_check(c, r, rev, asked):
+    """A READY on a stage with an interface lane (stage 2; stage 4 under R-38): while the lane is open the READY goes
+    without it (the floor, checked by the interface tool). Once the tool cut it (R-22, §11.54(a)) the READY needs no walk
+    and no equality with the best kept walk: the interface step of the readiness run of REV clean (no DEFECT, no
+    MISSING) and no state of the states file gone back (the states of the best kept walk's revision, else of the last
+    READY, are all still there). With no walk at all the READY goes the same way."""
+    n = c.n
+    try:
+        lane = L.ui_lane(c.repo, n, at=c.now())
+        walks = L.walk_ledger(c.repo, n)
+        wd = L.walk_dir(c.repo)
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN user walks not evaluated ({type(e).__name__})")
+        return
+    if not lane["exists"]:
+        if walks:
+            r.fact(f"user walks {len(walks)}: {lane['why']}")
+        return
+    r.fact(f"interface lane {'open' if lane['open'] else 'cut: ' + lane['cut']} ({len(walks)} walks, {lane['drops']} dropped in a row"
+           + (f", its clock {L.iso(lane['cut_at'])}" if lane.get("cut_at") else "") + ")")
+    kept = [w for w in walks if w.get("result") in ("base", "kept")]
+    if not walks:
+        r.fact("user walks none")
+        if wd and os.path.exists(os.path.join(wd, f"unavailable-stage-{n}.json")):
+            r.fact("WARN the user walk tool could not reach its model on this machine: no walk asked")
+    elif kept:
+        best = kept[-1]  # the latest kept walk: each kept walk beat the one kept before it
+        r.fact(f"user walks {len(walks)}, best kept adopt {best['adopt']}/10 done {best['done']} of {best.get('of')} at {best['rev'][:12]}")
+    if lane["open"]:
+        r.fact("the interface lane is open: this READY goes without its walks; the builder brings the best kept walk in one READY at its cut")
+        return
+    if not asked:
+        return
+    try:
+        d, _st = L.ready_receipt(c.repo, n, rev)
+        step = next((s for s in (d or {}).get("steps") or [] if s.get("name") == "interface"), None)
+        ref = L.ui_cut_reference(c.repo, n, rev)
+        lost = L.ui_states_lost(c.repo, ref, rev, n) if ref else []
+        ps = L.ui_patch_state(c.repo, n, rev)
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN the cut lane's READY not evaluated ({type(e).__name__})")
+        return
+    fails = [x for x in (step or {}).get("fails") or [] if x.startswith(("DEFECT", "MISSING"))]
+    if step is None or step.get("result") != "pass" or fails:
+        what = ("no readiness run with its interface step" if step is None else
+                f"{step.get('result')}" + (f": {L.short(' '.join(fails[:3]), 100)}" if fails else f" ({L.short(step.get('detail') or '', 100)})"))
+        r.fail(f"the interface lane is cut and the interface step of ready on {rev[:12]} is not clean: {what}",
+               f"clear each DEFECT and MISSING line of the interface checks, commit and run ready {n} --rev <the new revision>")
+    else:
+        r.fact(f"the interface lane is cut: the interface step of ready on {rev[:12]} is clean (no walk asked, no equality with the best walk)")
+    if lost:
+        r.fail(f"the states file of {rev[:12]} lost state(s) of {ref[:12]}: {L.short(' '.join(lost[:8]), 120)}",
+               f"put each state back in stage-{n}/{L.ui_states_rel()} (a state is never taken away after the lane's cut)")
+    elif ref:
+        r.fact(f"states kept from {ref[:12]}")
+    if ps["state"] == "pending":
+        r.fact(f"the lane's patch: {ps['why']}; the close of stage {n} waits for it integrated or withdrawn")
+
+
+def interface_states(c, r, rev):
+    """R-37: every interface statement of stage 2 (the statements under an area of the interface) has a state of the
+    states file of stage 2 citing it ("sid")."""
+    if c.n < L.UI_STAGE:
+        return
+    try:
+        note = c.show(L.evaluation_path(L.UI_STAGE)) or ""
+        if (re.search(YESNO % "interface", note, re.M | re.I) or [None, ""])[1].lower() != "yes":
+            return   # a stage 2 with no interface (its evaluation note does not say interface: yes) has no states file
+        sids = L.interface_sids(c.repo, "HEAD")
+        if not sids:
+            return
+        doc = L.ui_states_doc(c.repo, rev)
+        if doc is None:
+            r.fail(f"{len(sids)} interface statement(s) of stage {L.UI_STAGE} and no states file stage-{L.UI_STAGE}/{L.ui_states_rel()} in {rev[:12]}",
+                   "the builder writes the interface tool's states file with a state for each interface statement (\"sid\": its id)")
+            return
+        left = L.uncovered_sids(c.repo, doc)
+        if left:
+            r.fail(f"interface statement(s) with no state in stage-{L.UI_STAGE}/{L.ui_states_rel()}: {' '.join(left[:8])}",
+                   "add the state each one names to the states file, with \"sid\": its id, make the page show it and run the interface tool again")
+        else:
+            r.fact(f"interface statements {len(sids)}, each with a state")
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN interface statements not evaluated ({type(e).__name__})")
+
+
+def tool_findings(c, r, rev, p):
+    """R-36 and R-29: a finding of the interface stands in a BLOCK only on a tool's detection (a DEFECT or MISSING line of
+    the interface tool on the revision, a failing line of the interface step of its readiness receipt, or an interface
+    statement without a state); a finding of maintainability or style only on a line of the maintainability scan of
+    its readiness receipt. The others (the auditor's rubric, the judge's note, a judgement of style) are no ground for
+    a BLOCK: they go as warn: lines. Returns the verdict with the findings that stand, or None when none does."""
+    n = c.n
+    try:
+        revs = [rev]
+        ready = [x for x in L.parse_plan(c.show(L.plan_path(n), rev) or "")["ready"] if x["stage"] == n]
+        if ready and ready[-1]["rev"] not in revs:
+            revs.append(ready[-1]["rev"])
+        dets = L.ui_detections(c.repo, n, revs)
+        open_sids = set(L.uncovered_sids(c.repo, L.ui_states_doc(c.repo, rev), "HEAD")) if n >= L.UI_STAGE else set()
+        texts = L.statement_texts(c.repo, n)
+        d, _st = L.ready_receipt(c.repo, n, rev)
+        up = next((s for s in (d or {}).get("steps") or [] if s.get("name") == "upkeep"), {})
+        ups = list((up or {}).get("fails") or [])
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN tool detections not evaluated ({type(e).__name__})")
+        return p
+    keep, out = [], []
+    for f in p["findings"]:
+        if L.interface_finding(f, texts):
+            hit = L.cites_detection(f["summary"], dets) or next((s for s in open_sids if s == f["ref"].strip() or s in f["summary"]), None)
+            if hit:
+                r.fact(f"interface finding {f['id']} stands on a tool's detection: {L.short(hit, 100)}")
+                keep.append(f)
+            else:
+                out.append(f)
+                r.fact(f"WARN interface finding {f['id']} cites no detection of a tool (a DEFECT or MISSING line of the interface tool on "
+                       f"{rev[:12]}, or an interface statement without a state): no ground for a BLOCK, it goes as a warn: line (R-36)")
+        elif L.style_finding(f, texts):
+            hit = L.cites_detection(f["summary"], [f"UPKEEP {x}" for x in ups])
+            if hit:
+                keep.append(f)
+            else:
+                out.append(f)
+                r.fact(f"WARN finding {f['id']} ({f['family']}) is a judgement of maintainability no tool detected: no ground for a BLOCK, "
+                       "it goes as a warn: line (R-29)")
+        else:
+            keep.append(f)
+    if out and not keep:
+        r.fail(f"BLOCK whose findings are all judgement without a tool's detection ({len(out)}: {' '.join(f['id'] for f in out[:6])})",
+               "the rubric, the judge's note and a judgement of style go as warn: lines; a BLOCK of the interface cites a DEFECT or MISSING "
+               "line of the interface tool on the revision (or an interface statement without a state)")
+        return None
+    return dict(p, findings=keep)
+
+
+def record_2(c, r):
+    """Add 'Ready: stage N rev <FULLHASH> check claimed K | quality .. | interface .. | self test n lines' to the plan."""
+    n, rel, d = c.n, L.plan_path(c.n), r.data
+    text = c.show(rel, "WORKTREE")
+    if text is None:
+        text = c.show(rel)
+    if text is None:
+        raise Unevaluable(f"{rel} unreadable")
+    commit = f"dfcommit builder -m \"READY stage {n}\" -- {rel}"
+    try:  # after a BLOCK the plan names the findings this READY answers
+        last = L.verdicts(c.repo, n)[:1]
+        if last and last[0]["result"] == "BLOCK":
+            ids = [f["id"] for f in last[0]["findings"]]
+            todo = [i for i in ids if i not in L.parse_plan(text)["answers"]]
+            if todo:
+                r.next(f"first add 'Answers: {' '.join(todo[:8])}' under '## Gates' of the plan (the findings of the last BLOCK this READY answers)")
+    except Exception:
+        pass
+    mine = [x for x in L.parse_plan(text)["ready"] if x["stage"] == n]
+    if mine and mine[-1]["rev"] == d["rev"]:  # the last Ready line is the one the READY names
+        r.fact("record: 'Ready:' line for this revision already in the plan")
+        if not re.search(rf"^Ready: stage {n} rev {d['rev']}\b", c.show(rel) or "", re.M):
+            r.next(f"commit it: {commit}")
+        return
+    line = (f"Ready: stage {n} rev {d['rev']} check claimed {d['claimed']} | quality {d['quality']} | "
+            f"interface {d['interface']} | limit {d.get('limit', 'not evaluated')} | self test {d['selftest']} lines")
+    path = os.path.join(c.repo, rel)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(L.plan_append(text, "Gates", line))
+    os.replace(tmp, path)
+    r.fact(f"recorded {L.short(line, 160)}")
+    r.next(f"commit only the plan: {commit}")
+    r.next(f"then print the header with dfmsg READY {n}")
+
+
+def gate_3(c, r):
+    n, repo = c.n, c.repo
+    judge_verdict(c, r, c.rev or L.ready_rev(repo, n))
+    rc, o = L.git_try(repo, "status", "--porcelain", "--", f"stage-{n}/tests")
+    if rc:
+        raise Unevaluable("git status failed")
+    if o.strip():
+        left = [l[3:] for l in o.splitlines() if l.strip()]
+        r.fail(f"{len(left)} uncommitted path(s) in stage-{n}/tests", f"the verifier commits stage-{n}/tests (tests are committed as they are written)")
+        r.fact(f"uncommitted tests {L.short(' '.join(left[:4]), 120)}")
+    else:
+        r.fact("tests committed")
+
+
+def judge_verdict(c, r, rev):
+    """The verdict part of gate 3 for rev (a READY commit): what gate 5 also asks of the closed revision."""
+    n, repo = c.n, c.repo
+    why = L.not_a_ready(repo, n, rev) if c.rev else None
+    if rev is None:
+        r.fail(f"no READY commit for stage {n}", "judge a revision the builder sent as READY, or pass --rev")
+        return None
+    if why:
+        r.fail(why[0], why[1])
+        return None
+    vs = [v for v in L.verdicts(repo, n) if v["rev"] == rev]
+    v = vs[0] if vs else None
+    body = c.show(v["file"]) if v else None
+    if v is None or body is None:
+        r.fail(f"no verdict file for {rev[:12]} in HEAD",
+               f"the verifier commits its verdict file as 'VERDICT stage {n} rev {rev} PASS|BLOCK'")
+        r.fact(f"verdict missing for {rev[:12]}")
+        return None
+    p = L.parse_verdict(body)
+    lacks = [name for name, val in (("claimed stage:", p["claimed"]), ("audit:", p["audit"])) if val is None]
+    if lacks:
+        r.fail(f"verdict file lacks {' and '.join(repr(x) for x in lacks)}",
+               f"add the line(s) to {v['file']} ('claimed stage: K', 'audit: <rev of the AUDIT taken in>|none') and commit it with the same VERDICT subject")
+    if v["result"] == "PASS" and p["claimed"] is not None and p["claimed"] < n:
+        r.fail(f"PASS whose claimed stage {p['claimed']} is below {n}",
+               f"a PASS needs the check tool's claimed stage line at {n} or more: the verifier judges {rev[:12]} again (a BLOCK)")
+    named = (p["audit"] or "").strip().lower()
+    if v["result"] == "PASS" and named and named != "none":  # 'audit:' must name an AUDIT of this READY by the auditor
+        rc_a, o_a = L.git_try(repo, "log", "--author=<auditor@factory.local>", f"--grep=^AUDIT stage {n} rev {rev}",
+                              "--format=%H", f"{v['commit']}")
+        if rc_a:
+            raise Unevaluable("auditor commits unreadable")
+        if not o_a.strip():
+            r.fact(f"audit '{L.short(named, 20)}' names no AUDIT of {rev[:12]} by the auditor before the verdict: read as none")
+            named = "none"
+    if v["result"] == "PASS" and named == "none":
+        pass_without_audit(c, r, rev, v)
+    if v["result"] == "PASS":
+        rc, o = L.git_try(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", f"stage-{n}/tests")
+        if rc == 0 and not o.strip():  # a PASS rests on the verifier's own tests, not on the supplied check alone
+            r.fail(f"PASS with no test of the verifier in stage-{n}/tests",
+                   f"the verifier commits its own tests of stage {n}, derived from the specification, and judges again")
+        pass_check_receipt(c, r, rev)
+        try:  # the verifier's own limit run of the READY, or of the product revision its Ready line names
+            ready = [x for x in L.parse_plan(c.show(L.plan_path(n), rev) or "")["ready"] if x["stage"] == n]
+        except Exception:  # noqa: BLE001
+            ready = []
+        limit_gate(c, r, rev, "verifier", ready[-1]["rev"] if ready else None)
+        verify_receipts(c, r, rev)
+        quick_gate(c, r, rev)
+        quality_unanswered(c, r, rev, body)
+        audit_regression(c, r, rev, v)
+    # the verdict's table: one line per area and per closed set of stages 1..N (the definition tool prints the form)
+    missing, warns, tfacts = L.table_facts(repo, n, body)
+    if missing and v["result"] == "PASS":
+        r.fail(f"PASS whose verdict lacks {len(missing)} line(s) of its table: {L.short('; '.join(missing[:3]), 120)}")
+        r.receipts.append(("verdict table", "; ".join(missing),
+                           f"dfdefine table {n} prints the lines (one per area and per closed set of stages 1..{n}); add them to {v['file']} from your own "
+                           f"checks; an area with no check or a value outside a closed set is a BLOCK with a finding"))
+    elif missing:
+        r.fact(f"WARN verdict table: {L.short('; '.join(missing[:3]), 150)} (dfdefine table {n} prints the lines)")
+    for w in warns[:6]:
+        r.fact(f"WARN {L.short(w, 230)}")
+    for f in tfacts:
+        r.fact(f)
+    # the cross pass: every closed set seen on the revision, every earlier area against every new element
+    cmissing, cwarns, cfacts = L.cross_facts(repo, n, rev, v["result"])
+    if cmissing:
+        r.fail(f"{v['result']} without its cross pass: {len(cmissing)} missing: {L.short('; '.join(cmissing[:3]), 170)}")
+        kinds = (("closed set", "sets seen", f"dfdefine seen {n} SET --with NEW,... -- CMD for each"),
+                 ("area", "cross lines", f"complete {L.cross_path(n)} and write the tests it names (dfdefine cross {n} orders what is left, the likeliest to break first)"),
+                 ("changed file", "change lines", f"read each difference whole and complete its change line in {L.cross_path(n)}"),
+                 ("the statement list", "new elements", f"the list of stage {n} needs its 'new' lines (dfdefine check {n} names the form)"),
+                 ("", "open meetings", f"test the likeliest to break first (dfdefine cross {n} orders them) until the open ones fit"))
+        left = list(cmissing)
+        for prefix, kind, todo in kinds:
+            mine = [x for x in left if x.startswith(prefix)]
+            left = [x for x in left if x not in mine]
+            if mine:
+                r.receipts.append((kind, "; ".join(mine), todo))
+    for w in cwarns[:6]:
+        r.fact(f"WARN {L.short(w, 230)}")
+    for f in cfacts:
+        r.fact(f)
+    if v["result"] == "BLOCK":
+        kept = tool_findings(c, r, rev, p)
+        if kept is not None:
+            late_cases(c, r, rev, kept)
+    receipts_message(c, r, v, body)
+    if v["result"] == "BLOCK" and named == "none":
+        block_before_wait(c, r, rev, v)
+    r.fact(f"verdict {v['result']} rev {rev[:12]} file {v['file']} commit {v['commit'][:12]}")
+    r.fact(f"claimed stage {p['claimed'] if p['claimed'] is not None else 'missing'}; audit {p['audit'] or 'missing'}")
+    r.fact(f"counts {p['counts'] or 'not stated'}; findings {p['finding_lines']}"
+           + (f" ({p['finding_lines'] - len(p['findings'])} not well formed)" if p['finding_lines'] != len(p['findings']) else ""))
+    return v
+
+
+def verify_receipts(c, r, rev):
+    """A PASS needs, for the product of the READY, the readiness tool's receipt (finished and passing: a receipt
+    without done is not measured) and the verifier's own conformity run; its own limit run is limit_gate's."""
+    n = c.n
+    d, state = L.ready_receipt(c.repo, n, rev)
+    tree = L.product_tree(c.repo, rev, n) or "?"
+    if state == "pass":
+        took, why = L.receipt_take(d)
+        if took == "no":   # a receipt the lock log has no take for does not count (§11.35)
+            state = "no take"
+            r.fail(f"PASS on a readiness receipt with no take of the machine lock for product {tree[:12]}: {why}")
+            r.receipts.append(("readiness", f"no take in the lock log for {rev[:12]}",
+                               f"ready {n} --rev {rev[:12]} (the tool runs it under the lock and its receipt names the take)"))
+        else:
+            r.fact(f"readiness receipt pass for product {tree[:12]} (by {d.get('seat') or 'a seat'}, {d.get('duration_s')} s)"
+                   + (f"; WARN {why}" if took == "unread" else ""))
+        if (d or {}).get("simulator") == "off" or L.simulator_off():
+            r.fact("simulator off (DF_SIMULATOR_USE=off): the worlds were not applicable, by configuration; the readiness "
+                   "run decided with its other steps")
+    elif state == "error":   # the tool could not evaluate: a WARN, never a refusal
+        r.fact(f"WARN readiness not evaluated for product {tree[:12]} (fault of the readiness tool: {L.short(d.get('why'), 100)})")
+    else:
+        what = {"fail": f"it failed at {(d or {}).get('stopped')}", "running": "it is still running",
+                "not measured": "not measured (none, or cut before its end)" if not (d or {}).get("unmeasured")
+                else "not measured: " + L.short("; ".join(d["unmeasured"][:2]), 100),
+                "stale seal": f"made under another seal ({str((d or {}).get('seal') or 'none')[:12]}), not the current one"}.get(state, state)
+        r.fail(f"PASS without a passing readiness receipt for product {tree[:12]}: {what}")
+        r.receipts.append(("readiness", f"{what} for {rev[:12]}",
+                           f"ready {n} --rev {rev[:12]} (as the verifier it reuses the tool's receipt of this product and runs your limit and conformity runs)"))
+    d, state = L.conformity_receipt(c.repo, n, rev)
+    if state == "pass":
+        r.fact(f"conformity run pass for product {tree[:12]}")
+    elif state == "fail" and (d or {}).get("result") == "error":   # the machine's fault: a WARN, never a refusal (D15)
+        r.fact(f"WARN conformity run not evaluated for product {tree[:12]}: {L.short('; '.join(d.get('fails') or []), 100)}")
+    else:
+        what = {"fail": "it failed", "running": "it is still running"}.get(state, "not measured (none, or cut before its end)")
+        r.fail(f"PASS without the verifier's own conformity run of product {tree[:12]}: {what}")
+        r.receipts.append(("conformity", f"{what} for {rev[:12]}", f"ready {n} --rev {rev[:12]} as the verifier (its conformity run)"))
+
+
+def quick_gate(c, r, rev):
+    """A PASS on a stage that needs an AUDIT needs the quick reading's receipt of the READY done, with its take in the
+    lock log: the PASS does not wait for the auditor to be free (MODELO_V12 §11.34, R-33)."""
+    try:
+        why = audit_needed(c, rev)
+        if not why:
+            return
+        d, state = L.quick_receipt(c.repo, rev)
+        took, tw = L.receipt_take(d) if state == "done" else (None, "")
+    except Unevaluable:
+        raise
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN quick reading not evaluated ({type(e).__name__})")
+        return
+    if state != "done":
+        what = "it is still running" if state == "running" else "none, or cut before its end (not measured)"
+        r.fail(f"PASS without the quick reading's receipt of the READY {rev[:12]} done: {what}")
+        r.receipts.append(("quick reading", f"{what} for {rev[:12]}",
+                           f"dfmsg READY {c.n} starts it (class 0, detached); wait for it (its receipt says done), then judge"))
+    elif took == "no":
+        r.fail(f"PASS on a quick reading receipt of {rev[:12]} with no take of the machine lock: {tw}")
+        r.receipts.append(("quick reading", f"no take in the lock log for {rev[:12]}", f"dfmsg READY {c.n} starts it again"))
+    else:
+        r.fact(f"quick reading of {rev[:12]} done: {L.short(d.get('status') or d.get('why') or d.get('result'), 120)}"
+               + (f"; WARN {tw}" if took == "unread" else ""))
+
+
+def late_cases(c, r, rev, p):
+    """A BLOCK stands on its findings that are not late (named by the seal; of a family the case tool does not judge
+    that cites an id of the statement list, or the interface) and
+    on late findings whose case receipt, of the same product as the judged READY and finished, says block. A late
+    finding whose case says warning is no ground for a BLOCK (it goes into a PASS as a warn: line); a late finding
+    without a case receipt asks for one, unless this product's one case in the verdict already ran (then it runs in
+    the background and does not hold the verdict)."""
+    n = c.n
+    try:
+        seal = L.seal_commit(c.repo, n)
+        ids = L.statement_texts(c.repo, n)   # frozen at the STAGE commit, before the seal (MODELO_V12 §11.46, §11.49)
+        fams = L.battery_families(c.repo, n)   # the family is the tool's: a battery test keeps its category
+        loose = L.exempt_unchecked(c.repo, n, p["findings"], ids, fams)
+        late = L.late_findings(c.repo, n, p["findings"], seal, ids, fams)
+        tree = L.product_tree(c.repo, rev, n)
+        cases = [x for x in L.case_receipts(c.repo, n) if str(x.get("seat") or "verifier") == "verifier"]   # the verifier's only
+        takes = L.lock_log_takes()
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN late findings not evaluated ({type(e).__name__})")
+        return
+    for f in loose[:6]:
+        r.fact(f"WARN finding {f['id']} ({f['family']}) {f['why']} of stages 1..{n} as at their STAGE commits: "
+               f"its exemption from the case tool is not checked, so it is late (a case that says block, or no ground for a BLOCK)")
+    if not late:
+        return
+    if seal is None:
+        r.fact("WARN no sealed battery: every hard-search or limits finding of this verdict asks for the case tool")
+    stand = len(p["findings"]) - len(late)
+    judged = next((x for x in cases if x.get("tree") == tree and x.get("mode") == "judgement"), None)
+    asks = []
+    for f in late:
+        mine = [x for x in cases if x.get("id") == f["id"]]
+        same = next((x for x in mine if x.get("tree") == tree), None)
+        if same is not None and same["run"] == "done":   # a receipt without its take in the lock log does not count (§11.35)
+            took, tw = L.receipt_take(same, takes)
+            if took == "no":
+                r.fact(f"case receipt of {f['id']} has no take of the machine lock ({tw}): it does not count")
+                same = None
+            elif took == "unread":
+                r.fact(f"WARN {tw}: the take of case {f['id']} is not checked")
+        if same is None and mine:
+            r.fact(f"case receipt of {f['id']} is of another product ({str(mine[0].get('tree'))[:12]}): it does not count for {rev[:12]}")
+        if same is not None and same["run"] == "done" and same.get("result") == "block":
+            stand += 1
+            r.fact(f"late finding {f['id']}: case says block ({same.get('mode')}, {same.get('duration_s')} s)")
+        elif same is not None and same["run"] == "done" and same.get("result") == "warning":
+            r.fact(f"late finding {f['id']}: case says warning: not a ground for a BLOCK (it goes into a PASS as a warn: line)")
+        elif same is not None and same["run"] == "running":
+            r.fact(f"late finding {f['id']}: its case is still running ({same.get('mode')})"
+                   + ("; it does not hold the verdict" if same.get("mode") == "background" else ""))
+        elif judged is not None and judged.get("id") != f["id"]:
+            r.fact(f"late finding {f['id']}: this READY's one case in the verdict was {judged.get('id')}; it runs in the background "
+                   f"(case {n} --id {f['id']} --rev {rev[:12]} --background) and does not hold the verdict")
+        else:
+            asks.append(f["id"])
+    if asks:
+        r.fact(f"late finding(s) without a case receipt of this product: {' '.join(asks[:6])}")
+    if stand == 0:
+        r.fail(f"BLOCK whose findings are all late without a case that says block ({len(late)} late)")
+        if asks:
+            r.receipts.append(("case", f"late finding(s) {' '.join(asks[:6])} without a case receipt of {rev[:12]}",
+                               f"case {n} --id {asks[0]} --rev {rev[:12]} (one case per READY in the verdict; the others in the background)"))
+        else:
+            r.next("a finding whose case says warning goes into a PASS as a warn: line; judge again")
+
+
+WITHOUT = re.compile(r"^[\s>*\-]*without receipts:\s*(\S.*?)\s*$", re.M | re.I)
+
+
+def receipts_message(c, r, v, body):
+    """Every receipt the verdict lacks, in one place: one FACT line per kind with all of it, and one NEXT that names
+    the steps in order. A BLOCK that cannot have them (the product does not start, so nothing can be seen on it)
+    says so in its verdict file with a line 'without receipts: WHY': the gate still fails, the fact is stated, and
+    the message tool lets the BLOCK out marked 'sent without receipts'."""
+    n = c.n
+    if not r.receipts:
+        return
+    r.fact(f"receipts missing for the {v['result']} of {v['rev'][:12]}: " + ", ".join(k for k, _t, _d in r.receipts))
+    for kind, text, _todo in r.receipts:
+        r.fact(f"receipt {kind}: {L.short(text, 900)}")
+    steps = "; ".join(f"({i}) {todo}" for i, (_k, _t, todo) in enumerate(r.receipts, 1))
+    r.next(f"the receipts of this verdict, in order: {steps}; then commit verification/stage-{n}/ (the verdict file and what the steps wrote) with the same VERDICT "
+           f"subject and run this gate again. A verdict lists every finding at once, so a BLOCK needs them too: the sets seen, the new elements "
+           f"placed, one tested meeting per area and the changed files read")
+    m = WITHOUT.search(body or "")
+    if v["result"] == "BLOCK":
+        if m and len(m.group(1).split()) >= 3:
+            r.fact(f"WARN BLOCK without receipts, as its file says: {L.short(m.group(1), 120)}: the message tool marks it 'sent without receipts'")
+        else:
+            r.next(f"only when a receipt cannot be had (the product does not start, a state cannot be reached): add the line 'without receipts: WHY' "
+                   f"to {v['file']} with the findings you have; the message tool then lets the BLOCK out marked, and the lead decides")
+
+
+def pass_check_receipt(c, r, rev):
+    """A PASS needs a check receipt of rev, or of the product revision its plan's Ready line names, that claims stage N
+    or more: no READY passes gate 2 without one, so its absence is a fact about the run, not a fault of the tool."""
+    n = c.n
+    d = ratchet_receipt(c, rev, n)
+    ready = [x for x in L.parse_plan(c.show(L.plan_path(n), rev) or "")["ready"] if x["stage"] == n]
+    p = ready[-1]["rev"] if ready else rev
+    if d is None:
+        r.fail(f"PASS with no check receipt for {rev[:12]}" + (f" or its measured rev {p[:12]}" if p != rev else ""),
+               f"run the check tool on {p} (receipts live under the git dir: a fresh clone has none, the same run regenerates it); "
+               f"without a passing check the READY should not exist")
+        return
+    k = L.receipt_claimed(d)
+    if k is None:
+        r.fact(f"WARN check receipt of {p[:12]} has no claimed stage: not compared")
+    elif k < n:
+        r.fail(f"PASS while the check receipt of {p[:12]} claims stage {k}, not {n}",
+               f"the verifier judges {rev[:12]} again (a BLOCK); the builder fixes the product and sends a new READY")
+    else:
+        r.fact(f"check receipt claims {k}")
+
+
+QUALITY_ANSWER = re.compile(r"^.*\bquality\b.*\b(accept|reject|baseline|reading)", re.M | re.I)
+
+
+def quality_unanswered(c, r, rev, body):
+    """A PASS over a NOT ACCEPTABLE quality receipt (of the READY or of the product revision its Ready line names)
+    that the verdict does not answer: a WARN fact, never a refusal. The receipt is local evidence outside git, the
+    Verifier may reject an AUDIT finding with a reason and the baseline may differ from the default, so the tool
+    cannot tell a wrong PASS from a justified one; it makes the gap loud instead."""
+    try:
+        revs = [rev]
+        plan = L.read_plan(c.repo, c.n, rev) or {}
+        lines = [x for x in plan.get("ready", []) if x["stage"] == c.n]
+        if lines and lines[-1]["rev"] not in revs:
+            revs.append(lines[-1]["rev"])
+        for x in revs:
+            d = L.read_receipt(c.repo, "quality", x)
+            if d and str(d.get("result", "")).strip().upper() == "NOT ACCEPTABLE" and not QUALITY_ANSWER.search(body or ""):
+                r.fact(f"WARN PASS over a NOT ACCEPTABLE quality run of {x[:12]} that the verdict does not answer: "
+                       "the verdict needs a quality line that accepts or rejects that run with its reason")
+                return
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN quality receipt not read ({type(e).__name__})")
+
+
+def audit_regression(c, r, rev, v):
+    """A PASS fails when the latest AUDIT of rev committed before the verdict quotes a NOT ACCEPTABLE quality run
+    (a quality regression against the last ACCEPTABLE revision, or a miss of the rule), unless a line of the
+    Readings section of STATUS.md names rev and its quality: the Verifier alone does not overrule the measure."""
+    h, q = L.audit_quality(c.repo, c.n, rev, v["commit"])
+    if q != "NOT ACCEPTABLE":
+        if h:
+            r.fact(f"AUDIT {h[:12]} quality {q or 'not quoted'}")
+        return
+    line = L.reading_accepts(c.show("STATUS.md") or "", rev)
+    if line:
+        r.fact(f"AUDIT {h[:12]} quality NOT ACCEPTABLE, accepted by the reading: {L.short(line, 100)}")
+        r.fact("WARN the reading accepts the PASS, not the loss: the revision to beat stays the last ACCEPTABLE one (quality tool, --against)")
+        return
+    r.fail(f"PASS over the AUDIT {h[:12]} of {rev[:12]} whose quality run is NOT ACCEPTABLE",
+           f"the verifier judges {rev[:12]} again: a BLOCK with a quality finding, or a PASS only once the lead records a "
+           f"reading in STATUS.md that names {rev[:12]} and accepts its quality; such a reading accepts the PASS, not the loss: "
+           f"the lead first asks the auditor whether the cases that got worse are real, and real ones stay first in the improvement "
+           f"queue with the last ACCEPTABLE revision as the one to beat")
+
+
+def block_before_wait(c, r, rev, v):
+    """A BLOCK with audit: none committed before the audit wait ended and before any AUDIT of rev: a WARN fact, never
+    a failure (the AUDIT's findings reach the next round late)."""
+    try:
+        if not audit_needed(c, rev):
+            return
+        rc, o = L.git_try(c.repo, "log", "-1", "--format=%ct", rev)
+        waited = ((v.get("at") or int(c.now())) - int(o.strip())) / 60
+        wait, why = L.audit_wait(c.repo, rev)
+        h, _q = L.audit_quality(c.repo, c.n, rev, v["commit"])
+        if waited < wait and not h:
+            r.fact(f"WARN BLOCK {int(waited)} min after the READY, before the audit wait of {wait} min ({why}) and with no "
+                   f"AUDIT of it: its findings reach the builder one round late")
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN audit wait not evaluated ({type(e).__name__})")
+
+
+YESNO = r"^[\s>*\-]*%s:\s*(yes|no)\b"
+
+
+def audit_needed(c, rev):
+    """Why the stage needs an AUDIT before a PASS, or None. The evaluation note says it with the lines
+    'measure: yes|no' and 'interface: yes|no'; a line it does not have is inferred from the plan's Ready line of
+    that READY, where a quality or interface run was recorded. Without the note (the define box can pass without
+    it) nobody said the stage needs none: an AUDIT is required, with the same 30-minute wait."""
+    n = c.n
+    note = c.show(L.evaluation_path(n))
+    if note is None:
+        return f"no evaluation note ({L.evaluation_path(n)}) in HEAD: audit required"
+    said = {k: (re.search(YESNO % k, note, re.M | re.I) or [None, None])[1] for k in ("measure", "interface")}
+    why = [f"the evaluation note says {k}: yes" for k, v in said.items() if (v or "").lower() == "yes"]
+    if why or all((v or "").lower() == "no" for v in said.values()):
+        return "; ".join(why) or None
+    plan = L.read_plan(c.repo, n, rev) or {}
+    lines = [x for x in plan.get("ready", []) if x["stage"] == n]
+    rest = lines[-1]["rest"] if lines else ""
+    for k, word in (("measure", "quality"), ("interface", "interface")):
+        m = re.search(rf"\|\s*{word} (.*?)(?:\||$)", rest)
+        if said[k] is None and m and not m.group(1).strip().startswith("not run"):
+            why.append(f"the READY records {'an' if word[0] in 'aeiou' else 'a'} {word} run ({L.short(m.group(1).strip(), 40)})")
+    return "; ".join(why) or None
+
+
+def pass_without_audit(c, r, rev, v):
+    """A PASS with 'audit: none' on a stage with a measure or an interface fails, unless the auditor was silent: the
+    verdict was committed the audit wait (_dflib.audit_wait) or more after the READY commit and no AUDIT of that READY was
+    committed before it. Progress commits of the auditor do not count: only the AUDIT of that revision (the same
+    rule as the Verifier's mandate)."""
+    why = audit_needed(c, rev)
+    if not why:
+        return
+    rc, o = L.git_try(c.repo, "log", "-1", "--format=%ct", rev)
+    try:
+        ready_t = int(o.strip())
+    except ValueError:
+        raise Unevaluable(f"time of the READY commit {rev[:12]} unreadable")
+    rc2, audits = L.git_try(c.repo, "log", "--author=<auditor@factory.local>", f"--grep=^AUDIT stage {c.n} rev {rev}",
+                            "--format=%ct", f"{rev}..HEAD")
+    if rc2:
+        raise Unevaluable("auditor commits unreadable")
+    verdict_t = v.get("at") or int(c.now())
+    before = [t for t in (int(x) for x in audits.split() if x.isdigit()) if t <= verdict_t]
+    waited = (verdict_t - ready_t) / 60
+    wait, how = L.audit_wait(c.repo, rev)
+    if waited >= wait and not before:
+        r.fact(f"auditor silent: no AUDIT of the READY in the {int(waited)} min before the verdict (audit wait {wait} min: {how}): "
+                f"PASS without audit declared ({why})")
+        return
+    r.fail("PASS without an AUDIT on a stage with a measure or an interface",
+           f"dfwatch --audit {c.n}; judge with it, then commit the verdict again naming the AUDIT in 'audit:'"
+           + ("" if before else f" (with none by {wait} min after the READY, commit the verdict again then)"))
+    r.fact(f"audit needed: {why}; verdict {int(waited)} min after the READY, AUDIT of the READY before the verdict: {len(before)}; "
+           f"audit wait {wait} min ({how})")
+
+
+def gate_4(c, r):
+    n, repo = c.n, c.repo
+    uncommitted(c, r, n)
+    vs = L.verdicts(repo, n)
+    plan = L.read_plan(repo, n)
+    last = vs[0] if vs else None
+    if last is None:
+        r.fact("no verdict for this stage yet")
+    elif last["result"] != "BLOCK":
+        r.fact(f"last verdict PASS rev {last['rev'][:12]}: nothing to answer")
+    else:
+        ids = [f["id"] for f in last["findings"]]
+        answered = set(plan["answers"]) if plan else set()
+        todo = [i for i in ids if i not in answered]
+        r.fact(f"last BLOCK rev {last['rev'][:12]} counts {last['counts'] or 'not stated'} findings {last['finding_lines']}"
+               + (f": {ids_line(ids)}" if ids else ""))
+        if todo:
+            r.fact(f"unanswered {ids_line(todo)}")
+            r.next(f"name them in the plan: 'Answers: {' '.join(todo[:8])}' under '## Gates'")
+        elif ids:
+            r.fact("answers cover the last BLOCK")
+    r.fact(f"blocks counted {L.counted_blocks(repo, n, vs=vs)}/{L.MAX_BLOCKS}")
+    ready = c.rev or L.ready_rev(repo, n)
+    if ready is None:
+        r.fact("no READY for this stage yet")
+    elif not any(v["rev"] == ready for v in vs):
+        rc, o = L.git_try(repo, "log", "--author=" + L.BUILDER, "--format=%H", f"{ready}..HEAD", "--",
+                          f"stage-{n}", f":(exclude)stage-{n}/tests")
+        later = len(o.split()) if rc == 0 else 0
+        if later:
+            r.fact(f"verdict pending for {ready}: {later} builder commit(s) in stage-{n}/ after it")
+            r.next(f"no commits in stage-{n}/ until the verdict for {ready[:12]} exists")
+        else:
+            r.fact(f"ready {ready[:12]} awaits its verdict")
+
+
+def gate_5(c, r):
+    n, repo = c.n, c.repo
+    status = c.show("STATUS.md") or ""
+    closed = [(m.group(2), bool(m.group(3)), m.group(0).strip()) for m in L.CLOSED.finditer(status) if int(m.group(1)) == n]
+    if not closed:
+        if not cap_report(c, r):
+            r.fail(f"STATUS.md has no 'Closed: stage {n} at rev R' line",
+                   f"the lead writes 'Closed: stage {n} at rev <full hash>' in STATUS.md and commits it")
+        return
+    rev, degraded, line = closed[-1]
+    marked = L.CLOSE_MARK in line
+    a, b = L.stage_tree(repo, "HEAD", n), L.stage_tree(repo, rev, n)
+    if b is None or a is None:
+        raise Unevaluable(f"stage-{n} unreadable at HEAD or {rev[:12]}")
+    restore = f"the lead removes the Closed line and asks the builder to restore (dfstage restore {n} {rev})"
+    if a != b:
+        diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+        r.fail(f"stage-{n}/ in HEAD differs from the closed rev {rev[:12]}", restore)
+        r.fact(f"differs {L.short(' '.join(diff[:4]), 120)}")
+    else:
+        r.fact(f"stage-{n}/ same as {rev[:12]}")
+    sc = L.stage_commit(repo, n)
+    if sc is not None:  # every commit of the stage went through the commit tool's ownership table
+        try:
+            bad = L.foreign_commits(repo, sc[0])
+        except RuntimeError as e:
+            raise Unevaluable(str(e))
+        owned = [b for b in bad if b[3]]
+        for h, ae, path, _o in [b for b in bad if not b[3]][:3]:
+            r.fact(f"WARN {path} changed in {h[:12]} by {ae or 'unknown'}: a path no seat owns")
+        if owned:
+            h, ae, path, owner = owned[0]
+            r.fail(f"{len(owned)} change(s) of stage {n} made around the commit tool, first {path} in {h[:12]} by {ae or 'unknown'}",
+                   f"the lead removes the Closed line and sends the {owner} a NOTE: it checks {path}, restores what it "
+                   f"accepts or reverts it, and commits it with the commit tool")
+        elif not bad:
+            r.fact(f"ownership: every commit since STAGE stage {n} by the seat that owns its paths")
+    vs = L.verdicts(repo, n)
+    judged = rev if any(v["rev"] == rev for v in vs) else (L.ready_carrying(repo, n, rev) or rev)
+    own = [v for v in vs if v["rev"] == judged]
+    r.fact(f"closed at {rev[:12]}{' degraded' if degraded else ''}; verdict {own[0]['result'] if own else 'none'}"
+           + (f" (of the READY {judged[:12]} that carries it)" if judged != rev else ""))
+    bc = L.best_close(repo, n, vs=vs)   # a revision over a stated limit is never the best (R-12, C7)
+    nv = L.NV_MARK in line
+    if degraded and nv:   # R-53 (ANALISIS_RUN5 F2): past Stage ends with no verdict, the clock still closes
+        if bc["best"] is not None:
+            r.fail(f"the Closed line says '{L.NV_MARK}' but {bc['best']['rev'][:12]} has a verdict that claims stage {n}",
+                   f"the lead closes at {bc['best']['rev']} (dfstage best {n})")
+        else:
+            cand = L.no_verdict_close(repo, n)
+            if cand is None:
+                r.fail(f"degraded close with no verdict, but no revision of stage {n} has a readiness run past its check",
+                       "the lead removes the Closed line and sends a REPORT that names what blocks")
+            elif L.stage_tree(repo, cand["rev"], n) != b:
+                r.fail(f"degraded close with no verdict at {rev[:12]} is not the newest checked revision {cand['rev'][:12]}",
+                       f"the lead closes at {cand['rev']} (dfstage best {n}) and asks the builder to restore it")
+            else:
+                r.fact(f"DEGRADED {L.NV_MARK} (R-53): closed at {rev[:12]}, its readiness run stopped at "
+                       f"{cand['stopped'] or 'nothing (it passed)'}; " + ("within the stated limits" if cand["within"] else "over or not within a stated limit"))
+            degraded_allowed(c, r, vs, line)
+    elif degraded:
+        best = bc["best"]
+        if best is None:
+            r.fail("degraded close but no revision claims the stage", "the lead removes the Closed line and sends a REPORT that names what blocks")
+        elif best["rev"] != rev:
+            same = L.stage_tree(repo, best["rev"], n) == b
+            if not same:
+                r.fail(f"degraded close at {rev[:12]} is not the best revision {best['rev'][:12]}",
+                       f"the lead closes at {best['rev']} (dfstage best {n}) and asks the builder to restore it")
+            else:
+                r.fact(f"best revision {best['rev'][:12]} has the same stage-{n}/")
+        if best is not None:
+            r.fact(f"best {best['rev'][:12]} {best['result']} findings {L.verdict_score(best)}")
+        degraded_allowed(c, r, vs, line)
+    else:
+        normal_close(c, r, judged, own, vs)
+    limit_mark(c, r, rev, degraded, marked, bc)
+    close_measure(c, r, rev)
+    lane_close(c, r, rev)
+    m = re.search(rf"^[\s>*\-]*Lessons: stage {n}\b", status, re.M)
+    r.fact("lessons present" if m else "lessons missing")
+    close_cases(c, r, degraded)
+    ratchet_close(c, r, rev, degraded)
+    r.data = {"closed": rev}
+
+
+def lane_close(c, r, rev):
+    """§11.54(b), for every lane (G-D, the judge's answer to F5 (2)): the close waits for the cut of the lane and for the
+    lane's patch integrated in the closed revision or withdrawn by the auditor; at Stage ends the clock rules and the
+    close goes on. Stage 2: its interface lane (dfwalk). Stages 3 and 4: the quality lane (R-19, R-27: dfimprove and
+    dfcycle, its signal <git dir>/df/lane/stage-N.json and its receipts improve/)."""
+    n = c.n
+    if n in L.LANE_STAGES:
+        quality_lane_close(c, r, rev)
+    if n == 4:
+        pass   # the judge (F7 (3)): stage 4's interface lane (R-38), when it opened, is waited for like the others
+    elif n != L.UI_STAGE:
+        return
+    else:
+        note = c.show(L.evaluation_path(n)) or ""
+        if (re.search(YESNO % "interface", note, re.M | re.I) or [None, ""])[1].lower() != "yes":
+            return   # a stage 2 with no interface has no lane to wait for
+    try:
+        t = c.now()
+        lane = L.ui_lane(c.repo, n, at=t)
+        if not lane["exists"]:
+            return
+        se = L.stage_ends(c.repo, n)
+        ps = L.ui_patch_state(c.repo, n, rev)
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN the interface lane at the close not evaluated ({type(e).__name__})")
+        return
+    if se is not None and t >= se:
+        r.fact(f"interface lane at the close: Stage ends ({L.iso(se)}) has passed, the clock rules"
+               + (f" (the lane's patch {ps['state']})" if ps["state"] != "none" else ""))
+        return
+    if lane["open"]:
+        r.fail(f"the interface lane of stage {n} is still open ({lane['walks']} walk(s); its clock "
+               f"{L.iso(lane['cut_at']) if lane.get('cut_at') else 'unknown'}): the close waits for its cut",
+               "the lead removes the Closed line and closes after the tool cuts the lane (dfwalk --lane), or at Stage ends")
+        return
+    if ps["state"] == "pending":
+        r.fail(f"the interface lane is cut and its patch is neither integrated nor withdrawn: {ps['why']}",
+               f"the builder applies it in one READY (git apply {L.ui_patch_rel(n)}) or the auditor withdraws it "
+               f"(git rm {L.ui_patch_rel(n)}, committed); then the lead closes")
+        return
+    r.fact(f"interface lane cut ({lane['cut']}); its patch {ps['state']}: {ps['why']}")
+
+
+def quality_lane_close(c, r, rev):
+    """The quality lane's part of lane_close (stages 3 and 4): the close waits until the lane is closed (the cycle tool's
+    stagnation, two withdrawals in a row, the 3:4 cut of stage 3 or the closing reserve: _dflib.lane_state) and every
+    patch of the lane is integrated in the closed revision or withdrawn (_dflib.quality_patch_state). A stage whose lane
+    never ran (no signal, no patch, no receipt) has nothing to wait for. At Stage ends the clock rules."""
+    n = c.n
+    try:
+        t = c.now()
+        sig = L.lane_signal(c.repo, n)
+        if sig is None and not L.lane_patches(c.repo, n) and not L.gain_receipts(c.repo, n) and not L.improve_receipts(c.repo, n):
+            return
+        s = L.lane_state(c.repo, n, at=t, write=False)
+        ps = L.quality_patch_state(c.repo, n, rev, s)
+        se = L.stage_ends(c.repo, n)
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN the quality lane at the close not evaluated ({type(e).__name__})")
+        return
+    if se is not None and t >= se:
+        r.fact(f"quality lane at the close: Stage ends ({L.iso(se)}) has passed, the clock rules"
+               + (f" ({len(ps['pending'])} patch(es) of the lane neither integrated nor withdrawn)" if ps["pending"] else ""))
+        return
+    if not s.get("closed"):
+        r.fail(f"the quality lane of stage {n} is still open ({s.get('phase')}): the close waits for its cut",
+               "the lead removes the Closed line and closes after the tool closes the lane (dfcycle stagnation, two withdrawals "
+               "in a row, the 3:4 cut of stage 3 or the closing reserve: dfimprove status), or at Stage ends")
+        return
+    if ps["pending"]:
+        r.fail("the quality lane is closed and its patch is neither integrated nor withdrawn: " + "; ".join(x["why"] for x in ps["pending"][:3]),
+               "a patch the closed revision carries waits for its verdict and objection window (dfimprove gate); one it does not "
+               "carry the auditor withdraws (git rm the patch, committed); then the lead closes")
+        return
+    r.fact(f"quality lane closed ({s['closed']}); its patches: {len(ps['integrated'])} integrated, {len(ps['withdrawn'])} withdrawn, "
+           f"{len(ps['measured'])} measured and not taken")
+
+
+def cap_report(c, r):
+    """At the cap of counted BLOCKs with no revision that claims the stage there is nothing to close on: the gate says
+    REPORT, with what blocks (MODELO_V12 R-07, SC-3). True when it said so."""
+    n = c.n
+    try:
+        vs = L.verdicts(c.repo, n)
+        k = L.counted_blocks(c.repo, n, vs=vs)
+        if k < L.MAX_BLOCKS or L.best_verdict(c.repo, n, vs=vs) is not None:
+            return False
+        last = L.latest_per_rev(vs)[:1]
+        what = "; ".join(f"{f['id']} {f['family']}" for f in (last[0].get("findings") or [])[:4]) if last else ""
+        r.fail(f"REPORT stage {n}: blocks counted {k}/{L.MAX_BLOCKS} and no revision claims the stage: there is no close",
+               f"the lead sends a REPORT of stage {n} that names what blocks (dfmsg REPORT {n}); no Closed line")
+        r.fact(f"REPORT blocks: " + (what or "the findings of the last BLOCK"))
+        return True
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN the cap of rounds not evaluated ({type(e).__name__})")
+        return False
+
+
+def limit_mark(c, r, rev, degraded, marked, bc):
+    """The close never takes a revision over a stated limit without saying so (MODELO_V12 R-12, C7, I22): a closed
+    revision whose limit run is over needs the line marked degraded; when every claiming revision is over the line says
+    'degraded no revision within the limit'; that mark with a revision within the limit is refused."""
+    n = c.n
+    try:
+        over, text = L.limit_over(c.repo, n, rev)
+    except Exception as e:  # noqa: BLE001
+        raise Unevaluable(f"limit of the closed revision not evaluated ({type(e).__name__})")
+    for v, t in bc["excluded"][:3]:
+        r.fact(f"excluded {v['rev'][:12]}: limit run {L.short(t, 80)}")
+    if over and not degraded:
+        r.fail(f"the closed revision {rev[:12]} is over a stated limit ({L.short(text, 80)}) and the line is not marked degraded",
+               (f"the lead closes at {bc['best']['rev']} (dfstage best {n}), within the limit" if bc["best"] and not bc["degraded"] else
+                f"the lead marks it: 'Closed: stage {n} at rev {rev} degraded {L.CLOSE_MARK}'"))
+    if bc["degraded"] and degraded and not marked:
+        r.fail(f"every revision that claims stage {n} is over a stated limit and the Closed line does not say so",
+               f"the lead writes 'Closed: stage {n} at rev {(bc['best'] or {}).get('rev', rev)} degraded {L.CLOSE_MARK}' and commits it")
+    elif marked and not bc["degraded"] and bc["best"] is not None:
+        r.fail(f"the Closed line says '{L.CLOSE_MARK}' but {bc['best']['rev'][:12]} is within it",
+               f"the lead closes at {bc['best']['rev']} (dfstage best {n})")
+    elif bc["degraded"] and marked:
+        r.fact(f"DEGRADED {L.CLOSE_MARK}: closed at {rev[:12]}, the fewest limit failures")
+
+
+def close_measure(c, r, rev):
+    """The full measure of the close (MODELO_V12 R-14, A4): on a stage with a measure, a close on a revision other than the
+    anchor (the first PASS) needs the full measure of both, started by this gate when missing (detached, class 1; the
+    anchor's is started at the PASS by the message tool and here only before the closing reserve). While one runs, the
+    close waits; one cut or not measured, or a candidate below the anchor, closes at the anchor. The paired rule (MODELO_V12
+    §11.57 h): the anchor is read twice (the second reading started by this gate); when the two agree on every seed one
+    reading of the candidate decides, seed by seed (a win: the mean up, at most DF_PAIRED_WORSE_MAX seeds worse); when
+    they differ, 4 readings per side and the comparison of their means."""
+    n, repo = c.n, c.repo
+    try:
+        if not L.stage_measure(repo, n):
+            return
+        anchor = L.anchor_verdict(repo, n)
+        if anchor is None:   # §11.53 (a): no PASS within the limit: the close follows R-12 alone
+            r.fact("closing measure: no PASS within the limit in the stage, no anchor to compare with (the close follows the limit: R-12)")
+            return
+        arev = anchor["rev"]
+        if L.limit_over(repo, n, rev)[0]:   # §11.53 (a): only revisions within the limit are compared
+            r.fact(f"closing measure: {rev[:12]} is not within the limit: no comparison with the anchor {arev[:12]} (R-12 rules)")
+            return
+        rs, what = L.close_reserve(repo, n)
+        if rs is not None:
+            r.fact(f"closing reserve from {L.iso(rs)} ({what})")
+        ad, ast = L.full_receipt(repo, n, arev)
+        if L.stage_tree(repo, rev, n) == L.stage_tree(repo, arev, n):
+            r.fact(f"closing measure: closed at the anchor {arev[:12]}; its full measure {ast or 'not started'}"
+                   + (" (the next stage opens once it ends)" if ast == "running" else ""))
+            return
+        to_anchor = (f"the lead closes at the anchor: 'Closed: stage {n} at rev {arev}', and asks the builder to restore it "
+                     f"(dfstage restore {n} {arev})")
+        again = L.full_relaunch_due(ad, ast)   # cut before the reserve: started again once, by the tool (§11.51 G-B (3))
+        if (ast is None or again) and (rs is None or c.now() < rs):   # the PASS did not start it: start it now, before the reserve
+            ad, ast = L.start_full(repo, n, arev, "anchor")
+            r.fact(f"closing measure: the anchor's full measure " + ("was cut: started again by this gate, once" if again else "started by this gate")
+                    + f": {ast}")
+        cd, cst = L.full_receipt(repo, n, rev)
+        if cst is None:
+            cd, cst = L.start_full(repo, n, rev, "candidate")
+            r.fact(f"closing measure: the candidate's full measure started by this gate (class 1, detached): {cst}")
+        past, when = stage_end_reached(c) if "running" in (ast, cst) else (False, "")
+        if past:   # §11.53 (b): at Stage ends a measure not finished counts as not measured and the close goes on
+            r.fact(f"closing measure: {when} has come and the {'anchor' if ast == 'running' else 'candidate'}'s full measure has not "
+                   f"ended: not measured")
+            ast = "not measured" if ast == "running" else ast
+            cst = "not measured" if cst == "running" else cst
+        if "running" in (ast, cst):
+            r.fail(f"the closing measure is running ({'anchor' if ast == 'running' else 'candidate'}): the close waits for it",
+                   f"run this gate again when it ends (dfstage measure {n} shows it)")
+            return
+        if ast != "done" or cst != "done":
+            who = "the anchor" if ast != "done" else "the candidate"
+            why = (ad if ast != "done" else cd) or {}
+            cut2 = ast != "done" and L.full_cut(ad, ast) and int((ad or {}).get("cuts") or 0) >= L.FULL_RELAUNCH
+            r.fail(f"the full measure of {who} is not measured ({L.short(why.get('why') or ('cut again after its one restart' if cut2 else 'cut or not started'), 100)}): the stage closes at the anchor {arev[:12]}",
+                   to_anchor)
+            return
+        av, direction = L.full_value(ad)
+        cv, _d = L.full_value(cd)
+        r.fact(f"closing measure: candidate {rev[:12]} {cv}, anchor {arev[:12]} {av} (direction {direction})")
+        # MODELO_V12 §11.57 h: the paired rule. Two readings of the anchor (the second taken at the close, under another
+        # load) that give the same score on every seed: one reading of the candidate on the same seeds decides, seed by
+        # seed (it wins when the mean goes up and no more than DF_PAIRED_WORSE_MAX of the seeds is worse). Readings of
+        # the anchor that differ: 4 readings per side, and the rule below on their means.
+        a_reads, c_reads = L.full_reads(ad), L.full_reads(cd)
+        plan = L.paired_plan(a_reads, c_reads) if a_reads and c_reads else None
+        if plan and (plan["need_a"] or plan["need_b"]):
+            side, srev = ("anchor", arev) if plan["need_a"] else ("candidate", rev)
+            inside = rs is not None and c.now() >= rs
+            late, when = stage_end_reached(c)
+            why = ("its two readings must agree before one reading per revision is enough" if plan["mode"] == "check" else
+                   f"the anchor's two readings differ: {L.LANE_MIN_READINGS} readings per side")
+            if late or (side == "anchor" and inside):
+                r.fact(f"closing measure: the paired rule needs another reading of the {side} ({why}), but "
+                       + (f"{when} has come" if late else "the closing reserve has begun (only the candidate is measured)")
+                       + f": the readings there are decide ({len(a_reads)} of the anchor, {len(c_reads)} of the candidate)")
+            else:
+                _d2, st2 = L.start_full(repo, n, srev, side, more=True)
+                r.fact(f"closing measure: the paired rule (§11.57 h): {why}: one more reading of the {side} started by this "
+                       f"gate (class 1, detached): {st2}")
+                r.fail(f"the closing measure is running ({side}, reading {(len(a_reads) if side == 'anchor' else len(c_reads)) + 1} "
+                       f"of the paired rule): the close waits for it", f"run this gate again when it ends (dfstage measure {n} shows it)")
+                return
+        elif plan and plan["mode"] == "paired":
+            dec = plan["decision"]
+            r.fact(f"closing measure: the anchor's two readings agree on every seed; {dec['text']}")
+            if dec["result"] != "win":
+                r.fail(f"the paired rule gives the candidate {rev[:12]} no win over the anchor {arev[:12]} ({dec['text']}): "
+                       f"the stage closes at the anchor", to_anchor)
+            return
+        am, cm = L.full_means(ad) or [av], L.full_means(cd) or [cv]
+        av = sum(am) / len(am) if None not in am else None
+        cv = sum(cm) / len(cm) if None not in cm else None
+        if len(am) > 1 or len(cm) > 1:
+            r.fact(f"closing measure: mean of {len(cm)} reading(s) of the candidate {cv}, of {len(am)} of the anchor {av}")
+        worse = av is not None and cv is not None and (cv < av if direction != "min" else cv > av)
+        if worse:
+            r.fail(f"the closing measure puts the candidate {rev[:12]} ({cv}) below the anchor {arev[:12]} ({av}): the stage closes at the anchor",
+                   to_anchor)
+    except Exception as e:  # noqa: BLE001  the close never passes on a closing measure it could not read
+        raise Unevaluable(f"closing measure not evaluated ({type(e).__name__}: {L.short(e, 80)})")
+
+
+def stage_end_reached(c):
+    """(True, what) once the clock of the stage has run out: its Stage ends (as recorded at the STAGE commit, moved
+    later, never earlier) or Run ends; (False, what) otherwise."""
+    n = c.n
+    sc = L.stage_commit(c.repo, n)
+    pairs = [(L.stage_ends(c.repo, n, sc[0]) if sc else None, L.stage_ends(c.repo, n)),
+             (L.run_ends(c.repo, sc[0]) if sc else None, L.run_ends(c.repo))]
+    se, re_ = [max(a, b) if a is not None and b is not None else (a if a is not None else b) for a, b in pairs]
+    t = c.now()
+    for name, end in (("Stage ends", se), ("Run ends", re_)):
+        if end is not None and t >= end:
+            return True, f"{name} {L.iso(end)}"
+    return False, (f"Stage ends {L.iso(se)}" if se is not None else "no Stage ends")
+
+
+def close_cases(c, r, degraded=False):
+    """The background cases of the stage run before the close: one still running holds it, one that said block and no
+    later readiness run cleared holds it; one cut before its end holds it too until it runs again (D13), but once
+    Stage ends (or Run ends) has come the clock rules (MODELO_V12 §11.49 (4)): the close goes on with that case as not
+    measured, marked degraded (C7), and the case goes into the REPORT.
+    After the first PASS (MODELO_V12 R-05) a case that said block has one fix attempt through the lane: once a later
+    readiness run replayed it and it still failed, the close does not wait for another one: it closes degraded at the
+    best revision (R-12), and the case is a WARN of that close."""
+    n = c.n
+    try:
+        cases = L.case_receipts(c.repo, n)
+        opened = L.open_cases(c.repo, n)
+        fp = L.first_pass(c.repo, n)
+    except Exception as e:  # noqa: BLE001
+        r.fact(f"WARN cases not evaluated ({type(e).__name__})")
+        return
+    running = [x for x in cases if x["run"] == "running"]
+    cutx = [x for x in cases if x["run"] == "not measured" or (x["run"] == "done" and x.get("result") == "not measured")]
+    past, when = stage_end_reached(c) if (cutx or running) else (False, "")
+    if past:   # §11.53 (d): past Stage ends a case still running holds the close no more than a cut one (§11.49 (4))
+        cutx, running = running + cutx, []
+    for x in running[:2]:
+        r.fail(f"case {x.get('id')} is still running ({x.get('mode')}): the close waits for it",
+               f"wait for it (case {n} --id {x.get('id')} --rev {str(x.get('rev'))[:12]} --show), then run this gate again")
+    for x in opened[:3]:
+        tried = L.case_fix_failed(c.repo, n, x, fp)
+        if tried is not None and degraded:
+            r.fact(f"WARN case {x.get('id')} said block after the PASS on product {str(x.get('tree'))[:12]} and its one fix attempt "
+                   f"(readiness run of {str(tried.get('rev'))[:12]}) did not clear it: closed degraded at the best revision")
+        elif tried is not None:
+            r.fail(f"case {x.get('id')} said block after the PASS on product {str(x.get('tree'))[:12]} and its one fix attempt "
+                   f"(readiness run of {str(tried.get('rev'))[:12]}) did not clear it",
+                   f"the lead closes degraded at the best revision: 'Closed: stage {n} at rev R degraded' with R from dfstage best {n}, "
+                   "and says so in the REPORT")
+        else:
+            r.fail(f"case {x.get('id')} said block on product {str(x.get('tree'))[:12]} ({x.get('mode')}) and no later readiness run cleared it",
+                   "the builder fixes it and the readiness tool replays it on a new READY before the close"
+                   + (" (after the PASS: one attempt; if it still fails, the close is degraded at the best revision)" if fp else ""))
+    for x in cutx[:3] if past else []:   # the clock rules: the close goes on, degraded, and the case goes to the REPORT
+        if not degraded:
+            r.fail(f"case {x.get('id')} on product {str(x.get('tree'))[:12]} was not measured (cut) and {when} has come: the close "
+                   f"goes on with it as not measured, marked degraded",
+                   f"the lead marks the Closed line degraded and names case {x.get('id')} (not measured) in the REPORT of stage {n}")
+        else:
+            r.fact(f"REPORT case {x.get('id')} on product {str(x.get('tree'))[:12]} not measured (cut): {when} has come, the stage "
+                   f"closes degraded; the lead names it in the REPORT")
+    for x in [] if past else cutx[:3]:
+        # a case cut before its end holds the close until it is run again: whoever waits for it asks for it again (A9, D13)
+        r.fail(f"case {x.get('id')} on product {str(x.get('tree'))[:12]} was not measured (cut before its end): the close waits "
+               f"for it to run again",
+               f"the verifier runs it again: case {n} --id {x.get('id')} --rev {str(x.get('rev'))[:12]} --background")
+    cut = [x for x in cases if x["run"] == "not measured" or x.get("result") == "not measured"]
+    if cases and not running and not opened and not cut:
+        r.fact(f"cases: {len(cases)} run, none open")
+
+
+def interface_only(v):
+    """A BLOCK all of whose findings are well formed and name the interface (the mandates' 'interface only')."""
+    f = v.get("findings") or []
+    return v["result"] == "BLOCK" and bool(f) and len(f) == v["finding_lines"] and all(x["ref"] == "interface" for x in f)
+
+
+def normal_close(c, r, judged, own, vs):
+    """A close not marked degraded needs the latest verdict of the closed revision (or of the READY that carries it)
+    to be a PASS that gate 3's verdict part accepts; the one exception of the Lead's mandate is a BLOCK that is
+    interface only after two such BLOCKs in the stage (then the findings move to the next stage)."""
+    n = c.n
+    redo = "the lead removes the Closed line and commits; close on a PASS the judge gate accepts, or degraded when the limit allows it"
+    last = own[0] if own else None
+    acc = L.lane_accepted(c.repo, n, judged) if (last is None or last["result"] != "PASS") else None
+    if acc is not None:   # MODELO_V12 A4: the close stands on the last improvement the lane accepted, with no objection
+        r.fact(f"closed on an improvement the quality lane accepted: {acc['patch']} in READY {judged[:12]} ({acc['reason']})")
+        return
+    if last is None:
+        r.fail(f"normal close at {judged[:12]} without a verdict", redo)
+        return
+    if last["result"] != "PASS":
+        iface = [v for v in L.latest_per_rev(vs) if interface_only(v)]
+        if interface_only(last) and len(iface) >= 2:
+            r.fact(f"normal close after {len(iface)} interface-only BLOCKs: the findings go to the next stage")
+        else:
+            r.fail(f"the closed revision {judged[:12]} has a BLOCK and the line is not marked degraded", redo)
+            return
+    c3 = Ctx(c.repo, n, judged)
+    c3._base, c3._t0 = c._base, c._t0
+    r3 = Result()
+    try:
+        judge_verdict(c3, r3, judged)
+    except Unevaluable as e:  # the close never passes on a verdict it could not read
+        raise Unevaluable(f"judge gate on {judged[:12]} not evaluated ({L.short(e, 80)})")
+    for f in r3.failed:
+        r.fail(f"judge gate fails on {judged[:12]}: {f}", redo)
+    for f in r3.facts:
+        if f.startswith("WARN") or f.startswith("auditor silent") or f.startswith("receipt"):
+            r.fact(f)
+    if r3.unverified and not r3.failed:
+        quiet_reading(c, r, r3.unverified, last)
+
+
+def quiet_reading(c, r, rev, verdict):
+    """The closed revision's stated limits rest only on readings taken on a busy machine. When there is time for one
+    more (DF_LIMIT_QUIET_MIN minutes, 10, before Stage ends) and none was taken since the verdict, the close waits for
+    it; otherwise the stage closes marked 'limit unverified'. Never an endless wait: one reading is asked, once."""
+    n = c.n
+    r.unverified = rev
+    try:
+        rec = L.read_receipt(c.repo, "limit", rev) or {}
+        at, vt = L.iso_epoch(rec.get("at")), verdict.get("at")
+        if at is not None and vt is not None and at > vt:
+            r.fact(f"WARN closed with the limit unverified: the reading of {rev[:12]} taken after the verdict ({rec.get('at')}) met a busy machine too; "
+                   "say so in the lessons and in the REPORT")
+            return
+        se, need = L.stage_ends(c.repo, n), L.limit_quiet_min() * 60
+        if se is not None and se - c.now() < need:
+            r.fact(f"WARN closed with the limit unverified: {mins(max(0, se - c.now()))} min to Stage ends, fewer than the {L.limit_quiet_min():g} a "
+                   "reading needs (DF_LIMIT_QUIET_MIN); say so in the lessons and in the REPORT")
+            return
+        r.fail(f"the stated limits of {rev[:12]} are unverified and there is time for one quiet reading",
+               f"keep the Closed line; send the verifier a NOTE: one limit reading of {rev[:12]} with the machine quiet (dflock --wait, then "
+               f"dflimit {n} --rev {rev[:12]}), then run this gate again: a pass closes the stage verified, a second busy reading closes it "
+               f"marked 'limit unverified', a reading over a limit is a finding (a BLOCK, or your limit exception)"
+               + (f"; from {L.iso(se - need)} this gate closes the stage without the reading" if se is not None else ""))
+        r.fact(f"limit unverified for {rev[:12]}: every reading so far was taken on a busy machine; "
+               + (f"{mins(se - c.now())} min to Stage ends" if se is not None else "no Stage ends recorded"))
+    except Exception as e:  # noqa: BLE001  the close is never held on a clock that could not be read
+        r.fact(f"WARN quiet reading not evaluated ({type(e).__name__}): closed with the limit unverified")
+
+
+def close_time(c, line):
+    """Committer time of the commit that added the Closed line to STATUS.md, or None."""
+    rc, o = L.git_try(c.repo, "log", "-1", "--format=%ct", "-S", line, "HEAD", "--", "STATUS.md")
+    return int(o.strip()) if rc == 0 and o.strip().isdigit() else None
+
+
+def degraded_allowed(c, r, vs, line):
+    """The Lead closes degraded only from the fourth counted BLOCK, or past the stage's Stage ends time (or the Run
+    ends time). Counted at the commit that added the Closed line. What cannot be evaluated is a WARN fact."""
+    n = c.n
+    try:
+        k = L.counted_blocks(c.repo, n, vs=vs)
+        if k >= L.MAX_BLOCKS:
+            r.fact(f"degraded close allowed: blocks counted {k}/{L.MAX_BLOCKS}")
+            return
+        fp = L.first_pass(c.repo, n, vs=vs)
+        tried = [x for x in L.open_cases(c.repo, n) if L.case_fix_failed(c.repo, n, x, fp) is not None] if fp else []
+        if tried:   # MODELO_V12 R-05: a case that said block after the PASS and its one fix attempt failed
+            r.fact(f"degraded close allowed: case {tried[0].get('id')} said block after the PASS and its one fix attempt did not clear it")
+            return
+        t = close_time(c, line) or c.now()
+        # The times in force when the stage opened bind the lead: a later edit of STATUS.md may move them later, never
+        # earlier. A time missing at the STAGE commit is read from HEAD, with a WARN.
+        sc = L.stage_commit(c.repo, n)
+        pairs = [(L.stage_ends(c.repo, n, sc[0]) if sc else None, L.stage_ends(c.repo, n)),
+                 (L.run_ends(c.repo, sc[0]) if sc else None, L.run_ends(c.repo))]
+        se, re_ = [max(a, b) if a is not None and b is not None else (a if a is not None else b) for a, b in pairs]
+        if sc and pairs[0][0] is None and pairs[0][1] is not None:
+            r.fact(f"WARN Stage ends of stage {n} was not in STATUS.md at the STAGE commit: read from HEAD")
+        for name, end in (("Stage ends", se), ("Run ends", re_)):
+            if end is not None and t >= end:
+                r.fact(f"degraded close allowed: closed {mins(t - end)} min past {name} {L.iso(end)}; blocks counted {k}/{L.MAX_BLOCKS}")
+                return
+        if se is None:
+            r.fail(f"degraded close with blocks counted {k}/{L.MAX_BLOCKS} and no Stage ends time recorded at the STAGE commit",
+                   f"the lead removes the Closed line and commits; the fixes go on until the {L.MAX_BLOCKS}th counted BLOCK or Run ends")
+            return
+        r.fail(f"degraded close with blocks counted {k}/{L.MAX_BLOCKS} before Stage ends {L.iso(se)}",
+               f"the lead removes the Closed line and commits; the fixes go on until the {L.MAX_BLOCKS}th counted BLOCK or Stage ends")
+    except Exception as e:  # noqa: BLE001  a degraded close never passes on a limit it could not read
+        raise Unevaluable(f"degraded close limit not evaluated ({type(e).__name__}: {L.short(e, 80)})")
+
+
+def ratchet_receipt(c, rev, n):
+    """Check receipt of rev for stage n, else of the product revision the plan's Ready line at rev names."""
+    d = L.check_receipt(c.repo, rev, n)
+    if d is None:
+        try:
+            ready = [x for x in L.parse_plan(c.show(L.plan_path(n), rev) or "")["ready"] if x["stage"] == n]
+            if ready:
+                d = L.check_receipt(c.repo, ready[-1]["rev"], n)
+        except Exception:
+            d = None
+    return d
+
+
+def ratchet_close(c, r, rev, degraded):
+    """The close is blocked while the check of the closed revision flags tests of closed stages (dfratchet)."""
+    d = ratchet_receipt(c, rev, c.n)
+    rat = d.get("ratchet") if isinstance(d, dict) else None
+    if not isinstance(rat, dict):
+        return
+    try:
+        k = int(rat.get("flagged") or 0)
+    except (TypeError, ValueError):
+        k = 0
+    if rat.get("state") == "flagged" and k > 0:
+        tests = "; ".join(str(t) for t in (rat.get("tests") or [])[:3])
+        if degraded:
+            r.fact(f"ratchet {k} flagged test(s) at {rev[:12]}, not blocking a degraded close: {L.short(tests, 120)}")
+        else:
+            r.fail(f"the check of {rev[:12]} flags {k} test(s) of closed stages (ratchet)",
+                   "the builder fixes each, or the verifier retires it in verification/ratchet.txt with the sentence of the "
+                   "specification that changes it; then the builder runs the check tool again (on the fixed revision, or the same one after a "
+                   "retirement) and sends a new READY; the lead does not run checks, it removes the Closed line meanwhile")
+            r.fact(f"ratchet flagged {L.short(tests, 160)}")
+    else:
+        r.fact(f"ratchet {rat.get('state', 'unknown')}")
+
+
+def ratchet_seal(c, r):
+    """After a close that passes: start the ratchet seal of the stage in the background. Facts only, never a refusal."""
+    try:
+        rev, n = (r.data or {}).get("closed"), c.n
+        if not rev or os.environ.get("DF_RATCHET", "").strip().lower() in ("off", "0", "no"):
+            return
+        rc, gd = L.git_try(c.repo, "rev-parse", "--absolute-git-dir")
+        if rc:
+            return
+        base = os.path.join(gd.strip(), "df", "ratchet")
+        try:
+            with open(os.path.join(base, f"stage-{n}", "seal.json"), encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception:
+            m = None
+        if isinstance(m, dict) and m.get("rev") == rev:
+            r.fact(f"ratchet stage {n} sealed at {rev[:12]}: {m.get('requests')} requests in {m.get('tests')} tests")
+            return
+        running = os.path.join(base, f"stage-{n}.running")
+        try:
+            os.kill(int(open(running).read().strip()), 0)
+            r.fact(f"ratchet seal of stage {n} running (log {os.path.join(base, f'seal-s{n}.log')})")
+            return
+        except Exception:
+            pass
+        rc, o = L.git_try(c.repo, "ls-tree", "-r", "--name-only", rev, "--", f"stage-{n}/tests")
+        if rc or not o.strip():
+            r.fact(f"ratchet not sealed: no stage-{n}/tests at {rev[:12]}")
+            return
+        if not os.environ.get("DF_RATCHET_SERVE", "").strip() and c.show(f"stage-{n}/Dockerfile", rev) is None:
+            r.fact(f"ratchet not sealed: no stage-{n}/Dockerfile at {rev[:12]} to serve")
+            return
+        os.makedirs(base, exist_ok=True)
+        log = os.path.join(base, f"seal-s{n}.log")
+        here = os.path.dirname(os.path.realpath(__file__))
+        # one class-1 take asked with the tool's witness (MODELO_V12 §11.45): a child of the gate asks it and runs it
+        pid = L.KIT.spawn_locked(1, f"{os.environ.get('DF_SEAT', 'seat')} dfratchet seal s{n}", 1800, "dfratchet",
+                                 [sys.executable, "-I", os.path.join(here, "dfratchet"), "seal", str(n), "--repo", c.repo, "--rev", rev],
+                                 log, cwd=c.repo)
+        p = type("P", (), {"pid": pid})()
+        with open(running, "w") as f:
+            f.write(str(p.pid))
+        r.fact(f"ratchet seal of stage {n} at {rev[:12]} started in the background (log {log})")
+    except Exception as e:
+        r.fact(f"ratchet seal not started ({L.short(e, 80)})")
+
+
+GATES = {0: gate_0, 1: gate_1, 2: gate_2, 3: gate_3, 4: gate_4, 5: gate_5}
+RECORDERS = {1: record_1, 2: record_2}
+
+
+# ---------------------------------------------------------------- driver
+
+def evaluate(g, c):
+    """(Result, None) or (None, what could not be evaluated)."""
+    r = Result()
+    try:
+        c.head
+        if g not in GATES:
+            raise Unevaluable(f"gate {g} is not available in this version of the tool")
+        GATES[g](c, r)
+        return r, None
+    except Unevaluable as e:
+        return None, str(e)
+    except Exception as e:
+        return None, f"gate {g} fault ({type(e).__name__}: {L.short(e, 100)})"
+
+
+def emit(r, extra=()):
+    print(f"STATUS {r.status}")
+    for f in list(r.facts) + list(extra):
+        print(f"FACT {f}")
+    for x in r.nexts:
+        print(f"NEXT {x}")
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("gate", type=int, choices=range(0, 6), metavar="G")
+    ap.add_argument("stage", type=int, metavar="N")
+    ap.add_argument("--rev"); ap.add_argument("--wait", type=int, default=0)
+    ap.add_argument("--record", action="store_true"); ap.add_argument("--repo", default=".")
+    a = ap.parse_args()
+    if a.record and a.gate not in (1, 2):
+        print("STATUS fail --record applies to gates 1 and 2 only"); sys.exit(2)
+    if a.stage < 1:
+        print("STATUS fail N is a stage number from 1"); sys.exit(2)
+    rc, top = L.git_try(a.repo, "rev-parse", "--show-toplevel")
+    if rc:
+        print(f"STATUS error {a.repo} is not inside a git repository"); sys.exit(3)
+    rev = None
+    if a.rev:
+        rc, o = L.git_try(top.strip(), "rev-parse", "--verify", "-q", a.rev + "^{commit}")
+        if rc:
+            print(f"STATUS fail revision {a.rev} not found"); print("NEXT pass --rev with a commit of this repository"); sys.exit(1)
+        rev = o.strip()
+    c = Ctx(top.strip(), a.stage, rev)
+    c.record = a.record
+    limit, t0, event = max(0, min(a.wait, 540)), time.monotonic(), None
+    r, err = evaluate(a.gate, c)
+    if limit and err is None and not r.ok and r.box_expired and not r.wait_others:
+        event = "box already over: nothing to wait for"  # only the caller's own next step changes this state
+    elif limit and err is None and not r.ok and r.own_step:
+        event = "the plan is yours to finish: nothing to wait for"
+    elif limit and err is None and not r.ok:
+        head0, expired0 = c.head, r.box_expired
+        def _term(signum, frame):  # a shell that cuts the wait still gets the gate state
+            if r is None:
+                print("STATUS fail wait cut by signal")
+            else:
+                emit(r, [] if r.ok else [f"wait cut by signal after {int(time.monotonic() - t0)}s: run it again with --wait 100"])
+            sys.stdout.flush(); os._exit(0 if (r is not None and r.ok) else 1)
+        for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(_sig, _term)
+        while True:
+            waited = time.monotonic() - t0
+            if r is None or r.ok:
+                event = "state changed"; break
+            if r.box_expired and expired0 is False and not r.wait_others:
+                event = "box ended"; break
+            try:
+                if c.head != head0:
+                    event = "new commit"; break
+            except Unevaluable:
+                break
+            if waited >= limit:
+                event = "timeout"; break
+            time.sleep(min(2.0, max(0.1, limit - waited)))
+            r, err = evaluate(a.gate, c)
+        for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(_sig, signal.SIG_DFL)
+    if r is None:
+        print(f"STATUS error {err}")
+        print("NEXT run the gate once more; if it repeats, send a NOTE that says so and go on")
+        sys.exit(3)
+    if a.record:
+        if r.ok and a.gate in RECORDERS:
+            try:
+                RECORDERS[a.gate](c, r)
+            except Exception as e:
+                r.fact(f"record failed ({L.short(e, 100)}): add the line by hand under '## Gates'")
+        elif r.ok:
+            r.fact(f"record not available for gate {a.gate} in this version of the tool")
+        else:
+            r.fact("not recorded: the gate is not ok")
+    if a.gate == 5 and r.ok:
+        closed = (r.data or {}).get("closed")
+        if closed and L.write_receipt(c.repo, "close", closed, L.KIT.sign({"stage": a.stage, "rev": closed, "result": "ok"}), a.stage):
+            if not L.read_records(c.repo, "R9") or not any(x.get("event") == "CLOSE" and x.get("stage") == a.stage and x.get("rev") == closed
+                                                            for x in L.read_records(c.repo, "R9")):
+                L.record(c.repo, "R9", event="CLOSE", stage=a.stage, rev=closed, seat=os.environ.get("DF_SEAT", ""))
+            r.fact(f"close receipt written for stage {a.stage} at {closed[:12]}: the specification tool may open stage {a.stage + 1}")
+        elif closed:
+            r.fact(f"WARN close receipt not written for stage {a.stage}: the specification tool will refuse stage {a.stage + 1} until gate 5 runs again")
+        ratchet_seal(c, r)
+    emit(r, [f"wait ended: {event} after {min(limit, int(time.monotonic() - t0))}s"] if event else [])
+    sys.exit(0 if r.ok else 1)
+
+
+if __name__ == "__main__":
+    main()

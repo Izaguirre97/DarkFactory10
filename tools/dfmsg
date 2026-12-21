@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""dfmsg KIND N [PASS|BLOCK] [--rev REV] [--repo R]   Print the first line of a room message,
+with the full revision taken from git:
+  READY N            rev = the builder's latest "READY stage N" commit. Before the header it checks the
+                     READY sequence: the plan in that commit has "Ready: stage N rev P" (gate tool,
+                     --record), stage-N/ outside tests is the same in both, the check on P claims
+                     the stage, and the readiness tool (ready) left a finished, passing receipt for that
+                     product. If not, it fails and says what is missing. Facts go to stderr, with the
+                     message's prose generated from the readiness receipt (lines ready:, passed:, failed:,
+                     regressions:, improvement:; the header hook refuses a READY without them). Then it
+                     starts the quick reading of the AUDIT in a session of its own, as class 0 of the
+                     machine lock (one take, at most DF_LOCK_TAKE_MAX 60 s), with the auditor's identity: the
+                     quality tool, fixed, on a copy of stage-N/ of the READY, measuring with the job's world
+                     case adapter (set by the tool), with the arguments of the line "args: DFQUALITY ARGUMENTS"
+                     of audit/stage-N/quick.txt in HEAD as data: the rule, direction, target, tolerances, cases
+                     (files of the repository) and mode settings NAME=VALUE only, no shell (e.g. args: --direction
+                     min --rule single --cases audit/stage-1/quick); receipt <git dir>/df/quick/<READY
+                     rev>.json, written at once and beating every 15 s while it waits for the lock and measures
+                     (a second READY does not start a second reading while one runs); the auditor signs it in its
+                     AUDIT. A 'run:' shell line, another option or another command is refused (not measured).
+  VERDICT N PASS|BLOCK, AUDIT N   rev = --rev, else the latest READY of stage N. The header is printed only for a
+                     verdict the gate tool's gate 3 accepts, and for an AUDIT with its receipts (the AUDIT commit of
+                     that READY; a quality run quoted in it when the evaluation note says measure: yes; the
+                     interface tool's run of the revision when it says interface: yes). A PASS never goes out
+                     without them. A BLOCK or an AUDIT that cannot have one says so in its committed file with
+                     the line "without receipts: WHY": the header is then printed and the message carries a
+                     third line "sent without receipts: ...".
+  STAGE N, REPORT N, NOTE N       rev = --rev or none
+On stderr, as FACT lines: the second line of the message (the handles the kind goes to, taken from the
+mandates in the repository), any third line the message must carry (sent without receipts, limit unverified,
+limit excepted, a carried stage, meetings left open) and, for READY, which revision verdicts and audits name.
+  AUDIT N also states the quick reading's receipt of that READY (the line the auditor quotes to sign it). An AUDIT
+                     that does not quote the done receipt of its READY's quick reading is refused (MODELO_V12 §11.34);
+                     with no such receipt, only marked with 'without receipts: WHY'.
+dfmsg check FILE|-   Validate the first line of a message text (and, for a READY, its generated prose)."""
+import os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import KINDS, HEADER, out, die, git, toplevel
+import _dfkit as _KIT; _KIT.guard("dfmsg")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+import _dflib as L
+def start_quick(repo, n, rev):
+    """The quick reading of the AUDIT for READY rev: started detached, class 0, with the auditor's identity, when its
+    receipt is none, cut, done but not measured, or done with no take of the machine lock in the lock log (R-58,
+    ANALISIS_RUN5 F6: in run 5 a done reading with no take could not be read again on its revision, and gate 3 refused
+    the PASS). Returns the state it leaves: 'started', 'running', 'done', 'no package' or 'not started'."""
+    import subprocess, time as _t
+    here = os.path.dirname(os.path.realpath(__file__))
+    q, qstate = L.quick_receipt(repo, rev)
+    if qstate == "done" and L.receipt_take(q)[0] == "no":
+        print(f"FACT quick reading of {rev[:12]} done with no take of the machine lock: started again (R-58)", file=sys.stderr)
+        qstate = "not measured"
+    if qstate != "not measured":
+        return qstate
+    if not L.KIT.read_operator().get("DF_PACKAGE"):
+        # the kit names no package (B4): nothing is measured from the sender's; the READY goes out, the reading not
+        L.write_receipt(repo, "quick", rev, {"tool": "quick", "stage": n, "rev": rev, "state": "done", "result": "not measured",
+                                             "why": "the kit names no package (DF_PACKAGE in tools/operator.env)",
+                                             "started": _t.time(), "ended": _t.time()})
+        print("STATUS error quick reading not started: the kit names no package (DF_PACKAGE in tools/operator.env; "
+              "MODELO_V12 §11.56(a))", file=sys.stderr)
+        return "no package"
+    else:   # none, cut, or done but not measured: started again (MODELO_V12 §11.50 b)
+        sys.stdout.flush()
+        # a receipt at once, before the detached reading starts: a second READY meanwhile sees it running (D14)
+        L.write_receipt(repo, "quick", rev, {"tool": "quick", "stage": n, "rev": rev, "state": "running", "pid": 0,
+                                             "started": _t.time(), "beat": _t.time(), "queued": True})
+        p = subprocess.run([os.path.join(here, "dfdetach"), "start", f"quick-s{n}-{rev[:12]}-{int(_t.time())}", "--repo", repo, "--max", "900", "--",
+                            sys.executable, os.path.realpath(__file__), "_quick", str(n), rev, "--repo", repo],
+                           capture_output=True, text=True, timeout=60, env=quick_env(repo))
+        if p.returncode != 0:
+            L.write_receipt(repo, "quick", rev, {"tool": "quick", "stage": n, "rev": rev, "state": "done", "result": "not measured",
+                                                 "why": "the detach tool did not start it", "started": _t.time(), "ended": _t.time()})
+        print(f"FACT quick reading of the AUDIT started (class 0, detached): " + L.short(p.stdout.splitlines()[0] if p.stdout else p.stderr, 120), file=sys.stderr)
+    return "started"
+
+
+a = sys.argv[1:]
+HERE_ = os.path.dirname(os.path.realpath(__file__))
+# The auditor's choices for the quick reading, as data: the rule and the cases; nothing that is run (D8). The same
+# rule reads the auditor's full.txt for the full measure of the close (_dflib.measure_argv).
+quick_adapter = L.measure_adapter
+
+
+def quick_argv(repo, spec):
+    """(arguments of dfquality, None) from the 'args: ...' line of audit/stage-N/quick.txt, or (None, why)
+    (MODELO_V12 R-33, D8; see _dflib.measure_argv)."""
+    return L.measure_argv(repo, spec, "audit quick.txt")
+
+
+def quick_env(repo):
+    """The environment of the quick reading: never the sender's (MODELO_V12 §11.44, N4): KIT.tool_env."""
+    return L.KIT.tool_env(repo, "auditor")
+
+
+def _quick_measure(n, rev, repo):
+    """The quick reading itself (under the machine lock): the quality tool, fixed, on a copy of stage-N/ of the READY.
+    Returns the receipt fields."""
+    import shutil, subprocess, tempfile
+    res = {"lock_pid": L.lock_pid_now()}
+    spec = L.show(repo, "HEAD", f"audit/stage-{n}/quick.txt") or ""
+    tmp = tempfile.mkdtemp(prefix="quick-")
+    try:
+        argv, why = quick_argv(repo, spec)
+        if argv is None:
+            res.update(result="not measured", why=why, lines=[])
+        else:
+            ar = subprocess.Popen(["git", "-C", repo, "archive", rev, f"stage-{n}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            subprocess.run(["tar", "-x", "-C", tmp], stdin=ar.stdout); ar.wait()
+            folder = os.path.join(tmp, f"stage-{n}")
+            full = [os.path.join(HERE_, "dfquality")] + argv + ["--folder", folder, "--rev", rev, "--max", str(int(L.take_max()))]
+            env = quick_env(repo)   # the auditor's reading: never the sender's
+            try:   # a fixed tool and its arguments as data: no shell, no text of a seat run as a command (D8)
+                p = subprocess.run(full, cwd=repo, capture_output=True, text=True, errors="replace", env=env,
+                                   timeout=float(os.environ.get("DF_QUICK_MAX", "") or 300))
+                lines = (p.stdout + p.stderr).strip().splitlines()
+                res.update(result="done", rc=p.returncode, lines=lines[-30:], argv=argv,
+                           status=next((l for l in lines if l.startswith("STATUS")), None))
+            except subprocess.TimeoutExpired:
+                res.update(result="not measured", why="over its time")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return res
+
+
+if a[:1] == ["_quickrun"]:   # internal: the measuring part, run by _quick under the machine lock
+    import json
+    n, rev, repo = int(a[1]), a[2], toplevel(a[a.index("--repo") + 1] if "--repo" in a else ".")
+    print("QUICKJSON " + json.dumps(_quick_measure(n, rev, repo)), flush=True)
+    sys.exit(0)
+if a[:1] == ["_quick"]:   # internal: the quick reading of the AUDIT, run detached; its take of the lock is class 0
+    # The receipt is written at once, before the lock is taken, and beats every 15 s until done: while it waits for
+    # the lock it reads as running, never as not measured, and a second READY does not start a second reading (D14).
+    import json, subprocess, threading, time
+    n, rev, repo = int(a[1]), a[2], toplevel(a[a.index("--repo") + 1] if "--repo" in a else ".")
+    env = quick_env(repo)   # read before the caller's environment goes: the package it names stays (§11.56(a), A9)
+    os.environ.clear()
+    os.environ.update(env)   # whoever started it, the reading runs in its own environment (§11.44)
+    d = {"tool": "quick", "stage": n, "rev": rev, "state": "running", "pid": os.getpid(), "started": time.time(), "beat": time.time(),
+         **L.KIT.config_fields()}
+    L.write_receipt(repo, "quick", rev, d)
+    mid = L.measure_id("quick", rev)   # register R3 (R-18): a start, and an end with the same id (none: cut)
+    L.record(repo, "R3", event="start", id=mid, tool="quick", stage=n, rev=rev)
+    stop = threading.Event()
+
+    def _beat():
+        while not stop.wait(15):
+            d["beat"] = time.time()
+            L.write_receipt(repo, "quick", rev, d)
+    threading.Thread(target=_beat, daemon=True).start()
+    try:
+        if L.lock_held():   # already inside a take (whoever called it took the lock): measure here
+            res = _quick_measure(n, rev, repo)
+        else:
+            mx = int(min(float(os.environ.get("DF_QUICK_MAX", "") or 60), L.take_max()))
+            w = L.KIT.lock_argv(0, f"auditor quick s{n}", mx, "dfmsg", inside=True)   # class 0, the tool's witness (§11.45)
+            p = subprocess.run(list(w) + [sys.executable, os.path.realpath(__file__), "_quickrun", str(n), rev, "--repo", repo],
+                               capture_output=True, text=True, errors="replace", env=dict(os.environ), pass_fds=L.KIT.fds(w))
+            line = next((l for l in p.stdout.splitlines() if l.startswith("QUICKJSON ")), None)
+            if line:
+                res = json.loads(line[len("QUICKJSON "):])
+            elif p.returncode == 124:
+                res = {"result": "not measured", "why": "cut at the end of its take of the machine lock"}
+            else:
+                res = {"result": "not measured", "why": L.short((p.stdout + p.stderr).strip()[-160:] or f"exit {p.returncode}", 160)}
+    except Exception as e:  # noqa: BLE001  a fault of the reading: not measured, never a result
+        res = {"result": "not measured", "why": f"fault of the quick reading: {type(e).__name__}"}
+    stop.set()
+    d.update(res)
+    d.update(state="done", ended=time.time(), duration_s=int(time.time() - d["started"]), beat=time.time())
+    L.write_receipt(repo, "quick", rev, d)
+    L.record(repo, "R3", event="end", id=mid, tool="quick", stage=n, rev=rev, duration_s=d["duration_s"], result=d.get("result"))
+    L.record(repo, "R11", kind="quick", stage=n, rev=rev, tree=L.product_tree(repo, rev, n), result=d.get("result"),
+             status=d.get("status") or d.get("why"), duration_s=d["duration_s"])
+    print(f"STATUS ok quick reading stage {n} rev {rev[:12]}: {d.get('status') or d.get('why') or d.get('result')}")
+    sys.exit(0)
+if a and a[0] in ("-h", "--help") or "--help" in a:
+    print(__doc__); sys.exit(0)
+if not a:
+    die("usage: dfmsg KIND N [PASS|BLOCK] [--rev REV] | dfmsg check FILE|-")
+if a[0] == "check":
+    text = sys.stdin.read() if len(a) < 2 or a[1] == "-" else open(a[1]).read()
+    first = text.splitlines()[0].strip() if text.strip() else ""
+    if HEADER.match(first) and first.startswith("READY ") and not re.search(r" rev [0-9a-f]{40}$", first):   # N9, R-21
+        die("a READY names the revision it sends, as the hook asks: 'READY stage N rev FULLHASH' (no READY goes out "
+            "without its rev, nor with 'rev none')")
+    if HEADER.match(first):
+        lack = L.ready_prose_missing(toplevel(a[a.index("--repo") + 1] if "--repo" in a else "."), text) if first.startswith("READY ") else []
+        if lack:
+            die("a READY without the prose its readiness receipt generates", missing=lack)
+        out("ok", header=first); sys.exit(0)
+    die(f"first line is not 'KIND stage N rev FULLHASH|none [PASS|BLOCK]': {first[:100]}")
+kind = a[0].upper()
+if kind not in KINDS or len(a) < 2 or not a[1].isdigit():
+    die("usage: dfmsg KIND N [PASS|BLOCK] [--rev REV]")
+n = int(a[1]); verdict = next((x.upper() for x in a[2:] if x.upper() in ("PASS", "BLOCK")), "")
+repo = toplevel(a[a.index("--repo") + 1] if "--repo" in a else ".")
+rev = git(repo, "rev-parse", a[a.index("--rev") + 1]).strip() if "--rev" in a else ""
+if not rev and kind in ("READY", "VERDICT", "AUDIT"):
+    rev = git(repo, "log", "-1", "--author=<builder@factory.local>", f"--grep=^READY stage {n}$", "--format=%H").strip()
+    if not rev:
+        die(f"no READY commit for stage {n} yet")
+if kind in ("VERDICT", "AUDIT") and "--rev" in a:
+    try:
+        why = L.not_a_ready(repo, n, rev)
+    except Exception:  # noqa: BLE001
+        why = None
+    if why:
+        die(why[0], next=why[1])
+if kind == "VERDICT" and not verdict:
+    die("VERDICT needs PASS or BLOCK")
+third = []   # lines the message carries after the handles: what the receiver must not miss
+if kind in ("VERDICT", "AUDIT"):
+    # A VERDICT or an AUDIT goes out with its receipts. Without them the header is refused; a BLOCK or an AUDIT whose
+    # file says 'without receipts: WHY' goes out marked. A fault of this check never stops a message (WARN).
+    try:
+        import subprocess, re as _re
+        here = os.path.dirname(os.path.realpath(__file__))
+        if kind == "VERDICT":
+            g = subprocess.run([os.path.join(here, "dfgate"), "3", str(n), "--rev", rev, "--repo", repo], capture_output=True, text=True, timeout=120)
+            first = (g.stdout.splitlines() or [""])[0]
+            v = next((x for x in L.verdicts(repo, n) if x["rev"] == rev), None)
+            body = (L.show(repo, "HEAD", v["file"]) or "") if v else ""
+            failed = first[len("STATUS fail "):] if g.returncode == 1 and first.startswith("STATUS fail ") else ""
+            nexts = [l[5:] for l in g.stdout.splitlines() if l.startswith("NEXT ")]
+            if v and v["result"] != verdict:
+                die(f"the verdict committed for {rev[:12]} is a {v['result']}, not a {verdict}", next=f"dfmsg VERDICT {n} {v['result']} --rev {rev[:12]}")
+            if "limit unverified" in first:
+                third.append("limit unverified: every limit reading of this revision was taken on a busy machine")
+            for l in g.stdout.splitlines():
+                if l.startswith("FACT WARN") and (" meetings open " in l or "carried" in l):
+                    third.append(L.short(l[10:], 200))
+        else:
+            failed, nexts, body = L.audit_receipts(repo, n, rev)
+            if failed and "does not quote the quick reading receipt" in failed:   # §11.50 c: a done reading exists
+                die(f"AUDIT without its receipts: {L.short(failed, 400)}",
+                    next=(nexts[:2] or []) + ["'without receipts' holds only when no done quick reading receipt exists: "
+                                              "this one does, so the AUDIT quotes it (MODELO_V12 §11.50)"])
+        if failed:
+            m = _re.search(r"^[\s>*\-]*without receipts:\s*(\S.*?)\s*$", body, _re.M | _re.I)
+            if verdict == "PASS" and "quick reading" in failed:
+                # R-58 (ANALISIS_RUN5 F6): a receipt the tool can take is taken now, not left for a new READY
+                qs = start_quick(repo, n, rev)
+                nexts = [f"the quick reading of {rev[:12]} is {qs} now (started by this tool, R-58): when it is done the auditor "
+                         f"quotes its receipt in the AUDIT; then dfmsg VERDICT {n} PASS again"] + nexts
+            if verdict == "PASS" or not (m and len(m.group(1).split()) >= 3):
+                die(f"{kind}{' ' + verdict if verdict else ''} without its receipts: {L.short(failed, 400)}",
+                    next=(nexts[:2] or [f"dfgate 3 {n} --rev {rev[:12]} names what is missing"])
+                    + ([] if verdict == "PASS" or any("without receipts" in x for x in nexts[:2]) else
+                       ["only when a receipt cannot be had: the line 'without receipts: WHY' in the committed file; the header is then printed, marked"]))
+            third.insert(0, f"sent without receipts: {L.short(failed, 200)} | {L.short(m.group(1), 120)}")
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN receipts not checked ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
+if kind == "READY":
+    try:  # a fault of this check never stops a READY: the header is printed with a WARN
+        import subprocess, _dflib as L
+        missing, facts, _p = L.ready_sequence(repo, n, rev)
+    except Exception as e:
+        missing, facts, _p = [], [], None
+        print(f"WARN READY sequence not checked ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
+    prose = []
+    try:  # the readiness tool's receipt for this product: finished and passing (a receipt without done is not measured)
+        rd, rstate = L.ready_receipt(repo, n, rev)
+        if rstate == "error":   # the tool could not evaluate: never a refusal, the READY goes out marked
+            third.append(f"readiness not evaluated: {L.short(rd.get('why'), 120)}")
+            print(f"WARN readiness not evaluated (fault of the readiness tool): {L.short(rd.get('why'), 120)}", file=sys.stderr)
+        elif rstate != "pass":
+            mp = (_p or rev)
+            what = {"fail": f"it failed at {(rd or {}).get('stopped')}: {L.short((rd or {}).get('why'), 100)}",
+                    "running": "it is still running", "stale seal": "made under another seal than the current one"}.get(rstate, "not measured (none, or cut before its end)")
+            if rstate == "not measured" and (rd or {}).get("unmeasured"):
+                what = "not measured: " + L.short("; ".join(rd["unmeasured"][:2]), 120) + " (it counts for nothing; run it again)"
+            missing.append((f"no passing readiness receipt for the product of {rev[:12]}: {what}",
+                            f"ready {n} --rev {mp[:12]} (it stops at the first failure); then dfmsg READY {n} again"))
+        else:
+            prose = L.ready_prose(rd)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN readiness receipt not checked ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
+    if missing:
+        die("; ".join(w for w, _ in missing), next=[x for _, x in missing][:1])
+    try:
+        g = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "dfgate"), "4", str(n), "--rev", rev,
+                            "--repo", repo], capture_output=True, text=True, timeout=60)
+        facts += [l[5:] for l in g.stdout.splitlines() if l.startswith("FACT ")]
+        facts += ["next: " + l[5:] for l in g.stdout.splitlines() if l.startswith("NEXT ")]
+    except Exception as e:
+        print(f"WARN correction facts not read ({type(e).__name__})", file=sys.stderr)
+    for f in facts[:8]:
+        print(f"FACT {f}", file=sys.stderr)
+    try:  # what the plan's Ready line says of the stated limits goes with the message
+        line = [x for x in L.parse_plan(L.show(repo, rev, L.plan_path(n)) or "")["ready"] if x["stage"] == n][-1]["rest"]
+        for mark in ("limit unverified", "limit excepted", "limit not declared (carried stage)"):
+            if "| " + mark in line:
+                third.append(mark + (": every limit reading of this revision was taken on a busy machine" if mark == "limit unverified" else ""))
+    except Exception:  # noqa: BLE001
+        pass
+    sys.stderr.flush()
+TO = {"STAGE": ("builder", "verifier", "auditor"), "READY": ("verifier", "auditor", "lead"),
+      "VERDICT": ("builder", "lead", "auditor"), "AUDIT": ("verifier", "builder", "lead"),
+      "REPORT": ("builder", "verifier", "auditor")}
+try:  # the second line of the message, ready to copy: nobody types a handle by hand
+    import re as _re
+    text = L.show(repo, "HEAD", "mandates/lead.md") or ""
+    handles = {}
+    for h in _re.findall(r"@[\w.\-]+/[\w.\-]+", next((l for l in text.splitlines() if l.lstrip("- ").startswith("Seats:")), "")):
+        h = h.rstrip(".-")  # the sentence's full stop is not part of the last handle
+        for seat in ("lead", "builder", "verifier", "auditor"):
+            if h.endswith(seat) and seat not in handles:
+                handles[seat] = h
+    if kind in TO and all(x in handles for x in TO[kind]):
+        print("FACT second line of the message, copy it as it is: " + " ".join(handles[x] for x in TO[kind]), file=sys.stderr)
+    for t in third:
+        print("FACT third line of the message, copy it as it is: " + t, file=sys.stderr)
+    if kind == "READY":
+        for p_ in prose:
+            print("FACT prose of the message, copy it as it is: " + p_, file=sys.stderr)
+        print(f"FACT verdicts and audits name this READY commit {rev[:12]}, in the header and in the file name; "
+              f"the product commit under it is only what they check out", file=sys.stderr)
+    if kind == "AUDIT":
+        q = L.read_receipt(repo, "quick", rev)
+        if q:
+            print(f"FACT quick reading of this READY ({L.run_state(q)}): " + L.short(q.get("status") or q.get("why") or q.get("result"), 200)
+                  + " (quote it in the AUDIT file to sign it)", file=sys.stderr)
+    sys.stderr.flush()
+except Exception:  # noqa: BLE001
+    pass
+line = f"{kind} stage {n} rev {rev or 'none'}" + (f" {verdict}" if kind == "VERDICT" else "")
+print(line)
+if kind == "VERDICT" and verdict == "PASS":
+    try:  # the anchor is measured in the background at the PASS, started by the tool (MODELO_V12 R-14); never stops the message
+        anchor = L.anchor_verdict(repo, n)
+        if anchor and anchor["rev"] == rev and L.stage_measure(repo, n):
+            sys.stdout.flush()
+            fd, fst = L.start_full(repo, n, rev, "anchor")
+            print(f"FACT full measure of the anchor {rev[:12]}: {fst or 'not started'}"
+                  + (f" ({L.short(fd.get('why'), 120)})" if fd and fd.get("why") else " (class 1, detached; the close compares with it)"), file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN full measure of the anchor not started ({type(e).__name__})", file=sys.stderr)
+if kind == "READY":
+    try:  # the quick reading of the AUDIT: started here, detached, class 0; the auditor signs it (never stops the READY)
+        start_quick(repo, n, rev)
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN quick reading not started ({type(e).__name__})", file=sys.stderr)

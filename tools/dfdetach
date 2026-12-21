@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""dfdetach start ID [--repo R] [--max SECONDS] -- CMD...   (detach tool)
+dfdetach status ID [--repo R]          dfdetach wait ID [--repo R] [--max SECONDS]
+A long measurement that outlives the seat's session: CMD runs in a session of its own (setsid), so the seat's turn
+can end, its shell can be cut or the seat restarted, and the measurement goes on. While it runs, a heartbeat is
+written every 15 s into its receipt <git dir>/df/runs/ID.json: {"id","cmd","pid","state","beat","started","ended",
+"rc","tail"} (state running, then done with the exit code and the last lines of the output; the whole output is
+the file ID.log next to it). ID: letters, digits, dot, dash, underscore.
+The receipt also names the seat that started it ("seat": DF_SEAT of the caller): the watch (setup/vigia) reads a
+seat's measurement with no done and a heartbeat under 2 min as work, never as a fall.
+  start   prints STATUS ok started ID pid P and returns at once.
+  status  STATUS ok done rc=K | STATUS ok running for S s | STATUS fail not measured (no receipt, or a receipt
+          without done whose heartbeat stopped: the measurement was cut; whoever waits for it asks for it again).
+  wait    waits until done or cut, at most --max seconds (default 540), then prints as status.
+A receipt without done is never a result: every gate reads it as not measured. --max (start): seconds before the
+command is stopped (default 3600; then state done, rc 124). When the runner itself dies (killed), the command is
+sent SIGTERM at once: a cut measurement does not go on behind a receipt that reads not measured."""
+import json, os, re, signal, subprocess, sys, threading, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+
+BEAT_S = 15
+
+
+def runs_dir(repo):
+    p = L.receipt_path(repo, "runs", "x")
+    return os.path.dirname(p) if p else None
+
+
+def write(path, d):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    os.replace(tmp, path)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def args_of(argv):
+    repo, mx, rest = ".", None, []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--repo" and i + 1 < len(argv):
+            repo = argv[i + 1]; i += 2
+        elif argv[i] == "--max" and i + 1 < len(argv):
+            mx = argv[i + 1]; i += 2
+        elif argv[i] == "--":
+            rest = argv[i + 1:]; break
+        else:
+            rest.append(argv[i]); i += 1
+    return repo, mx, rest
+
+
+def _die_with_parent():
+    """In the child: when the runner dies (killed, even by SIGKILL), the kernel sends the command SIGTERM, so a
+    measurement never goes on (holding the machine lock) while its receipt reads not measured (D14). dflock passes
+    the signal on to its command and logs its END."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)   # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001  without it the command goes on as before
+        pass
+
+
+def runner(path, log, cmd, mx):
+    """The detached side: run cmd, beat, then write done."""
+    d = read(path) or {}
+    try:
+        with open(log, "ab") as out:
+            p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, preexec_fn=_die_with_parent)
+    except OSError as e:   # the command does not start: done, with the shell's code for it, never running for ever
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(f"cannot start {cmd[:1]}: {e}\n")
+        d.update(state="done", rc=127, pid=os.getpid(), ended=time.time(), beat=time.time(), tail=[f"cannot start: {e}"])
+        write(path, d)
+        return
+    d.update(state="running", pid=os.getpid(), child=p.pid, beat=time.time())
+    write(path, d)
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(BEAT_S):
+            x = read(path) or d
+            x["beat"] = time.time()
+            write(path, x)
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        rc = p.wait(timeout=mx)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait(); rc = 124
+    stop.set()
+    try:
+        tail = [l.rstrip("\n") for l in open(log, encoding="utf-8", errors="replace").readlines()[-20:]]
+    except OSError:
+        tail = []
+    x = read(path) or d
+    x.update(state="done", rc=rc, ended=time.time(), beat=time.time(), tail=tail)
+    write(path, x)
+
+
+def say_state(d, rid):
+    s = L.run_state(d)
+    if s == "done":
+        print(f"STATUS ok done rc={d.get('rc')} {rid} in {int(float(d.get('ended') or 0) - float(d.get('started') or 0))} s")
+        for t in (d.get("tail") or [])[-5:]:
+            print(f"TAIL {t}")
+        return 0
+    if s == "running":
+        print(f"STATUS ok running {rid} for {int(time.time() - float(d.get('started') or time.time()))} s")
+        return 0
+    print(f"STATUS fail not measured {rid}: " + ("no receipt" if d is None else "the measurement was cut (no done, no heartbeat)"))
+    print(f"NEXT whoever waits for it starts it again")
+    return 1
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__); return 0 if a else 2
+    if a[0] == "_run":   # internal: the detached runner
+        runner(a[1], a[2], a[5:] if a[4:5] == ["--"] else a[4:], float(a[3]))
+        return 0
+    if a[0] not in ("start", "status", "wait") or len(a) < 2:
+        print("STATUS fail usage: dfdetach start|status|wait ID ..."); return 2
+    verb, rid = a[0], a[1]
+    if not re.match(r"^[A-Za-z0-9._-]{1,120}$", rid):
+        print(f"STATUS fail the id {rid[:40]!r} is not letters, digits, dot, dash or underscore"); return 2
+    repo, mx, cmd = args_of(a[2:])
+    rc, top = L.git_try(repo, "rev-parse", "--show-toplevel")
+    if rc:
+        print(f"STATUS error {repo} is not inside a git repository"); return 3
+    d = runs_dir(top.strip())
+    os.makedirs(d, exist_ok=True)
+    path, log = os.path.join(d, rid + ".json"), os.path.join(d, rid + ".log")
+    if verb == "status":
+        return say_state(read(path), rid)
+    if verb == "wait":
+        end = time.time() + float(mx or 540)
+        while time.time() < end and L.run_state(read(path)) == "running":
+            time.sleep(2)
+        return say_state(read(path), rid)
+    if not cmd:
+        print("STATUS fail usage: dfdetach start ID -- CMD..."); return 2
+    old = read(path)
+    if L.run_state(old) == "running":
+        print(f"STATUS fail {rid} is running already (pid {old.get('pid')})"); return 1
+    write(path, {"id": rid, "cmd": " ".join(cmd)[:400], "state": "running", "pid": None, "beat": time.time(),
+                 "started": time.time(), "seat": os.environ.get("DF_SEAT", ""), "log": log})
+    open(log, "wb").close()
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", path, log, str(float(mx or 3600)), "--", *cmd],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, cwd=top.strip())
+    # the runner writes its own pid and every later state: writing here again could undo its done
+    print(f"STATUS ok started {rid} pid {p.pid}")
+    print(f"RECEIPT {path}")
+    print(f"NEXT dfdetach status {rid} (or wait {rid}); a receipt without done is not measured")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001  a fault of the tool is never a result
+        print(f"STATUS error detach ({type(e).__name__}: {L.short(e, 160)})")
+        sys.exit(3)

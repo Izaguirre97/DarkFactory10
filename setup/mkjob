@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""mkjob PARAMS.json [--out JOB.md] [--no-validate]
+Write the single human message of a run from its parameters.
+The job holds only data and tool commands; every rule lives in the mandates.
+
+Parameters (JSON object):
+  repo, package, track, stages, workdir, machine   required
+  quality.simulator   required: the command of the package's official measuring tool (one line; its first
+                      word must be a program on PATH or an existing file), or "none" when the package ships none
+  quality.clamp       optional, true or false: true when the official scorer counts a case under the baseline
+                      as zero (it cuts the score of a case at 0); the job then asks for the quality tool's --clamp
+  repo_remote, product, notes                      optional
+  run_ends            optional deadline of the run, ISO-8601 with a zone; written as UTC
+  run_hours           optional instead of run_ends: the run's expected length in hours (a number above 0, at most
+                      336), counted from the job's creation (DF_NOW replaces the clock); written as the UTC
+                      Run ends line, to the minute. Write the job just before the room opens
+  first_stage         optional, default 1: the stage the Lead opens first, for a run that continues a repository
+                      whose STATUS.md already records the earlier stages closed (a rehearsal from a later stage)
+  stage_weights       optional: one positive number per stage, in stage order (for example [1, 2, 3, 4]); written
+                      as "Stage weights: 1, 2, 3, 4". With it, the specification tool shares the time left to
+                      Run ends among the open stage and the later ones in proportion to their weights, not equally
+                      (with four stages they are not used, WARN: the stage ends follow the plan of the run, A13)
+  handles             optional: the four room handles, as {"lead": "@owner/name", ...} or a list in the
+                      order lead, builder, verifier, auditor (default: the Seats line of the mandates next to
+                      this tool, ../mandates/lead.md; without it @OWNER/df-SEAT, a placeholder); a WARN when
+                      they differ from the Seats line of REPO/mandates/lead.md
+
+Refused, with the reason: a parameter name it does not know (a misspelt one would be dropped in
+silence), a missing quality.simulator, a run_ends in the past (DF_NOW replaces the clock), run_ends and run_hours
+together, stage_weights that are not one positive number per stage, interface.stages
+and quality.defined. The job never announces what a
+stage that is not open yet contains; interface and measure are always written in the neutral form.
+
+Checked against the package (skip with --no-validate): the track exists and `stages` equals the
+number of stage specifications (DF_SPEC_PATTERNS, default spec/stage-{n}.*); the job then names those files
+(names only: the text of each reaches the seats through the specification tool when its stage opens), and,
+with DF_STAGE_MATERIAL set, each stage's material and the folder the specification tool releases it to.
+DF_SIMULATOR_USE=off (the run's one switch for the seats' use of the package's simulator; set it for seatenv too):
+the job names neither the stage material nor the simulator's command, drops a note that names the simulator
+(WARN), and says the measure is built from the specification. --out then prints SIMULATOR_USE off.
+With --out prints STATUS ok, JOB and WORDS; without it prints the job itself."""
+import argparse, datetime, glob, json, os, re, sys, time
+
+SEATS = ["lead", "builder", "verifier", "auditor"]
+KNOWN = {"repo", "repo_remote", "package", "track", "stages", "workdir", "machine", "product", "notes",
+         "quality", "interface", "run_ends", "run_hours", "stage_weights", "first_stage", "handles"}
+HANDLE_RE = r"@[\w.\-]+/[\w.\-]+"
+
+
+def seats_line_handles(lead_md):
+    """Handles of the Seats line of a lead mandate, in its order; [] when there is none."""
+    try:
+        text = open(lead_md, encoding="utf-8").read()
+    except OSError:
+        return []
+    line = next((l for l in text.splitlines() if l.lstrip("- ").startswith("Seats:")), "")
+    return [h.rstrip(".") for h in re.findall(HANDLE_RE, line)]
+
+
+def default_handles():
+    """The factory's own handles: the Seats line of the mandates beside this tool (job/ or setup/ sits next to
+    mandates/), in the order lead, builder, verifier, auditor; without four of them, the placeholder @OWNER/df-SEAT."""
+    found = seats_line_handles(os.path.join(os.path.dirname(os.path.realpath(globals().get("__file__") or sys.argv[0])), "..", "mandates", "lead.md"))
+    if len(found) == 4 and len(set(found)) == 4:
+        return dict(zip(SEATS, found))
+    return {s: f"@OWNER/df-{s}" for s in SEATS}
+
+
+DEFAULT_HANDLES = default_handles()
+
+
+def fail(msg):
+    sys.stderr.write(f"STATUS fail {msg}\n")
+    sys.exit(1)
+
+
+def handles_of(p):
+    h = p.get("handles")
+    if h in (None, "", [], {}):
+        return dict(DEFAULT_HANDLES)
+    if isinstance(h, list):
+        if len(h) != 4:
+            fail("handles: a list needs exactly 4 entries, in the order " + ", ".join(SEATS))
+        h = dict(zip(SEATS, h))
+    if not isinstance(h, dict):
+        fail("handles: give an object {seat: handle} or a list of 4 handles")
+    unknown = [k for k in h if k not in SEATS]
+    if unknown:
+        fail("handles: unknown seat " + ", ".join(sorted(unknown)))
+    res = dict(DEFAULT_HANDLES)
+    for seat, v in h.items():
+        v = str(v).strip()
+        if not v or " " in v:
+            fail(f"handles: bad handle for {seat}")
+        res[seat] = v if v.startswith("@") else "@" + v
+    if len(set(res.values())) != 4:
+        fail("handles: the four handles must be different")
+    return res
+
+
+def run_ends_utc(v):
+    """ISO-8601 with a zone -> 'YYYY-MM-DDTHH:MM:SSZ'. A time without a zone is refused: it is ambiguous."""
+    s = str(v).strip()
+    try:
+        d = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+    except ValueError:
+        fail(f"run_ends: not an ISO-8601 date and time: {s}")
+    if d.tzinfo is None:
+        fail("run_ends: needs a zone (for example 2026-12-21T17:00:00Z or ...+01:00); the job states it in UTC")
+    try:
+        now = float(os.environ.get("DF_NOW") or time.time())
+    except ValueError:
+        now = time.time()
+    if d.timestamp() <= now:
+        fail(f"run_ends is in the past ({s}): the run would close at its first look at the clock")
+    return d.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_hours_utc(v):
+    """Hours from now (DF_NOW replaces the clock) -> 'YYYY-MM-DDTHH:MM:00Z', to the minute."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 < v <= 336):
+        fail("run_hours must be a number of hours above 0 and at most 336 (the run's expected length)")
+    try:
+        now = float(os.environ.get("DF_NOW") or time.time())
+    except ValueError:
+        now = time.time()
+    end = int(now + v * 3600) // 60 * 60
+    return datetime.datetime.fromtimestamp(end, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def weights_text(v, stages):
+    """'1, 2, 3, 4' from a list of one positive number per stage; refused otherwise."""
+    if (not isinstance(v, list) or len(v) != stages
+            or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 < x < float("inf") for x in v)):
+        fail(f"stage_weights must be a list of {stages} positive numbers, one per stage in stage order (for example "
+             + str(list(range(1, stages + 1))) + ")")
+    return ", ".join(str(int(x)) if float(x).is_integer() else str(x) for x in v)
+
+
+def spec_files(package, track):
+    """{stage number: sorted specification files} for every stage with at least one file in the package."""
+    base = os.path.join(package, "challenges", track)
+    pats = [x.strip() for x in os.environ.get("DF_SPEC_PATTERNS", "").split(":") if x.strip()] or ["spec/stage-{n}.*"]
+    found = {}
+    for n in range(1, 100):
+        files = sorted({f for pat in pats for f in glob.glob(os.path.join(base, pat.replace("{n}", str(n)))) if os.path.isfile(f)})
+        if files:
+            found[n] = files
+    return found
+
+
+def spec_stages(package, track):
+    """Stage numbers that have at least one specification file in the package."""
+    return sorted(spec_files(package, track))
+
+
+def spec_line(files):
+    """The job's line naming each stage's specification files (names only, never their text): the dispatch of every
+    stage at once names the files, and the Lead opens each one only when its stage starts."""
+    ns = sorted(files)
+    one = all(len(files[n]) == 1 for n in ns)
+    first, last = (files[ns[0]][0], files[ns[-1]][0]) if ns else ("", "")
+    if one and len(ns) > 1 and all(os.path.dirname(files[n][0]) == os.path.dirname(first) for n in ns):
+        named = f"{first} to {os.path.basename(last)}"
+    else:
+        named = "; ".join(f"stage {n}: " + ", ".join(files[n]) for n in ns)
+    return ("- Specifications, one stage at a time: " + named + ". Each is opened only when its stage starts, and only "
+            "through the specification tool; no seat reads a later one before the stage before it is closed.")
+
+
+def simulator_off():
+    """The run's one switch for the seats' use of the package's simulator: DF_SIMULATOR_USE=off, set by the operator
+    in the shell that runs seatenv and this tool."""
+    return os.environ.get("DF_SIMULATOR_USE", "").strip().lower() == "off"
+
+
+def material_line(package, track, repo, stages):
+    """The job's line naming each stage's material besides its specification (DF_STAGE_MATERIAL; names only) and the
+    folder the specification tool releases it to; None when no material is configured or none is found."""
+    pats = [x.strip() for x in os.environ.get("DF_STAGE_MATERIAL", "").split(":") if x.strip()]
+    if not pats or simulator_off():
+        return None
+    base = os.path.join(package, "challenges", track)
+    mdir = os.environ.get("DF_MATERIAL_DIR") or os.path.join(os.path.dirname(os.path.realpath(repo)), "material")
+    seen, parts = set(), []
+    for n in range(1, stages + 1):
+        names = []
+        for pat in pats:
+            if "{n}" not in pat and n > 1:
+                continue
+            for f in sorted(glob.glob(os.path.join(base, pat.replace("{n}", str(n))))):
+                b = os.path.basename(f)
+                if os.path.isfile(f) and b not in seen and not (b.startswith(("test_", "conftest.")) or os.path.splitext(b)[0].endswith("_test")):
+                    seen.add(b); names.append(b)
+        if names:
+            parts.append(f"stage {n}: " + ", ".join(names))
+    if not parts:
+        return None
+    return ("- Stage material besides the specification, " + "; ".join(parts) + ". Like its specification, each is "
+            f"released when its stage opens: the specification tool copies it, read-only, into {mdir}; read it there.")
+
+
+def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__)
+        return
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("params")
+    ap.add_argument("--out")
+    ap.add_argument("--no-validate", action="store_true")
+    a = ap.parse_args()
+    try:
+        p = json.load(open(a.params))
+    except (OSError, ValueError) as e:
+        fail(f"cannot read parameters: {e}")
+    if not isinstance(p, dict):
+        fail("parameters must be a JSON object")
+    need = ["repo", "package", "track", "stages", "workdir", "machine"]
+    miss = [k for k in need if p.get(k) in (None, "")]
+    if miss:
+        fail("missing " + ", ".join(miss))
+    # A misspelt name would be dropped in silence, and the job cannot be corrected once it is sent.
+    unknown = sorted(str(k) for k in p if k not in KNOWN)
+    if unknown:
+        fail("unknown parameter " + ", ".join(unknown) + " (known: " + ", ".join(sorted(KNOWN)) + ")")
+    q = p.get("quality") or {}
+    ui = p.get("interface") or {}
+    for name, v in (("quality", q), ("interface", ui)):
+        if not isinstance(v, dict):
+            fail(f"{name} must be an object" + (" ({\"simulator\": COMMAND or \"none\"})" if name == "quality" else " (and it takes no data: leave it out)"))
+    # The operator decides at setup whether the package ships an official measuring tool: a command, or "none".
+    if "simulator" not in q:
+        fail('quality.simulator is missing: give the command of the official measuring tool of the package, '
+             'or "none" when the package ships no such tool (look before you answer: a seat that measures '
+             'with its own instrument does not see the figure the product is scored by)')
+    sim = q["simulator"].strip() if isinstance(q["simulator"], str) else ""
+    if not sim or any(ord(ch) < 32 or ord(ch) == 127 for ch in sim):
+        fail('quality.simulator must be a one-line command or "none"')
+    other = sorted(k for k in q if k not in ("simulator", "defined", "clamp"))
+    if other:
+        fail("quality takes only simulator and clamp; unknown: " + ", ".join(other))
+    if "clamp" in q and not isinstance(q["clamp"], bool):
+        fail("quality.clamp must be true or false: true when the official scorer counts a case under the baseline "
+             "as zero instead of taking points away")
+    if q.get("clamp") and sim.lower() == "none":
+        fail("quality.clamp needs quality.simulator: with no official tool there is no scorer to copy")
+    if sim.lower() == "none":
+        sim = ""
+    elif not a.no_validate:
+        import shlex, shutil
+        try:
+            first = shlex.split(sim)[0]
+        except (ValueError, IndexError):
+            fail("quality.simulator is not a command the shell can read")
+        if shutil.which(first) is None and not os.path.isfile(first):
+            fail(f'quality.simulator: "{first}" is neither a program on PATH nor an existing file '
+                 '(write "none" when the package ships no measuring tool)')
+    q = dict(q, simulator=sim)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z_0-9.\-]*", str(p["track"])):
+        fail("track must be the plain name of a track of the package")
+    notes = p.get("notes") or []
+    if isinstance(notes, str):
+        notes = [notes]
+    if not isinstance(notes, list) or any(not isinstance(n, str) or "\n" in n for n in notes):
+        fail("notes must be a list of one-line texts")
+    if isinstance(ui, dict) and "stages" in ui:
+        fail("interface.stages is not accepted: it would tell the seats which later stages have an interface "
+             "before those stages are open, and the job must announce nothing about a stage that is not open. "
+             "Remove it; the job always says 'only where a stage's specification asks for one'")
+    if isinstance(q, dict) and "defined" in q:
+        fail("quality.defined is not accepted: it would announce a measure of a stage that is not open yet. "
+             "Remove it; the job always says 'only where a stage's specification defines one' "
+             "(quality.simulator stays, as a command)")
+    if not isinstance(p["stages"], int) or isinstance(p["stages"], bool) or p["stages"] < 1:
+        fail("stages must be a whole number, 1 or more")
+    warns, files = [], {}
+    if a.no_validate:
+        warns.append("package not checked (--no-validate)")
+    else:
+        tdir = os.path.join(str(p["package"]), "challenges", str(p["track"]))
+        if not os.path.isdir(str(p["package"])):
+            fail(f"package not found: {p['package']}")
+        if not os.path.isdir(tdir):
+            have = sorted(d for d in os.listdir(os.path.join(str(p["package"]), "challenges"))
+                          if os.path.isdir(os.path.join(str(p["package"]), "challenges", d))) \
+                if os.path.isdir(os.path.join(str(p["package"]), "challenges")) else []
+            fail(f"track '{p['track']}' does not exist in the package" + (f" (tracks: {', '.join(have)})" if have else ""))
+        files = spec_files(str(p["package"]), str(p["track"]))
+        found = sorted(files)
+        if len(found) != p["stages"]:
+            fail(f"stages is {p['stages']} but the package has {len(found)} stage specification(s) for track "
+                 f"'{p['track']}'; a wrong count cannot be corrected after the job is sent")
+        if found != list(range(1, len(found) + 1)):
+            warns.append("stage specifications are not numbered 1.." + str(len(found)))
+    handles = handles_of(p)
+    if any(h.startswith("@OWNER/") for h in handles.values()):
+        warns.append("a handle is still the placeholder @OWNER/...: give your own owner handle in handles, or set it "
+                     "in mandates_src/_shared.md and run mandates_src/sync")
+    lead_md = os.path.join(str(p["repo"]), "mandates", "lead.md")
+    if os.path.isfile(lead_md):  # the seats and the message tool take the handles from the product's mandates
+        in_mandates = set(seats_line_handles(lead_md))
+        if in_mandates and in_mandates != set(handles.values()):
+            warns.append("the job's handles differ from the Seats line of " + lead_md + "; change the handles in "
+                         "mandates_src/_shared.md and run mandates_src/sync before new-run")
+    if p.get("run_ends") not in (None, "") and p.get("run_hours") not in (None, ""):
+        fail("give run_ends or run_hours, not both")
+    ends = run_ends_utc(p["run_ends"]) if p.get("run_ends") not in (None, "") else None
+    if p.get("run_hours") not in (None, ""):
+        ends = run_hours_utc(p["run_hours"])
+    weights = weights_text(p["stage_weights"], p["stages"]) if p.get("stage_weights") not in (None, "") else None
+    first_stage = p.get("first_stage", 1)
+    if isinstance(first_stage, bool) or not isinstance(first_stage, int) or not 1 <= first_stage <= p["stages"]:
+        fail(f"first_stage must be a whole number from 1 to {p['stages']}")
+    if weights and not ends:
+        warns.append("stage_weights without run_ends or run_hours: no stage end is computed until the Run ends line exists")
+    if weights and p["stages"] == 4:
+        warns.append("stage_weights with four stages: not used; the specification tool ends the stages by the plan of the run (A13, R-26)")
+
+    L = []
+    w = L.append
+    w(" ".join(handles[s] for s in SEATS))
+    w("")
+    w("JOB. This is the only message from a person in this run. Work by your mandates; nobody will answer questions.")
+    w("")
+    w("## Data")
+    w(f"- Result repository: {p['repo']} (branch main)" + (f", pushed to {p['repo_remote']}" if p.get("repo_remote") else "") + ".")
+    if first_stage > 1:
+        w(f"- Stages 1 to {first_stage - 1} are closed in STATUS.md, by an earlier run of this job; this run goes on from stage {first_stage}.")
+    w(f"- {p['stages']} stages. Work from {p['workdir']}. The specification and the official checks reach you only through the specification and check tools.")
+    if files:
+        w(spec_line(files))
+        mline = material_line(str(p["package"]), str(p["track"]), str(p["repo"]), p["stages"])
+        if mline:
+            w(mline)
+    w(f"- Machine: {p['machine']}.")
+    w("- Product form: " + (p["product"] if p.get("product") else "as the specification and the supplied check give it") + ".")
+    sim = isinstance(q, dict) and q.get("simulator") and not simulator_off()
+    w("- Quality measure: only where a stage's specification defines one"
+      + (f"; where it does, the package simulator is invoked as: {q['simulator']}" if sim else "")
+      + ("; the package ships a measuring tool, and this run does not use it: where a stage defines a measure, the seat "
+         "that owns the measure builds its own model and cases from the specification, and the quality and cycle tools "
+         "take that model's case command" if simulator_off() else "")
+      + ("; the official scorer counts a case under the baseline as zero, so every run of the quality tool takes --clamp"
+         if isinstance(q, dict) and q.get("simulator") and q.get("clamp") else "") + ".")
+    if simulator_off():
+        warns += [f"DF_SIMULATOR_USE=off and a note names the simulator: {n[:60]}" for n in notes if "simulator" in n.lower()]
+        notes = [n for n in notes if "simulator" not in n.lower()]
+    w("- Interface: only where a stage's specification asks for one.")
+    if ends:
+        w(f"- Run ends: {ends}.")
+    if weights:
+        w(f"- Stage weights: {weights}.")
+    w("")
+    w("## Tools (on PATH in every seat; each prints its usage with --help)")
+    tools = [
+        ("preflight tool", "dfpreflight SEAT"),
+        ("specification tool", "dfspec N [--copy DEST]"),
+        ("definition tool", "dfdefine new N | check N | update N | table N | seen N SET --with NEW -- COMMAND | cross N | plan N | selftest N ID -- COMMAND (cross N: what the verdict of a READY needs and still lacks)"),
+        ("gate tool", "dfgate G N [--rev REV] [--wait SECONDS] [--record]"),
+        ("commit tool", "dfcommit SEAT -m 'KIND stage N' -- PATHS"),
+        ("message tool", "dfmsg KIND N [PASS|BLOCK] [--rev REV]"),
+        ("stage tool", "dfstage new N | same REV_A REV_B N | best N | blocks N | restore N REV | view REV"),
+        ("check tool", f"dfcheck --repo {p['repo']} --rev REV --stage N --mode isolated"),
+        ("serving tool", "dfserve FOLDER [--env K=V]; dfserve --kill NAME; dfserve --start NAME"),
+        ("watch tool", "dfwatch [--max SECONDS] [--audit N] [--open [SEAT]]"),
+        ("machine lock", "dflock [--label TEXT] -- COMMAND"),
+        ("port tool", "dfport SEAT (a free local port of your own range)"),
+        ("quality tool", "dfquality --help"),
+        ("cycle tool", "dfcycle method | read N --idea TEXT --family LABEL --entry ENTRY --seen OBSERVATION | keep N | drop N | summary N | observe N --at CASE,STEP --trace FILE --better TEXT --says TEXT | queue N --add TEXT, --close ENTRY --seen OBSERVATION (fast readings for the quality lane's exploration; method: the method and what a diagnosis holds; --help)"),
+        ("case tool", "case N --id ID [--rev REV] [--case FILE] [--background] (the verifier's: whether a late case counts; --help)"),
+        ("improvement tool", "dfimprove measure N --patch PATCH | gate N [--rev REV] | status N (the quality lane; --help)"),
+        ("interface tool", "dfui --help"),
+        ("user walk tool", "dfwalk --help"),
+        ("report tool", "dfreport --help"),
+    ]
+    http = [
+        ("limit tool", "dflimit N [--rev REV | --folder DIR] (the stated limits as judged: declared resources, every declared bound at once, a margin; READY and PASS need a passing run; --declared, --runs-form, --help)"),
+        ("load tool", "dfload --url URL --prefill FILE --burst FILE [--sweep N1,N2,N3]"),
+        ("replay tool", "dfreplay CASES.json --url URL --key-header NAME"),
+        ("mutation tool", "dfmutate --help"),
+        ("encoding tool", "dfencode --help"),
+        ("ratchet tool", "dfratchet seal N | check N | status (inputs: verification/ratchet.txt)"),
+    ]
+    for name, cmd in tools:
+        w(f"- {name}: `{cmd}`")
+    w("")
+    w("For a product that answers HTTP requests:")
+    for name, cmd in http:
+        w(f"- {name}: `{cmd}`")
+    for n in notes:
+        w(f"- {n}")
+    w("")
+    w(f"Lead: run the preflight tool, then open stage {first_stage}.")
+    txt = "\n".join(L) + "\n"
+    for x in warns:
+        sys.stderr.write(f"WARN {x}\n")
+    if a.out:
+        with open(a.out, "w") as f:
+            f.write(txt)
+        print("STATUS ok")
+        print(f"JOB {a.out}")
+        print(f"WORDS {len(txt.split())}")
+        print(f"STAGES {p['stages']}")
+        if ends:
+            print(f"RUN_ENDS {ends}")
+        if weights:
+            print(f"STAGE_WEIGHTS {weights}")
+        print("SIMULATOR_USE " + ("off (no stage material, no simulator command in the job; run seatenv with the same setting)" if simulator_off() else "on"))
+    else:
+        sys.stdout.write(txt)
+
+
+if __name__ == "__main__":
+    main()

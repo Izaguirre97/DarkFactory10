@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""cleancheck WORKDIR REPO PACKAGE [--allow NAME]... [--tmp DIR]... [--min-free-gb 20] [--clean [--min-age MIN]]
+Operator gate "clean machine", before the job is sent.
+
+WORKDIR is the folder the seats work from. It passes when
+  1. WORKDIR holds only the run's repository, the seats' folders (seats/) and what --allow names:
+     no earlier product, no notes, no reference material within reach of a search;
+  2. PACKAGE is outside WORKDIR (the seats reach it only through the tools) and no copy of a
+     package lies inside WORKDIR;
+  3. no temporary files of earlier runs remain: entries named df* in the temporary folders
+     (default /tmp, plus each seat's own tmp folder; --tmp replaces /tmp), lock and holder files aside;
+  4. the disk of WORKDIR has at least --min-free-gb free (20);
+  5. no __pycache__ folder inside PACKAGE/challenges (compiled leftovers of an earlier run's imports of the stages'
+     material and tests).
+It prints what is in the way, one line each, and changes nothing: the operator removes it. With --clean it first
+removes, itself, the temporaries of 3 last modified --min-age minutes ago or more (60; lock and holder files never,
+nor anything newer: another job may be using it) and the __pycache__ folders of 5, one REMOVED line each after the
+STATUS line; what is left is reported as before.
+Exit code 0 when clean, 1 when not. A check that cannot be evaluated prints WARN and passes."""
+import argparse, os, shutil, subprocess, sys
+
+
+def real(p):
+    return os.path.realpath(os.path.expanduser(p))
+
+
+def inside(child, parent):
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def pycaches(pkg):
+    """__pycache__ folders inside the package's challenges folder."""
+    found, top = [], os.path.join(pkg, "challenges")
+    for root, dirs, _files in os.walk(top) if os.path.isdir(top) else []:
+        dirs[:] = [d for d in dirs if d not in (".git", ".venv", "venv", "node_modules")]
+        if "__pycache__" in dirs:
+            found.append(os.path.join(root, "__pycache__"))
+            dirs.remove("__pycache__")
+    return found
+
+
+def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("workdir")
+    ap.add_argument("repo")
+    ap.add_argument("package")
+    ap.add_argument("--allow", action="append", default=[])
+    ap.add_argument("--tmp", action="append", default=[])
+    ap.add_argument("--min-free-gb", type=float, default=20.0)
+    ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--min-age", type=float, default=60.0)
+    a = ap.parse_args()
+    wd, repo, pkg = real(a.workdir), real(a.repo), real(a.package)
+    bad, facts, warns, removed = [], [], [], []
+    if not os.path.isdir(wd):
+        print(f"STATUS fail working folder not found: {wd}")
+        return 1
+
+    if a.clean:  # leftovers of earlier runs, removed before they are counted below
+        import time
+        old = time.time() - a.min_age * 60
+        sdir = os.path.join(wd, "seats")
+        seat_tmps = [os.path.join(sdir, x, "tmp") for x in sorted(os.listdir(sdir))] if os.path.isdir(sdir) else []
+        gone = []
+        for t in [real(x) for x in (a.tmp or ["/tmp"])] + seat_tmps:
+            for e in sorted(os.listdir(t)) if os.path.isdir(t) else []:
+                p = os.path.join(t, e)
+                if t not in seat_tmps and not e.lower().startswith("df"):
+                    continue
+                if e.endswith((".lock", ".holder")):
+                    continue
+                try:
+                    if os.lstat(p).st_mtime > old:
+                        continue
+                    shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+                    gone.append(p)
+                except OSError as e2:
+                    warns.append(f"not removed {p}: {e2.strerror}")
+        for p in pycaches(pkg):
+            try:
+                shutil.rmtree(p)
+                gone.append(p)
+            except OSError as e2:
+                warns.append(f"not removed {p}: {e2.strerror}")
+        removed = ["REMOVED " + p for p in gone[:20]] + ([f"REMOVED ... and {len(gone) - 20} more"] if len(gone) > 20 else [])
+        facts.append(f"removed {len(gone)} leftover(s) of earlier runs")
+
+    # 1. only the repository and the seats' folders
+    try:
+        allowed = {"seats", ".claude"} | set(a.allow)
+        if inside(repo, wd) and repo != wd:
+            allowed.add(os.path.relpath(repo, wd).split(os.sep)[0])
+        else:
+            bad.append(f"repository {repo} is not inside the working folder")
+        extra = sorted(e for e in os.listdir(wd) if e not in allowed)
+        for e in extra[:8]:
+            bad.append(f"working folder holds '{e}' (not the repository, not a seat folder)")
+        if len(extra) > 8:
+            bad.append(f"... and {len(extra) - 8} more entries in the working folder")
+        sdir = os.path.join(wd, "seats")
+        if os.path.isdir(sdir):
+            for seat in sorted(os.listdir(sdir)):
+                for e in sorted(os.listdir(os.path.join(sdir, seat))) if os.path.isdir(os.path.join(sdir, seat)) else []:
+                    if e not in (".claude", "seat.env", "tmp"):
+                        bad.append(f"seat folder seats/{seat} holds '{e}'")
+        facts.append(f"working folder entries {len(os.listdir(wd))}, not allowed {len(extra)}")
+    except OSError as e:
+        warns.append(f"working folder not readable: {e.strerror}")
+
+    # 2. the package is out of reach
+    try:
+        if not os.path.isdir(pkg):
+            warns.append(f"package folder not found: {pkg}")
+        if inside(pkg, wd):
+            bad.append(f"package {pkg} is inside the working folder")
+        elif inside(wd, pkg):
+            bad.append(f"working folder is inside the package {pkg}")
+        copies = []
+        for root, dirs, _files in os.walk(wd):
+            depth = root[len(wd):].count(os.sep)
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv")] if depth < 5 else []
+            if os.path.basename(root) == "challenges" and any(os.path.isdir(os.path.join(root, d, "spec")) for d in dirs):
+                copies.append(root)
+        for c in copies[:3]:
+            bad.append(f"a copy of a package lies inside the working folder: {c}")
+        facts.append(f"package outside the working folder: {'no' if inside(pkg, wd) or inside(wd, pkg) else 'yes'}; copies inside {len(copies)}")
+    except OSError as e:
+        warns.append(f"package position not checked: {e.strerror}")
+
+    # 3. temporaries of earlier runs
+    try:
+        tmps = [real(t) for t in (a.tmp or ["/tmp"])]
+        sdir = os.path.join(wd, "seats")
+        seat_tmps = [os.path.join(sdir, s, "tmp") for s in sorted(os.listdir(sdir))] if os.path.isdir(sdir) else []
+        left = []
+        for t in tmps:
+            if not os.path.isdir(t):
+                continue
+            for e in sorted(os.listdir(t)):
+                if e.lower().startswith("df") and not e.endswith((".lock", ".holder")):
+                    left.append(os.path.join(t, e))
+        for t in seat_tmps:
+            if os.path.isdir(t):
+                left += [os.path.join(t, e) for e in sorted(os.listdir(t))]
+        for p in left[:8]:
+            bad.append(f"temporary of an earlier run: {p}")
+        if len(left) > 8:
+            bad.append(f"... and {len(left) - 8} more temporaries")
+        facts.append(f"temporaries of earlier runs {len(left)}")
+    except OSError as e:
+        warns.append(f"temporary folders not checked: {e.strerror}")
+
+    # 4. free space
+    try:
+        free = shutil.disk_usage(wd).free / (1024 ** 3)
+        if free < a.min_free_gb:
+            bad.append(f"free space {free:.0f} GB, below the minimum of {a.min_free_gb:.0f} GB")
+        facts.append(f"free space {free:.0f} GB (minimum {a.min_free_gb:.0f})")
+    except OSError as e:
+        warns.append(f"free space not measured: {e.strerror}")
+
+    # 5. compiled leftovers inside the package
+    try:
+        caches = pycaches(pkg)
+        for p in caches[:4]:
+            bad.append(f"compiled leftover inside the package: {p}")
+        facts.append(f"__pycache__ folders in the package {len(caches)}")
+    except OSError as e:
+        warns.append(f"package caches not checked: {e.strerror}")
+
+    # Facts about the repository (a new run starts from the setup commit only).
+    try:
+        n = subprocess.run(["git", "-C", repo, "rev-list", "--count", "--all"], capture_output=True, text=True, timeout=20)
+        stages = [e for e in os.listdir(repo) if e.startswith("stage-")] if os.path.isdir(repo) else []
+        if n.returncode == 0:
+            facts.append(f"repository commits {n.stdout.strip()}, stage folders {len(stages)}")
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    print("STATUS ok machine clean" if not bad else f"STATUS fail {len(bad)} thing(s) in the way")
+    for x in removed:
+        print(x)
+    for b in bad[:14]:
+        print("DIRTY " + b)
+    if len(bad) > 14:
+        print(f"MORE {len(bad) - 14} not listed")
+    for f in facts:
+        print("FACT " + f)
+    for w in warns:
+        print("WARN " + w)
+    if bad:
+        print("NEXT remove or move what is listed (the seats must not be running), then run this again")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        print("STATUS ok (not evaluated)")
+        print(f"WARN cleancheck could not finish: {type(e).__name__}: {e}")
+        sys.exit(0)

@@ -1,0 +1,1399 @@
+#!/usr/bin/env python3
+"""bandup [ROOM] [--dry-run] [options]
+Operator tool, run outside the room after a machine restart. Safe to run twice.
+
+Without ROOM: start docker and the room daemon (with the seats' own configuration and a clean
+environment) if they are not running, clear what a power cut leaves behind (a docker pid file with
+no docker, a git index.lock with no git), and show the four seats.
+
+With ROOM (the chat id): also restart every seat that has an unsettled message in that room and no
+live process, and write each action (UTC time, cause, command, result) to the incident log. Every unread (unsettled)
+message of a seat is written there once, "seat S: unread message ID since T", and "seat S: message ID read" once it
+is no longer unread (under the watch: with --state): the lead's watch tool ends its wait on an unread message of the lead (MODELO_V12 §11.57 c, R-40).
+Under the watch, a room that stands still for DF_WATCH_BLOCK_MIN minutes (operator.env, 40: no commit of any seat and the
+machine lock idle) gets one "BLOQUEO sala quieta" line per quiet spell, for the lead's STATUS.md (§11.57 f, i, R-42).
+With --relaunch, a dead quiet room (DF_WATCH_STALL_MIN, 20, min with no commit of any seat, the machine lock idle and
+no live process of any seat) gets its lead relaunched (`band restart`; its open work from git by its start hook, R-09),
+"QUIET room: lead relaunched" in the incident log, at most once every 30 min (60, 120 while no seat commits); with no
+commit of the lead DF_WATCH_TURN_MIN (15) min later, the stall owner (§11.57 i) is relaunched once (§11.58 b, R-45).
+A seat with a live process is never restarted, unless --restart-stale is given and the seat
+has had no commit of its own for --stale-min minutes. The live process is the one of the seat's session in that room
+(pid= of its row in `band sessions --as OWNER/PREFIXSEAT`): an idle process of the same seat that the daemon
+started for another room does not count. Only when the sessions cannot be read is a process with --name SEAT
+taken instead. The daemon counts as up only when `band preflight --json` says it runs (or, without JSON,
+when `band list` answers): preflight alone exits 0 with the daemon down. It never writes to the room or to the repository.
+
+Options
+  --dry-run            print what it would do (WOULD ...) and change nothing
+  --owner NAME         owner part of the seat handles (default DF_OWNER)
+  --prefix TEXT        handle prefix of the seats (default df-): handle = OWNER/PREFIXSEAT
+  --profile NAME       account profile; the host session is PROFILE-ROOM (default: default)
+  --repo PATH          product repository (default DF_REPO): index.lock cleanup, age of the last commit
+  --log FILE           incident log (default DF_INCIDENT_LOG or ~/df/incidents.log)
+  --daemon-log FILE    daemon log (default DF_DAEMON_LOG or ~/df/jamd.log)
+  --seats-config DIR   configuration directory of the seats (default DF_SEATS_HOME or ~/.claude-seats)
+  --settle S           seconds to wait after starting the daemon before looking at the seats (20)
+  --confirm S          a seat is restarted only if the condition still holds S seconds later (10)
+  --backoff --state F  growing wait between restarts of the same seat (state kept in F), 2, 4, 8, then 10 minutes
+                       (--backoff-base, --backoff-cap in seconds: 120, 600); used by vigia. With it, a seat with no
+                       live process that dies again before a commit of its own gets at most --dead-max (3) restarts per
+                       stage (the newest STAGE commit of --repo); then a REPORT line for the lead, no more restarts
+  --stale-min M        with --repo: report seats with an unsettled message, a live process and no commit of their own
+                       for M minutes (the repository's last commit when the seat has none yet)
+  --restart-stale      restart those seats too (off by default: it interrupts a turn)
+  --skip-docker        do not touch docker (a desktop docker manages itself)
+  --relaunch           with --repo and --state (vigia): relaunch a hung seat (live process) only after, in this order,
+                       SILENT (its oldest unsettled message waiting --silent-min, 15, minutes with no commit of its own
+                       since it arrived), a wake NOTE seen in the room: an unsettled message addressed to the seat
+                       (its handle in its mentions, recipients or text) that came once the work had waited those
+                       minutes; the watch tool's record that it generated the NOTE is not one (§11.48 a); with no
+                       visible addressee: no relaunch, written down), and --wake-min (10) minutes from that NOTE seen,
+                       unanswered, while it is not working: no CPU of
+                       its own process or of a child for --cpu-min (5) minutes, not holding the machine lock (DF_LOCK) nor
+                       waiting in its queue, no detached measurement of its own with a heartbeat younger than --beat-min
+                       (2) minutes. Once per fall: the fall ends with a commit of the seat; a second fall in the same
+                       stage is not relaunched, the incident log gets a REPORT line for the lead instead.
+                       Without --state it warns: no cap and no memory between looks (§11.37: a manual run, watched by a
+                       person). A restart that fails is written down with its count of failures in a row, and tried
+                       again at the next look. The lead has nobody to send it a NOTE (§11.48 d): SILENT and not
+                       working, it is relaunched without one. Every NOTE of the watch tool ends with "[watch signal KEY]";
+                       seen among a seat's unsettled messages, addressed to it, the incident log gets "seat S: NOTE KEY
+                       seen in the room" once: that turns the watch tool's signal off (SILENT, NOCONVERGE)
+Environment: DF_DAEMON_PATH (PATH the daemon and so the seats get), DF_SEAT_ENV (non-secret K=V lines for the
+seats, as seatenv reads it), DF_DAEMON_ENV_FILE (file with the
+proxy and certificate settings as K=V lines, for a start with no operator shell); for tests: DF_BAND
+(room client), DF_PS_CMD (process listing), DF_DOCKER_CMD, DF_DOCKER_PID, DF_DFUP, DF_NOW (clock).
+Exit code 0 when docker, the daemon and the four seats are there; 1 otherwise."""
+import argparse, datetime, json, os, re, shlex, subprocess, sys, time
+
+SEATS = ["lead", "builder", "verifier", "auditor"]
+HOME = os.path.expanduser("~")
+
+
+def now():
+    v = os.environ.get("DF_NOW", "")
+    try:
+        return float(v) if v else time.time()
+    except ValueError:
+        return time.time()
+
+
+def iso(t=None):
+    return datetime.datetime.fromtimestamp(now() if t is None else t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run(cmd, timeout=60, env=None):
+    """(rc, stdout+stderr). rc 127 when the command cannot run at all."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except Exception as e:  # noqa: BLE001  the operator tool reports, it does not crash
+        return 127, str(e)
+
+
+class Ctx:
+    def __init__(self, a):
+        self.a = a
+        self.band = shlex.split(os.environ.get("DF_BAND", "band"))
+        self.lines = []
+        self.warns = []
+        self.pids = {}
+
+    def fact(self, s):
+        self.lines.append("FACT " + s)
+
+    def warn(self, s):
+        self.warns.append("WARN " + s)
+
+    def incident(self, cause, command, result):
+        line = f"{iso()} | {cause} | {command} | {result}"
+        if self.a.dry_run:
+            self.lines.append("WOULD log " + line)
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.a.log)), exist_ok=True)
+            with open(self.a.log, "a") as f:
+                f.write(line + "\n")
+        except OSError as e:
+            self.warn(f"incident log not written: {e}")
+        self.lines.append("ACTION " + line)
+
+    def act(self, cause, cmd, timeout=120, env=None, background=False):
+        """Run a state-changing command (or print it with --dry-run) and record it."""
+        text = " ".join(shlex.quote(c) for c in cmd)
+        if self.a.dry_run:
+            self.lines.append(f"WOULD {text}   ({cause})")
+            return 0
+        if background:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(self.a.daemon_log)), exist_ok=True)
+                dl = open(self.a.daemon_log, "a")
+                subprocess.Popen(cmd, stdout=dl, stderr=dl, stdin=subprocess.DEVNULL, env=env, cwd=HOME, start_new_session=True)
+                rc = 0
+            except Exception as e:  # noqa: BLE001
+                rc = 127
+                self.warn(f"could not start {cmd[0]}: {e}")
+        else:
+            rc, _ = run(cmd, timeout=timeout, env=env)
+        self.incident(cause, text, f"rc={rc}")
+        return rc
+
+
+def processes():
+    """[(pid, ppid, args)] or None when the listing cannot be read."""
+    cmd = shlex.split(os.environ.get("DF_PS_CMD", "ps -eo pid=,ppid=,args="))
+    rc, o = run(cmd, timeout=20)
+    if rc != 0:
+        return None
+    res = []
+    for line in o.splitlines():
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(.*)", line)
+        if m:
+            res.append((int(m.group(1)), int(m.group(2)), m.group(3)))
+    return res
+
+
+def has_proc(procs, name):
+    return any(os.path.basename(args.split()[0]) == name for _, _, args in procs if args.split())
+
+
+def seat_alive(procs, seat, prefix):
+    """A seat's turn runs as an agent process started with --name SEAT."""
+    names = {seat, prefix + seat}
+    for _, _, args in procs:
+        toks = args.split()
+        if not toks or "claude" not in os.path.basename(toks[0]):
+            continue
+        for i, t in enumerate(toks[:-1]):
+            if t == "--name" and (toks[i + 1] in names or toks[i + 1].endswith("-" + seat)):
+                return True
+    return False
+
+
+def room_pid(c, handle):
+    """pid of the seat's session in the run room, from `band sessions --as HANDLE`: an int, 0 when the room has no
+    session of the seat or its row says pid=-, None when the sessions cannot be read."""
+    rc, o = run(c.band + ["sessions", "--as", handle], timeout=30)
+    if rc != 0:
+        return None
+    host = f"{c.a.profile}-{c.a.room}"
+    for line in o.splitlines():
+        toks = line.split()
+        if toks and (toks[0] == host or f"room={c.a.room}" in toks):
+            m = re.search(r"(?<!\S)pid=(\d+)", line)
+            return int(m.group(1)) if m else 0
+    return 0
+
+
+def daemon_answers(c):
+    """True when the room daemon answers. `band preflight` exits 0 even with the daemon down, so its JSON
+    is read: daemon.kind must be "running". Without JSON, `band list` must exit 0."""
+    rc, o = run(c.band + ["preflight", "--json"], timeout=20)
+    if rc == 0 and "{" in o:
+        try:
+            d, _ = json.JSONDecoder().raw_decode(o[o.index("{"):])
+            kind = (d.get("daemon") or {}).get("kind") if isinstance(d, dict) else None
+            if kind:
+                return kind == "running"
+        except ValueError:
+            pass
+    return run(c.band + ["list"], timeout=30)[0] == 0
+
+
+DAEMON_PATH = "/opt/node22/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+def daemon_env(a):
+    keep = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]
+    env = {k: os.environ[k] for k in keep if os.environ.get(k)}
+    envfile = os.environ.get("DF_DAEMON_ENV_FILE", "")
+    if envfile:
+        try:
+            for line in open(envfile):
+                k, sep, v = line.strip().partition("=")
+                if sep and k in keep:  # only the proxy and certificate settings are taken from the file
+                    env[k] = v.strip().strip("'\"")
+        except OSError:
+            pass
+    # DF_SEAT_ENV (the file seatenv also reads): non-secret NAME=VALUE lines every seat process inherits.
+    seatfile = os.environ.get("DF_SEAT_ENV", "")
+    if seatfile:
+        try:
+            for line in open(seatfile):
+                k, sep, v = line.strip().partition("=")
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[7:].strip()
+                if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", k) or k in ("HOME", "PATH", "LANG") \
+                        or k.startswith("CLAUDE") or re.search(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|PRIVATE", k, re.I):
+                    continue  # never a secret, never what the daemon itself needs
+                env[k] = v.strip().strip("'\"")
+        except OSError:
+            pass
+    # MODELO_V12 §11.57 g, i (R-43): the daemon's PATH never names /opt/dfwrap (mt3/mt4's wrapper rewrote each Dockerfile
+    # with the machine's certificate: the seats' image was not the judges'); the seats' docker is /usr/bin/docker.
+    path = ":".join(d for d in (os.environ.get("DF_DAEMON_PATH") or DAEMON_PATH).split(":") if d and d.rstrip("/") != "/opt/dfwrap")
+    env.update({"HOME": HOME, "PATH": path,
+                "CLAUDE_CONFIG_DIR": a.seats_config, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "LANG": "C.UTF-8"})
+    return env
+
+
+def ensure_docker(c, procs):
+    a = c.a
+    if a.skip_docker:
+        return True
+    rc, _ = run(shlex.split(os.environ.get("DF_DOCKER_CMD", "docker")) + ["info"], timeout=30)
+    if rc == 0:
+        return True
+    pidf = os.environ.get("DF_DOCKER_PID", "/var/run/docker.pid")
+    if os.path.exists(pidf) and procs is not None and not has_proc(procs, "dockerd"):
+        if a.dry_run:
+            c.lines.append(f"WOULD rm {pidf}   (stale docker pid file, no docker daemon)")
+        else:
+            try:
+                os.remove(pidf)
+                c.incident("stale docker pid file, no docker daemon", f"rm {pidf}", "removed")
+            except OSError as e:
+                c.warn(f"could not remove {pidf}: {e}")
+    dfup = os.environ.get("DF_DFUP") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools", "dfup")
+    if not os.path.exists(dfup):
+        c.warn("docker does not answer and the docker start tool is not next to this script")
+        return False
+    rc = c.act("docker not running", [os.path.normpath(dfup)], timeout=90)
+    return rc == 0 or a.dry_run
+
+
+def ensure_daemon(c, procs):
+    """True when the daemon answers (or would be started). Sets c.started."""
+    a = c.a
+    c.started = False
+    if procs is None:  # cannot tell whether it runs: never start a second one
+        ok = daemon_answers(c)
+        if not ok:
+            c.warn("the daemon does not answer and the process listing is not readable; it was not started")
+        return ok
+    if has_proc(procs, "jamd"):
+        return True
+    rc = c.act("room daemon not running", ["jamd"], env=daemon_env(a), background=True)
+    if a.dry_run:
+        return True
+    if rc != 0:
+        return False
+    c.started = True
+    for _ in range(30):
+        if daemon_answers(c):
+            return True
+        time.sleep(1)
+    c.warn("the daemon was started but the readiness check did not pass in 30 s")
+    return False
+
+
+def clean_index_lock(c, procs):
+    a = c.a
+    if not a.repo:
+        return
+    rc, o = run(["git", "-C", a.repo, "rev-parse", "--absolute-git-dir"], timeout=20)
+    if rc != 0:
+        c.warn("repository not readable; index.lock not checked")
+        return
+    lock = os.path.join(o.strip().splitlines()[0], "index.lock")
+    if not os.path.exists(lock):
+        return
+    try:
+        age = time.time() - os.path.getmtime(lock)
+    except OSError:
+        return
+    if procs is None or has_proc(procs, "git") or age < 60:
+        c.fact(f"index.lock present, left alone (age {int(age)} s, git running or lock recent)")
+        return
+    if a.dry_run:
+        c.lines.append(f"WOULD rm {lock}   (orphan index.lock, no git process, age {int(age)} s)")
+        return
+    try:
+        os.remove(lock)
+        c.incident(f"orphan index.lock, no git process, age {int(age)} s", f"rm {lock}", "removed")
+    except OSError as e:
+        c.warn(f"could not remove {lock}: {e}")
+
+
+def failed_redeliveries(path):
+    """Peers with 're-deliver failed' since the last daemon start: {handle: message id}."""
+    res, last_peer = {}, None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if "jamd starting" in line:
+                    res, last_peer = {}, None
+                m = re.search(r"re-delivering un-acked queue to host peer=\S*?/(\S+)", line)
+                if m:
+                    last_peer = m.group(1)
+                elif "re-deliver failed" in line and last_peer:
+                    mm = re.search(r"msg=(\S+)", line)
+                    res[last_peer] = mm.group(1) if mm else "?"
+    except OSError:
+        return None
+    return res
+
+
+def unsettled(c, handle):
+    """Number of unsettled messages of the seat in the room, or None when it cannot be read."""
+    rc, o = run(c.band + ["inbox", "--as", handle, "--room", c.a.room, "--json-lines"], timeout=30)
+    if rc != 0:
+        return None
+    n = 0
+    for line in o.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                json.loads(line)
+                n += 1
+            except ValueError:
+                pass
+    return n
+
+
+def last_commit_age_min(repo, seat=None):
+    """Minutes since the last commit of the repository, or of one seat (author SEAT@factory.local, as the commit
+    tool writes it); None when there is none or it cannot be read."""
+    rc, o = run(["git", "-C", repo, "log", "--all", "-1", "--format=%ct"] + ([f"--author={seat}@factory.local"] if seat else []), timeout=20)
+    try:
+        return (now() - int(o.strip().splitlines()[0])) / 60.0 if rc == 0 else None
+    except (ValueError, IndexError):
+        return None
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path, st):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def wait_s(count, base, cap):
+    """Seconds to wait after the count-th restart of a seat before the next one."""
+    return min(base * (2 ** max(count - 1, 0)), cap)
+
+
+def forget_healthy(a, first, cand):
+    """A seat seen with nothing unsettled starts again from the shortest wait."""
+    if not (a.backoff and a.state) or a.dry_run:
+        return
+    st = load_state(a.state)
+    gone = [s for s in SEATS if s in st and s not in cand and first[s][0] == 0]
+    if gone:
+        for s in gone:
+            st.pop(s)
+        save_state(a.state, st)
+
+
+def look(c, procs, redel):
+    """Per seat: (unsettled count or None, alive or None, cause text)."""
+    a, res = c.a, {}
+    for seat in SEATS:
+        handle = f"{a.owner}/{a.prefix}{seat}"
+        n = unsettled(c, handle)
+        pid = room_pid(c, handle)
+        if procs is None:
+            alive = None
+        elif pid is None:  # sessions not readable: any process of the seat, whatever its room
+            alive = seat_alive(procs, seat, a.prefix)
+        else:
+            alive = pid > 0 and any(p == pid for p, _, _ in procs)
+        cause = ""
+        if n is None:
+            mid = (redel or {}).get(a.prefix + seat)
+            if mid:
+                n, cause = 1, f"queue not readable; daemon log says re-deliver failed msg={mid[:8]}"
+        elif n > 0:
+            cause = f"{n} unsettled message(s)"
+        res[seat] = (n, alive, cause)
+        if procs is not None:
+            c.pids[seat] = (pid if pid and alive else seat_pid(procs, seat, a.prefix) if pid is None else 0) or 0
+    return res
+
+
+def seat_pid(procs, seat, prefix):
+    """pid of the seat's agent process started with --name SEAT (when the room sessions cannot be read), else 0."""
+    names = {seat, prefix + seat}
+    for pid, _, args in procs:
+        toks = args.split()
+        if not toks or "claude" not in os.path.basename(toks[0]):
+            continue
+        for i, t in enumerate(toks[:-1]):
+            if t == "--name" and (toks[i + 1] in names or toks[i + 1].endswith("-" + seat)):
+                return pid
+    return 0
+
+
+# ---------- R-08 (C9): relaunch a hung seat, only after SILENT, its wake NOTE and 10 minutes, once per fall
+PROC = "/proc"
+
+
+def proc_table():
+    """{pid: (ppid, cpu ticks of the process itself, cpu ticks of its reaped children)} from /proc, or None."""
+    res = {}
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return None
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC, n, "stat")) as f:
+                st = f.read()
+            f_ = st[st.rindex(")") + 2:].split()
+            res[int(n)] = (int(f_[1]), int(f_[11]) + int(f_[12]), int(f_[13]) + int(f_[14]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return res
+
+
+def descendants(table, root):
+    kids, out_, todo = {}, set(), [root]
+    for pid, (ppid, _, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            if k not in out_:
+                out_.add(k)
+                todo.append(k)
+    return out_
+
+
+def cpu_sample(table, root):
+    """{pid: ticks} of the seat's process itself ("self", MODELO_V12 §11.27) and of its child processes, plus the ticks
+    of the children the seat process already reaped."""
+    smp = {str(p): table[p][1] + table[p][2] for p in descendants(table, root) if p in table}
+    if root in table:
+        smp["self"] = table[root][1]
+        smp["reaped"] = table[root][2]
+    return smp
+
+
+def as_pid(v):
+    """A pid as a positive int, else 0 (absent, 0, negative or not a number)."""
+    try:
+        p = int(str(v).strip())
+    except (TypeError, ValueError):
+        return 0
+    return p if p > 0 else 0
+
+
+def pid_alive(pid):
+    pid = as_pid(pid)
+    if not pid:
+        return False   # never kill(0, 0): that is the caller's own process group, always "alive"
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def lock_use(seat, prefix, mine):
+    """Why the seat counts as working on the machine lock: it holds it (the holder's pid is the seat's process or one
+    of its children), or it has a live request in the queue (the ticket names the seat, or its pid is the seat's
+    process or one of its children). '' if not. Read only: the lock files of dflock (DF_LOCK) are never written here."""
+    lock = os.environ.get("DF_LOCK") or "/tmp/df-lock.lock"
+    names = {seat, prefix + seat}
+    try:
+        h = open(lock + ".holder").read().strip()
+    except OSError:
+        h = ""
+    m = re.search(r"\bpid (\d+)\b", h)
+    if m and as_pid(m.group(1)) in mine and pid_alive(m.group(1)):
+        return "it holds the machine lock"
+    try:
+        qs = [os.path.join(lock + ".q", n) for n in os.listdir(lock + ".q") if n.endswith(".json")]
+    except OSError:
+        qs = []
+    for q in qs:
+        try:
+            t = json.load(open(q))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(t, dict):
+            continue
+        tp = as_pid(t.get("pid"))
+        if (t.get("seat") in names or tp in mine) and pid_alive(tp):
+            return "it has a request in the lock queue"
+    return ""
+
+
+def detached_live(repo, seat, prefix, beat_min):
+    """Id of a detached measurement of the seat whose receipt has no done and a heartbeat younger than beat_min, or ''."""
+    rc, o = run(["git", "-C", repo, "rev-parse", "--absolute-git-dir"], timeout=20)
+    if rc != 0:
+        return ""
+    d = os.path.join(o.strip().splitlines()[0], "df", "runs")
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".json")]
+    except OSError:
+        return ""
+    for n in names:
+        try:
+            r = json.load(open(os.path.join(d, n)))
+            if isinstance(r, dict) and r.get("seat") in (seat, prefix + seat) and r.get("state") != "done" \
+                    and now() - float(r.get("beat") or 0) < beat_min * 60:
+                return str(r.get("id") or n[:-5])
+        except (OSError, ValueError, TypeError):
+            continue
+    return ""
+
+
+ADDR_KEYS = ("mentions", "mention", "to", "recipients", "text", "body", "content", "message")
+
+
+# MODELO_V12 §11.36, §11.48 a, b: the watch tool (tools/dfwatch) records in this incident log each NOTE it generates for
+# the lead to send ("seat S: wake NOTE generated by the watch tool for HANDLE ... [watch signal KEY]"). Generated is not
+# sent: the watch counts a NOTE only when it sees it in the room, among the seat's unsettled messages, addressed to the
+# seat. Each NOTE of the watch tool ends with "[watch signal KEY]"; when the watch sees one addressed to the seat it
+# writes "seat S: NOTE KEY seen in the room" once, and that turns the signal off (SILENT, NOCONVERGE).
+NOTE_MARK = re.compile(r"\[watch signal ([\w.\-]+)\]")
+
+
+def seen_keys(path, seat):
+    """Signal keys whose NOTE the watch already saw in the room for the seat (its 'NOTE KEY seen' lines)."""
+    res = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for l in f:
+                p = [x.strip() for x in l.split(" | ", 3)]
+                m = re.match(r"^seat (lead|builder|verifier|auditor): NOTE (\S+) seen in the room\b", p[1]) if len(p) == 4 else None
+                if m and m.group(1) == seat:
+                    res.add(m.group(2))
+    except OSError:
+        pass
+    return res
+
+
+def note_seen(c, seat, ids):
+    """Write once in the incident log each watch-tool NOTE seen among the seat's unsettled messages, addressed to it."""
+    done = seen_keys(c.a.log, seat)
+    for i, v in ids.items():
+        if v[0] is not True:
+            continue
+        for key in v[2]:
+            if key not in done:
+                c.incident(f"seat {seat}: NOTE {key} seen in the room, addressed to it ({i})", "none (observed only)",
+                           f"signal {key} of the watch tool answered by the lead")
+                done.add(key)
+
+
+def failed_restart(c, rec, seat, rc):
+    """A restart that failed: written down (R8) with its count of failures in a row, never a silent loop."""
+    k = int(rec.get("failed", 0)) + 1
+    if not c.a.dry_run:
+        rec["failed"] = k
+    c.incident(f"seat {seat}: restart failed (rc={rc}), {k} failure(s) in a row", "none", "tried again at the next look")
+    c.warn(f"seat {seat}: the restart failed (rc={rc}), {k} in a row; tried again at the next look")
+
+
+def addressed(m, handle):
+    """True when the message names the seat (its handle, with or without @, in its mentions, recipients or text),
+    False when it can be read and does not, None when the room client shows no addressee or text at all."""
+    if not isinstance(m, dict) or not any(k in m for k in ADDR_KEYS):
+        return None
+    parts = []
+
+    def take(v):
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                take(x)
+        elif isinstance(v, dict):
+            for x in v.values():
+                take(x)
+    for k in ADDR_KEYS:
+        take(m.get(k))
+    text = " ".join(parts).lower()
+    return re.search(r"(?<![\w./-])@?" + re.escape(handle.lower()) + r"(?![\w-])", text) is not None
+
+
+def sent_at(m):
+    """Arrival time of a message when the room client shows one (epoch seconds or ISO 8601), else None."""
+    if not isinstance(m, dict):
+        return None
+    for k in ("ts", "created_at", "sent_at", "time", "timestamp"):
+        v = m.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v) / (1000.0 if v > 1e11 else 1.0)
+        if isinstance(v, str) and v.strip():
+            try:
+                return datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                try:
+                    return float(v)
+                except ValueError:
+                    continue
+    return None
+
+
+def inbox_ids(c, handle):
+    """{id: (addressed to the seat True | False | None not visible, arrival time or None, [signal keys of the watch tool
+    it carries])} of the seat's unsettled messages in the room, or None when they cannot be read."""
+    rc, o = run(c.band + ["inbox", "--as", handle, "--room", c.a.room, "--json-lines"], timeout=30)
+    if rc != 0:
+        return None
+    ids = {}
+    for line in o.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            key = str(m.get("id") or m.get("message_id") or line) if isinstance(m, dict) else line
+            ids[key] = (addressed(m, handle), sent_at(m), NOTE_MARK.findall(json.dumps(m)) if isinstance(m, dict) else [])
+    return ids
+
+
+# MODELO_V12 §11.57 c, R-40: the watch writes in its incident log each unread (unsettled) message of a seat, with its id
+# and its time, as soon as it sees it, and once more when it is no longer unread. The lead's watch tool (tools/dfwatch)
+# reads these lines: an unread message of the lead older than 3 min ends its wait (end the turn: the room delivers
+# only between turns). Only reading it turns that off, never a commit.
+UNREAD = re.compile(r"^seat (lead|builder|verifier|auditor): unread message (\S+) since (\S+)")
+READ = re.compile(r"^seat (lead|builder|verifier|auditor): message (\S+) read\b")
+
+
+def msg_id(i):
+    return re.sub(r"[\s|]+", "_", str(i))[:120] or "?"
+
+
+def unread_logged(path, seat):
+    """{id: since} of the seat's messages the incident log has as unread (no later 'read' line)."""
+    res = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for l in f:
+                p = [x.strip() for x in l.split(" | ", 3)]
+                if len(p) != 4:
+                    continue
+                m = UNREAD.match(p[1])
+                if m and m.group(1) == seat:
+                    res[m.group(2)] = m.group(3)
+                    continue
+                m = READ.match(p[1])
+                if m and m.group(1) == seat:
+                    res.pop(m.group(2), None)
+    except OSError:
+        pass
+    return res
+
+
+def log_unread(c, first):
+    """R-40: per seat whose unsettled messages can be read, an 'unread message ID since T' line for each new one (T: the
+    room's time when it shows one, else now) and a 'message ID read' line for each one logged that is no longer there.
+    Under the watch only (a state file, as vigia runs it): a manual look writes nothing when nothing is wrong."""
+    if not c.a.state:
+        return
+    for seat in SEATS:
+        n = first[seat][0]
+        if n is None:
+            continue
+        ids = inbox_ids(c, f"{c.a.owner}/{c.a.prefix}{seat}") if n else {}
+        if ids is None or (n and not ids):
+            continue
+        logged = unread_logged(c.a.log, seat)
+        now_ids = {msg_id(i): v for i, v in ids.items()}
+        for i, v in sorted(now_ids.items(), key=lambda x: (x[1][1] or 0, x[0])):
+            if i not in logged:
+                c.incident(f"seat {seat}: unread message {i} since {iso(v[1] if v[1] is not None else now())}",
+                           "none (seen in the room)", "for the lead's watch tool (R-40)" if seat == "lead" else "noted")
+        for i in sorted(set(logged) - set(now_ids)):
+            c.incident(f"seat {seat}: message {i} read", "none (seen in the room)", "no longer unread")
+
+
+# MODELO_V12 §11.57 f, i, R-42: when the room stands still for DF_WATCH_BLOCK_MIN minutes (the operator's, operator.env;
+# 40 = the lead's EVENT stall at 20 plus 20 more): no commit of any seat and no take of the machine lock in progress or
+# queued, the watch writes 'BLOQUEO sala quieta' in its incident log, once per quiet spell (the time of the last commit
+# names it). The lead's watch tool shows it and the lead puts it in STATUS.md (Open risks). No live seat is relaunched.
+BLOCK_DEFAULT_MIN = 40.0   # stands in only when neither the environment nor REPO/tools/operator.env gives it
+
+
+def operator_value(repo, name):
+    v = os.environ.get(name)
+    if v is None and repo:
+        try:
+            with open(os.path.join(repo, "tools", "operator.env"), encoding="utf-8") as f:
+                for l in f:
+                    k, _, val = l.strip().partition("=")
+                    if k.strip() == name:
+                        v = val.strip()
+        except OSError:
+            pass
+    return v
+
+
+def block_min(repo):
+    try:
+        v = float(operator_value(repo, "DF_WATCH_BLOCK_MIN") or BLOCK_DEFAULT_MIN)
+        return v if v > 0 else BLOCK_DEFAULT_MIN
+    except ValueError:
+        return BLOCK_DEFAULT_MIN
+
+
+def lock_idle(repo):
+    """True when the run's machine lock is free and nobody waits (REPO/tools/dflock --status); None when unknown."""
+    tool = os.path.join(repo, "tools", "dflock")
+    if not os.path.isfile(tool):
+        return None
+    rc, o = run([tool, "--status"], timeout=30)
+    lines = o.splitlines()
+    if rc != 0 or not lines or not lines[0].startswith("STATUS "):
+        return None
+    return lines[0].strip() == "STATUS free" and not any(l.startswith("TICKET") for l in lines)
+
+
+def log_block(c):
+    a = c.a
+    if not (a.repo and a.state):
+        return
+    rc, o = run(["git", "-C", a.repo, "log", "-1", "--format=%ct", "--author=@factory.local>"], timeout=20)
+    try:
+        last = int(o.split()[0]) if rc == 0 else None
+    except (ValueError, IndexError):
+        last = None
+    if last is None:
+        return
+    mins = (now() - last) / 60.0
+    if mins < block_min(a.repo) or lock_idle(a.repo) is not True:
+        return
+    since = iso(last)
+    try:
+        with open(a.log, encoding="utf-8", errors="replace") as f:
+            if any(" | BLOQUEO sala quieta" in l and f"(since {since})" in l for l in f):
+                return
+    except OSError:
+        pass
+    c.incident(f"BLOQUEO sala quieta: no commit of any seat for {int(mins)} min (since {since}) and no take of the machine "
+               "lock in progress or queued", "none (no live seat is relaunched)", "for the lead's STATUS.md (Open risks, R-42)")
+
+
+def commit_time(repo, seat=None):
+    rc, o = run(["git", "-C", repo, "log", "--all", "-1", "--format=%ct"] + ([f"--author={seat}@factory.local"] if seat else []), timeout=20)
+    try:
+        return int(o.strip().splitlines()[0]) if rc == 0 else None
+    except (ValueError, IndexError):
+        return None
+
+
+def stage_of(repo):
+    """Number of the newest 'STAGE stage N' commit, or None."""
+    rc, o = run(["git", "-C", repo, "log", "--all", "--format=%s", "--grep=^STAGE stage [0-9][0-9]*$"], timeout=20)
+    nums = [int(m.group(1)) for m in (re.match(r"^STAGE stage (\d+)$", l.strip()) for l in o.splitlines()) if m] if rc == 0 else []
+    return max(nums) if nums else None
+
+
+def relaunch_hung(c, first):
+    """R-08 and MODELO_V12 §11 (C9). A seat with a live process is relaunched only when, in this order:
+    SILENT (§11.26): its oldest unsettled message arrived --silent-min (15) minutes ago (counted from its relaunch when
+    it had one) and it has made no commit of its own since; the time since its last commit does not count.
+    A wake NOTE (§11.13, §11.28): an unsettled message that names the seat and arrived --silent-min minutes or more after
+    that oldest message (it may already be in the queue when the SILENT is first seen); a message whose addressee the
+    room client does not show is not a NOTE: no relaunch, written down. The watch tool's record that it generated the
+    NOTE is not the NOTE: only the one seen in the room counts (§11.48 a). The lead has no NOTE (nobody to send it,
+    §11.48 d): SILENT is enough, then the same conditions of work.
+    --wake-min (10) minutes with that NOTE unanswered, and all that time not working: no CPU of the seat's own process
+    or of its children for --cpu-min (5) minutes, not holding the machine lock nor waiting in its queue, no detached
+    measurement of its own with a live heartbeat.
+    Once per fall: the fall ends with a commit of the relaunched seat; if it falls again in the same stage before that,
+    it is not relaunched again: the incident log gets a REPORT line (the lead's action). Nothing is written to the room
+    or to the product repository; the state lives in the watch's state file. Arrival times are the room client's when
+    it shows them, else the first look of the watch that saw the message (later, never earlier, than the real one)."""
+    a = c.a
+    if not (a.repo and a.state):
+        c.warn("relaunch of hung seats needs --repo and --state; not evaluated")
+        return
+    st = load_state(c9_state(a))
+    r8 = st.get("r08") if isinstance(st.get("r08"), dict) else {}
+    t, table = now(), proc_table()
+    stage = stage_of(a.repo)
+    quiet = ("arr", "silent", "notes", "blind")
+    for seat in SEATS:
+        rec = r8.get(seat) if isinstance(r8.get(seat), dict) else {}
+        n, alive, _ = first[seat]
+        pid = c.pids.get(seat) or 0
+        handle = f"{a.owner}/{a.prefix}{seat}"
+        own = commit_time(a.repo, seat)
+        # the fall ends when the relaunched seat commits
+        fall = rec.get("fall") if isinstance(rec.get("fall"), dict) else None
+        if fall and own is not None and own > float(fall.get("at") or 0):
+            c.incident(f"seat {seat}: back after its relaunch (commit)", "none (observed only)", "fall over")
+            rec.pop("fall", None)
+            rec.pop("reported", None)
+            fall = None
+        # CPU of the seat's process and of its children, sampled at every look while the process lives
+        if alive and pid and table is not None and pid in table:
+            smp = cpu_sample(table, pid)
+            old = rec.get("cpu") if rec.get("pid") == pid else None
+            if old is None:
+                rec.update(pid=pid, cpu=smp, cpu_from=t, cpu_last=None)
+            else:
+                if any(v > old.get(k, 0) for k, v in smp.items()):
+                    rec["cpu_last"] = t
+                rec["cpu"] = smp
+        else:
+            for k in ("pid", "cpu", "cpu_from", "cpu_last"):
+                rec.pop(k, None)
+        ids = inbox_ids(c, handle) if (n and alive is True and pid) else {}
+        if ids is None:
+            c.warn(f"seat {seat}: unsettled messages not readable; hung-seat check left alone")
+            r8[seat] = rec
+            continue
+        if not a.dry_run:
+            note_seen(c, seat, ids)
+        arr = rec.get("arr") if isinstance(rec.get("arr"), dict) else {}
+        arr = {i: arr.get(i, ids[i][1] if ids[i][1] is not None else t) for i in ids}
+        if not arr:
+            if rec.get("silent") and alive is True and pid and not n and not a.dry_run:   # H9: its messages all settled with no commit: the SILENT is over
+                c.incident(f"seat {seat}: back, no unsettled message left (no commit of its own)", "none (observed only)", "SILENT over")
+            for k in quiet:
+                rec.pop(k, None)
+            if rec:
+                r8[seat] = rec
+            else:
+                r8.pop(seat, None)
+            continue
+        rec["arr"] = arr
+        oldest = min(arr.values())
+        start = max(oldest, float((fall or {}).get("at") or 0))
+        silent_min = (t - start) / 60.0
+        if silent_min < a.silent_min or (own is not None and own >= oldest):
+            for k in ("silent", "notes", "blind"):
+                rec.pop(k, None)
+            if own is not None and own >= oldest:
+                c.fact(f"seat {seat}: a commit of its own since its oldest unsettled message; not SILENT")
+            r8[seat] = rec
+            continue
+        if not rec.get("silent"):
+            rec["silent"] = t
+            c.incident(f"SILENT seat {seat}: oldest of {len(ids)} unsettled message(s) waiting {int(silent_min)} min, "
+                       f"no commit of its own since", "none (observed only)", "waiting for its wake NOTE")
+        # wake NOTE: names the seat and came once the work had waited --silent-min minutes (since the relaunch, if any)
+        after = {i: v for i, v in arr.items() if v >= start + a.silent_min * 60}
+        # (§11.48 a: only a NOTE seen in the room counts, never the watch tool's record that it generated one)
+        wake = {i: v for i, v in after.items() if ids[i][0] is True}
+        blind = [i for i in after if ids[i][0] is None]
+        if seat == "lead":
+            # §11.48 d: nobody sends the lead its NOTE: silent past its threshold, with no commit, it is relaunched
+            # without one (still never while it works, and once per fall)
+            wake = {"none (the lead)": start + a.silent_min * 60}
+            blind = []
+        notes = rec.get("notes") if isinstance(rec.get("notes"), list) else []
+        for i in sorted(wake, key=wake.get):
+            if i not in notes and seat != "lead":
+                c.incident(f"seat {seat}: wake NOTE {i} names it, after its SILENT", "none (observed only)",
+                           f"relaunch possible {a.wake_min:g} min after it")
+                notes.append(i)
+        rec["notes"] = [i for i in notes if i in ids]
+        if not wake:
+            if blind:
+                if not rec.get("blind"):
+                    c.incident(f"seat {seat}: a message reached it after its SILENT but its addressee is not visible",
+                               "none (not relaunched)", "the wake NOTE cannot be told apart")
+                    rec["blind"] = t
+                c.fact(f"seat {seat} SILENT {int(silent_min)} min, a message after it with no visible addressee: not relaunched")
+            else:
+                c.fact(f"seat {seat} SILENT {int(silent_min)} min, no wake NOTE addressed to it yet: not relaunched")
+            r8[seat] = rec
+            continue
+        note_at = min(wake.values())
+        wait = 0 if seat == "lead" else a.wake_min * 60 - (t - note_at)
+        busy = []
+        if table is None or "cpu_from" not in rec:
+            busy.append("its processes cannot be read")
+        elif t - max(rec.get("cpu_last") or 0, rec["cpu_from"]) < a.cpu_min * 60:
+            busy.append(f"its process or a child used CPU in the last {a.cpu_min:g} min" if rec.get("cpu_last")
+                        else f"its processes not yet watched for {a.cpu_min:g} min")
+        mine = {pid} | (descendants(table, pid) if table else set())
+        lk = lock_use(seat, a.prefix, mine)
+        if lk:
+            busy.append(lk)
+        dm = detached_live(a.repo, seat, a.prefix, a.beat_min)
+        if dm:
+            busy.append(f"its detached measurement {dm} has a live heartbeat")
+        if wait > 0 or busy:
+            c.fact(f"seat {seat} SILENT {int(silent_min)} min, wake NOTE unanswered {int((t - note_at) / 60)} min: not relaunched ("
+                   + "; ".join(([f"waits {int(wait)} s more for an answer"] if wait > 0 else []) + busy) + ")")
+            r8[seat] = rec
+            continue
+        if fall and fall.get("stage") == stage:
+            if not rec.get("reported"):
+                line = (f"REPORT seat {seat} fell again in stage {stage} after its relaunch at {iso(fall['at'])}, before any commit "
+                        f"of its own: not relaunched again; the lead reports the block")
+                c.incident(f"seat {seat}: second fall in stage {stage}", "none (no second relaunch)", line)
+                c.lines.append(f"REPORT seat {seat} fell again in stage {stage}: not relaunched again (once per fall)")
+                if not a.dry_run:
+                    rec["reported"] = t
+            else:
+                c.fact(f"seat {seat} fell again in stage {stage}: reported, not relaunched again")
+            r8[seat] = rec
+            continue
+        cause = (f"seat {seat}: SILENT {int(silent_min)} min, " + ("no NOTE (nobody sends the lead one, §11.48 d), " if seat == "lead"
+                 else f"wake NOTE unanswered {int((t - note_at) / 60)} min, ") + f"no CPU for {a.cpu_min:g} min, no lock, no live measurement (R-08)")
+        rc = c.act(cause, c.band + ["restart", "--as", handle, "--host-session", f"{a.profile}-{a.room}"], timeout=120)
+        if rc != 0 and not a.dry_run:
+            failed_restart(c, rec, seat, rc)
+        elif not a.dry_run:
+            rec = {"fall": {"at": t, "stage": stage}}
+            c.just.add(seat)
+        r8[seat] = rec
+    if not a.dry_run:
+        st = load_state(c9_state(a))
+        st["r08"] = r8
+        save_state(c9_state(a), st)
+
+
+# ---------- R-45 (MODELO_V12 §11.58 b): a dead quiet room. DF_WATCH_STALL_MIN (operator.env, 20) minutes with no commit of
+# any seat, no take of the machine lock in progress or queued, and NO live process of any seat: nobody is left to wake
+# the others (the existing paths only restart a seat with an unsettled message, and relaunch a hung live one). The watch
+# relaunches the lead (`band restart`, as R-08/C9 does; the watch sends nothing to the room): the lead's SessionStart
+# hook gives it its open work from git and the receipts (R-09, `dfwatch --open lead`), and with R-42 it decides who is
+# stalled. At most one such relaunch every 30 min, the wait growing while no seat commits (30, 60, 120 min, then 120);
+# a commit of any seat starts the count again. If the lead makes no commit within DF_WATCH_TURN_MIN (15) min of it, the
+# stall owner (_dflib.stall_owner, §11.57 i) is relaunched, once per lead relaunch, and only while it has no live
+# process and the lock is idle. Never while any seat has a live (or unknown) process, nor while the lock is in use.
+QUIET_WAIT_MIN = (30.0, 60.0, 120.0)
+
+
+def operator_min(repo, name, default):
+    try:
+        v = float(operator_value(repo, name) or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def stall_owner_of(repo):
+    """The seat that owns the next step (REPO/tools/_dflib.stall_owner on the open stage, §11.57 i); 'builder' when it
+    cannot be read (stall_owner's own fault value)."""
+    tools = os.path.join(repo, "tools")
+    prog = ("import sys; sys.path.insert(0, sys.argv[1]); import _dflib as L; "
+            "print(L.stall_owner(sys.argv[2], L.open_stage(sys.argv[2])))")
+    rc, o = run([sys.executable, "-c", prog, tools, repo], timeout=60)
+    w = o.strip().splitlines()[-1].strip() if rc == 0 and o.strip() else ""
+    return w if w in SEATS else "builder"
+
+
+def seat_working(c, first, seat, r8=None):
+    """R-54 (ANALISIS_RUN5 F3): why a seat counts as at work, or None when it is not. A seat with no process is not at work;
+    one whose process cannot be read is. A live process is at work while it or a child used CPU in the last --cpu-min (5)
+    minutes (sampled by the hung-seat check at every look), holds or waits for the machine lock, or has a detached
+    measurement with a live heartbeat. A live process with none of these sleeps: in run 5 the four seats stayed alive and
+    idle for 7.5 h and the quiet room never fired."""
+    a = c.a
+    alive = first[seat][1]
+    if alive is False:
+        return None
+    if alive is not True:
+        return "its process cannot be read"
+    if r8 is None:
+        st = load_state(c9_state(a))
+        r8 = st.get("r08") if isinstance(st.get("r08"), dict) else {}
+    rec = r8.get(seat) if isinstance(r8.get(seat), dict) else {}
+    t, table = now(), proc_table()
+    if table is None or "cpu_from" not in rec:
+        return f"its process not yet watched for {a.cpu_min:g} min"
+    if t - max(rec.get("cpu_last") or 0, rec["cpu_from"]) < a.cpu_min * 60:
+        return (f"its process or a child used CPU in the last {a.cpu_min:g} min" if rec.get("cpu_last")
+                else f"its process not yet watched for {a.cpu_min:g} min")
+    pid = c.pids.get(seat) or 0
+    mine = {pid} | (descendants(table, pid) if pid else set())
+    lk = lock_use(seat, a.prefix, mine)
+    if lk:
+        return lk
+    dm = detached_live(a.repo, seat, a.prefix, a.beat_min)
+    if dm:
+        return f"its detached measurement {dm} has a live heartbeat"
+    return None
+
+
+def relaunch_quiet(c, first):
+    a = c.a
+    if not (a.repo and a.state):
+        return
+    st = load_state(c9_state(a))
+    q = st.get("r45") if isinstance(st.get("r45"), dict) else {}
+    q0 = dict(q)
+    t = now()
+    rc, o = run(["git", "-C", a.repo, "log", "-1", "--format=%ct", "--author=@factory.local>"], timeout=20)
+    try:
+        last = int(o.split()[0]) if rc == 0 else None
+    except (ValueError, IndexError):
+        last = None
+    at = float(q.get("at") or 0)
+    # progress: a commit of any seat after the last quiet-room relaunch ends the count (and the follow-up)
+    if at and last is not None and last > at:
+        c.incident("QUIET room: a seat committed after the lead's relaunch", "none (observed only)", "count starts again")
+        q = {"last_at": at}
+        at = 0.0
+    handle = lambda s: f"{a.owner}/{a.prefix}{s}"
+    host = f"{a.profile}-{a.room}"
+    # follow-up: the lead made no commit within DF_WATCH_TURN_MIN of its relaunch -> the stall owner, once
+    turn = operator_min(a.repo, "DF_WATCH_TURN_MIN", 15.0)
+    if at and not q.get("owner_done") and t - at >= turn * 60:
+        lead_own = commit_time(a.repo, "lead")
+        if lead_own is not None and lead_own > at:
+            q["owner_done"] = "lead committed"
+        else:
+            owner = stall_owner_of(a.repo)
+            busy = seat_working(c, first, owner)
+            if busy:
+                c.incident(f"QUIET room: stall owner {owner} is at work ({busy})", "none (not relaunched)", "R-45 follow-up done")
+                q["owner_done"] = owner
+            elif lock_idle(a.repo) is not True:
+                c.fact(f"QUIET room: stall owner {owner} waits: the machine lock is in use")
+            else:
+                cause = (f"QUIET room: stall owner {owner} relaunched: no commit of the lead {int((t - at) / 60)} min after its "
+                         f"relaunch at {iso(at)} (R-45, §11.57 i)")
+                rc2 = c.act(cause, c.band + ["restart", "--as", handle(owner), "--host-session", host], timeout=120)
+                if rc2 == 0:
+                    q["owner_done"] = owner
+                elif not a.dry_run:
+                    failed_restart(c, q, owner, rc2)
+    # the quiet room itself
+    stall = operator_min(a.repo, "DF_WATCH_STALL_MIN", 20.0)
+    why = None
+    if last is None:
+        why = "no commit of any seat yet"
+    elif t - last < stall * 60:
+        why = None
+    elif "lead" in c.just:
+        why = "the lead was relaunched in this look"
+    elif any(seat_working(c, first, s) for s in SEATS):
+        why = "a seat is at work: " + "; ".join(f"{s}: {seat_working(c, first, s)}" for s in SEATS if seat_working(c, first, s))
+    elif first["lead"][1] is False and first["lead"][0] != 0:
+        why = "the lead has an unsettled message (or it cannot be read): restarted by the dead-seat path"
+    elif lock_idle(a.repo) is not True:
+        why = "the machine lock is in use (a take in progress or queued) or cannot be read"
+    if last is not None and t - last >= stall * 60:
+        n = int(q.get("n") or 0)
+        prev = float(q.get("at") or q.get("last_at") or 0)
+        wait = QUIET_WAIT_MIN[min(max(n - 1, 0), len(QUIET_WAIT_MIN) - 1)] if n else QUIET_WAIT_MIN[0]
+        if why:
+            c.fact(f"QUIET room {int((t - last) / 60)} min: lead not relaunched ({why})")
+        elif prev and t - prev < wait * 60:
+            c.fact(f"QUIET room {int((t - last) / 60)} min: lead relaunched at {iso(prev)}; the next one after {int(wait)} min "
+                   f"(waits {int(prev + wait * 60 - t)} s more)")
+        else:
+            cause = (f"QUIET room: lead relaunched: no commit of any seat for {int((t - last) / 60)} min (since {iso(last)}), no take "
+                     f"of the machine lock in progress or queued, no seat at work (no process, or a live one with no CPU for {a.cpu_min:g} min, "
+                     f"no lock, no live measurement) (R-45, R-54); relaunch {n + 1} with no "
+                     f"commit in between; its open work from git at its start (R-09)")
+            rc3 = c.act(cause, c.band + ["restart", "--as", handle("lead"), "--host-session", host], timeout=120)
+            if rc3 == 0:
+                q = {"at": t, "n": n + 1}
+                c.just.add("lead")
+            elif not a.dry_run:
+                failed_restart(c, q, "lead", rc3)
+    if not a.dry_run and q != q0:
+        st = load_state(c9_state(a))
+        st["r45"] = q
+        save_state(c9_state(a), st)
+
+
+# ---------- R-54 (ANALISIS_RUN5 F3): the seats only wake on a message, and a clock time sends none. In run 5 nobody wrote
+# the close at Stage ends (11:46) nor at Run ends. At each clock event of the open stage (the start of the closing
+# reserve, Stage ends, Run ends) the watch relaunches the lead once, so that its SessionStart hook gives it the open work
+# (the watch tool then names the close, R-53): only while the stage is still open, the lead is not at work (no process,
+# or a live one idle by seat_working) and has made no commit since the event. One relaunch covers every event already
+# due; an event passed while the lead was at work is done once the lead commits after it. Nothing is written to the
+# room; the state lives in the watch's state file (key r54).
+def clock_events(repo):
+    """{"n": open stage, "events": [[name, epoch], ...]} from the product's _dflib, or None (no open stage, unreadable)."""
+    tools = os.path.join(repo, "tools")
+    prog = ("import sys, json; sys.path.insert(0, sys.argv[1]); import _dflib as L; r = sys.argv[2]; n = L.open_stage(r)\n"
+            "ev = []\n"
+            "if n is not None:\n"
+            "    for name, f in (('closing reserve', lambda: L.close_reserve(r, n)[0]), ('Stage ends', lambda: L.stage_ends(r, n)),"
+            " ('Run ends', lambda: L.run_ends(r))):\n"
+            "        try:\n"
+            "            v = f()\n"
+            "        except Exception:\n"
+            "            v = None\n"
+            "        if v is not None: ev.append([name, float(v)])\n"
+            "print(json.dumps({'n': n, 'events': ev}))")
+    rc, o = run([sys.executable, "-c", prog, tools, repo], timeout=60)
+    try:
+        d = json.loads(o.strip().splitlines()[-1]) if rc == 0 and o.strip() else None
+    except (ValueError, IndexError):
+        return None
+    return d if isinstance(d, dict) and d.get("n") is not None else None
+
+
+def relaunch_clock(c, first):
+    a = c.a
+    if not (a.repo and a.state):
+        return
+    ce = clock_events(a.repo)
+    if ce is None:
+        return
+    st = load_state(c9_state(a))
+    done = st.get("r54") if isinstance(st.get("r54"), list) else []
+    d0 = list(done)
+    t, n = now(), int(ce["n"])
+    due = [(name, at) for name, at in ce["events"] if at <= t and f"{n}:{name}" not in done]
+    if due:
+        lead_own = commit_time(a.repo, "lead")
+        late = [(name, at) for name, at in due if lead_own is None or lead_own <= at]
+        for name, at in due:
+            if (name, at) not in late:
+                c.fact(f"CLOCK {name} of stage {n} ({iso(at)}): the lead committed after it; no relaunch")
+                done.append(f"{n}:{name}")
+        busy = seat_working(c, first, "lead") if late else None
+        if late and "lead" in c.just:
+            c.fact(f"CLOCK stage {n}: the lead was relaunched in this look")
+        elif late and busy:
+            c.fact(f"CLOCK {', '.join(x for x, _ in late)} of stage {n} passed: the lead is at work ({busy}); waits")
+        elif late:
+            names = ", ".join(f"{x} {iso(v)}" for x, v in late)
+            cause = (f"CLOCK stage {n}: {names} passed, the stage is still open, no commit of the lead since and the lead "
+                     f"is not at work: lead relaunched (R-54); its open work and the close from the watch tool (R-53)")
+            rc = c.act(cause, c.band + ["restart", "--as", f"{a.owner}/{a.prefix}lead", "--host-session", f"{a.profile}-{a.room}"],
+                       timeout=120)
+            if rc == 0:
+                done += [f"{n}:{x}" for x, _ in late]
+                c.just.add("lead")
+            elif not a.dry_run:
+                failed_restart(c, {}, "lead", rc)
+    if not a.dry_run and done != d0:
+        st = load_state(c9_state(a))
+        st["r54"] = done
+        save_state(c9_state(a), st)
+
+
+def recover_seats(c):
+    a = c.a
+    if getattr(c, "started", False) and a.settle > 0 and not a.dry_run:
+        time.sleep(a.settle)
+    redel = failed_redeliveries(a.daemon_log)
+    c.just = set()   # seats relaunched in this look (R-54: never twice in one look)
+    first = look(c, processes(), redel)
+    log_unread(c, first)   # MODELO_V12 §11.57 c, R-40
+    log_block(c)           # MODELO_V12 §11.57 f, i, R-42
+    if a.relaunch:
+        relaunch_hung(c, first)
+        relaunch_clock(c, first)   # ANALISIS_RUN5 R-54
+        relaunch_quiet(c, first)   # MODELO_V12 §11.58 b, R-45; R-54
+    cand = [s for s in SEATS if first[s][0] and first[s][1] is False]
+    # A seat is stale on its own silence: the commits of the other seats must not hide a stuck one.
+    stale, ages = [], {}
+    if a.repo and a.stale_min > 0:
+        whole = last_commit_age_min(a.repo)
+        for s in SEATS:
+            if first[s][0] and first[s][1] is True:
+                own = last_commit_age_min(a.repo, s)
+                ages[s] = own if own is not None else whole
+                if ages[s] is not None and ages[s] >= a.stale_min:
+                    stale.append(s)
+    for s in SEATS:
+        n, alive, _ = first[s]
+        c.fact(f"seat {s} unsettled {'unknown' if n is None else n} process {'unknown' if alive is None else ('live' if alive else 'none')}")
+        if n is None or alive is None:
+            c.warn(f"seat {s}: state not readable; left alone")
+    # With a state file (the watch loop) a stale seat is written down once per --stale-min minutes,
+    # not at every look: a long turn without a commit is normal and must not flood the log.
+    keep_notes = bool(a.state) and not a.dry_run
+    notes = load_state(a.state).get("_noted", {}) if keep_notes else {}
+    if not isinstance(notes, dict):
+        notes = {}
+    noted = False
+    for s in stale:
+        age = ages[s]
+        c.fact(f"stale seat {s}: unsettled message, live process, no commit for {int(age)} min")
+        if a.restart_stale:
+            cand.append(s)
+        elif not a.dry_run:
+            try:
+                recent = now() - float(notes.get(s, 0)) < a.stale_min * 60
+            except (TypeError, ValueError):
+                recent = False
+            if not recent:
+                c.incident(f"seat {s}: unsettled message, live process, no commit for {int(age)} min", "none (observed only)", "noted")
+                notes[s] = now()
+                noted = True
+    if keep_notes and (noted or any(s not in stale for s in list(notes))):
+        st0 = load_state(a.state)
+        st0["_noted"] = {s: t for s, t in notes.items() if s in stale}
+        if not st0["_noted"]:
+            st0.pop("_noted")
+        save_state(a.state, st0)
+    if not cand:
+        forget_healthy(a, first, [])
+        return
+    if a.confirm > 0 and not a.dry_run:
+        time.sleep(a.confirm)
+        second = look(c, processes(), redel)
+        keep = []
+        for s in cand:
+            n, alive, _ = second[s]
+            if n and (alive is False or (s in stale and a.restart_stale)):
+                keep.append(s)
+            else:
+                c.fact(f"seat {s} recovered by itself within {a.confirm} s; no restart")
+        cand = keep
+    st = load_state(a.state) if (a.backoff and a.state) else {}
+    # MODELO_V12 §11.16: a seat with no live process is restarted at once (R-08 does not apply), but one that dies again
+    # before its first commit gets at most --dead-max (3) restarts per stage; then a REPORT line, no more restarts.
+    capped = bool(a.backoff and a.state) and s_has_dead(cand, stale)
+    c9 = load_state(c9_state(a)) if capped else {}
+    caps = c9.get("cap") if isinstance(c9.get("cap"), dict) else {}
+    stage = stage_of(a.repo) if (capped and a.repo) else None
+    for s in cand:
+        handle = f"{a.owner}/{a.prefix}{s}"
+        rec = st.get(s) or {}
+        cap = None
+        if capped and s not in stale:
+            cap = caps.get(s) if isinstance(caps.get(s), dict) else {}
+            own = commit_time(a.repo, s) if a.repo else None
+            if cap and (cap.get("stage") != stage or (own is not None and own > cap.get("last", 0))):
+                cap = {}   # a new stage, or the seat committed after its last restart: the count starts again
+            if int(cap.get("n", 0)) >= a.dead_max:
+                if not cap.get("reported"):
+                    line = (f"REPORT seat {s} died {cap['n']} times in stage {stage} before a commit of its own: "
+                            f"not restarted again; the lead reports the block")
+                    c.incident(f"seat {s}: {first[s][2]}, no live process, restart cap reached", "none (no more restarts)", line)
+                    c.lines.append(f"REPORT seat {s} died {cap['n']} times in stage {stage}: not restarted again")
+                    if not a.dry_run:
+                        cap["reported"] = now()
+                else:
+                    c.fact(f"seat {s} died {cap['n']} times in stage {stage}: reported, not restarted again")
+                caps[s] = cap
+                continue
+        if a.backoff and rec.get("count"):
+            due = rec.get("last", 0) + wait_s(rec["count"], a.backoff_base, a.backoff_cap)
+            if now() < due:
+                c.fact(f"seat {s} waits {int(due - now())} s before restart {rec['count'] + 1}")
+                continue
+        cause = f"seat {s}: {first[s][2]}, " + (f"live process but no commit for {int(ages[s])} min" if s in stale else "no live process")
+        if cap is not None:
+            cause += f" (restart {int(cap.get('n', 0)) + 1} of at most {a.dead_max} in stage {stage} before a commit of its own)"
+        cmd = c.band + ["restart", "--as", handle, "--host-session", f"{a.profile}-{a.room}"]
+        rc = c.act(cause, cmd, timeout=120)
+        if rc != 0:
+            failed_restart(c, rec, s, rc)
+        if a.backoff and a.state and not a.dry_run:
+            st[s] = {"count": int(rec.get("count", 0)) + 1, "last": now()}
+            if rc != 0:
+                st[s]["failed"] = rec.get("failed", 1)
+            if cap is not None and rc == 0:   # a restart that failed is not an attempt of the seat
+                caps[s] = {"stage": stage, "n": int(cap.get("n", 0)) + 1, "last": now()}
+    if a.backoff and a.state and not a.dry_run:
+        save_state(a.state, st)
+        if capped:
+            c9 = load_state(c9_state(a))
+            c9["cap"] = caps
+            save_state(c9_state(a), c9)
+    forget_healthy(a, first, cand)
+
+
+def c9_state(a):
+    """State of C9 (R-08 falls and the restart cap), next to the backoff state: it is not forgotten when a seat
+    looks healthy, only by a commit of the seat or a new stage."""
+    return a.state + ".c9"
+
+
+def s_has_dead(cand, stale):
+    return any(s not in stale for s in cand)
+
+
+def seats_listed(c):
+    rc, o = run(c.band + ["list"], timeout=30)
+    if rc != 0:
+        return None, []
+    found = [s for s in SEATS if re.search(r"(?<![A-Za-z_0-9-])" + re.escape(c.a.prefix + s) + r"(?![A-Za-z_0-9-])", o)]
+    rows = [l for l in o.splitlines() if any((c.a.prefix + s) in l for s in SEATS)]
+    return found, rows
+
+
+def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("room", nargs="?", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--owner", default=os.environ.get("DF_OWNER", ""))
+    ap.add_argument("--prefix", default=(os.environ.get("DF_SEAT_PREFIX") or "df") + "-")   # R-50
+    ap.add_argument("--profile", default="default")
+    ap.add_argument("--repo", default=os.environ.get("DF_REPO", ""))
+    ap.add_argument("--log", default=os.environ.get("DF_INCIDENT_LOG") or os.path.join(HOME, "df", "incidents.log"))
+    ap.add_argument("--daemon-log", default=os.environ.get("DF_DAEMON_LOG") or os.path.join(HOME, "df", "jamd.log"))
+    ap.add_argument("--seats-config", default=os.environ.get("DF_SEATS_HOME") or os.path.join(HOME, ".claude-seats"))
+    ap.add_argument("--settle", type=int, default=20)
+    ap.add_argument("--confirm", type=int, default=10)
+    ap.add_argument("--backoff", action="store_true")
+    ap.add_argument("--state", default="")
+    ap.add_argument("--backoff-base", type=int, default=120)
+    ap.add_argument("--backoff-cap", type=int, default=600)
+    ap.add_argument("--stale-min", type=int, default=0)
+    ap.add_argument("--restart-stale", action="store_true")
+    ap.add_argument("--skip-docker", action="store_true")
+    ap.add_argument("--relaunch", action="store_true")
+    ap.add_argument("--silent-min", type=float, default=15)
+    ap.add_argument("--wake-min", type=float, default=10)
+    ap.add_argument("--cpu-min", type=float, default=5)
+    ap.add_argument("--beat-min", type=float, default=2)
+    ap.add_argument("--dead-max", type=int, default=3)
+    a = ap.parse_args()
+    if not a.owner:
+        print("STATUS fail no owner: give --owner or set DF_OWNER to your Band owner handle"); sys.exit(1)
+    c = Ctx(a)
+    if a.relaunch and not a.state:   # MODELO_V12 §11.37
+        c.warn("--relaunch without --state: no cap on restarts and no memory between looks (a manual run, watched by "
+               "a person); vigia gives --state")
+    docker_ok = daemon_ok = False
+    found = None
+    rows = []
+    try:
+        procs = processes()
+        if procs is None:
+            c.warn("process listing not readable; nothing that depends on it is done")
+        docker_ok = ensure_docker(c, procs)
+        clean_index_lock(c, procs)
+        daemon_ok = ensure_daemon(c, procs)
+        if a.room and daemon_ok:
+            recover_seats(c)
+        found, rows = seats_listed(c)
+    except Exception as e:  # noqa: BLE001  never leave the operator without a report
+        c.warn(f"internal error: {type(e).__name__}: {e}")
+    problems = []
+    if not docker_ok:
+        problems.append("docker")
+    if not daemon_ok:
+        problems.append("daemon")
+    if found is None:
+        problems.append("seat list not readable")
+    elif len(found) < 4:
+        problems.append(f"seats {len(found)}/4")
+    head = "STATUS ok" if not problems else "STATUS fail " + ", ".join(problems)
+    print(head + (" (dry run)" if a.dry_run else ""))
+    for l in c.lines + c.warns:
+        print(l)
+    for r in rows[:8]:
+        print("SEAT " + r.strip())
+    print(f"LOG {a.log}")
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

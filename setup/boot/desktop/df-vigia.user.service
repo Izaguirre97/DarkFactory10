@@ -1,0 +1,22 @@
+# ~/.config/systemd/user/df-vigia.service  -- desktop PC with Docker Desktop, run user (not root).
+# Docker Desktop for Linux is itself a user unit (docker-desktop.service). Enable both and keep the user
+# session alive without a login:   systemctl --user enable docker-desktop df-boot df-vigia
+#                                  sudo loginctl enable-linger $USER
+# If Docker Desktop will not start without a graphical login, turn on automatic login instead (RESILIENCE.md 1.4).
+[Unit]
+Description=Dark factory: watch loop (vigia), user session
+Wants=df-boot.service
+After=docker-desktop.service df-boot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/dark-factory/df.env
+ExecCondition=/bin/sh -c 'test -n "$DF_ROOM" && test ! -e "$HOME/df/WATCH_STOPPED"'
+ExecStart=%h/.local/bin/df-vigia.sh --env %h/.config/dark-factory/df.env
+Restart=always
+RestartSec=15
+KillMode=process
+
+[Install]
+WantedBy=default.target

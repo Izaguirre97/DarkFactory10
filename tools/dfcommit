@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""dfcommit SEAT -m MESSAGE -- PATH...   Commit only these paths, as this seat.
+
+Checks ownership, closed stages and the header of work messages, then commits with
+the seat's identity. Never amends, rebases or squashes. Run from inside the repo
+(or pass --repo). After a builder's NOTE commit of an open stage: the stage clock of the gate tool's gate 2
+("FACT clock: ..." and, past DF_CLOCK_WARN_MIN minutes after a BLOCK with no READY, a "WARN" line).
+Every commit of a stage message (STAGE, SEAL, READY, VERDICT, AUDIT, NOTE, REPORT) is written to the registers under
+<git dir>/df/records/: R9 (the stage's events, one clock), R7 (each verdict: its READY, the minutes between, the result
+and whether the BLOCK counts as a round) and, at the seal, R4 (each sealed test: when and by whom it was first written).
+A builder commit that touches stage-N/ while its latest READY of stage N awaits its verdict is refused (MODELO_V12
+§11.55(b)): the verdict of that READY, or a later READY, releases the folder; after the first PASS, the end of the
+objection window (DF_OBJECTION_MIN) without an objection is that verdict; Stage ends releases it too (the clock rules).
+The restore of the stage folder (dfstage restore N REV, a tool the lead asks for) is exempt: its commit puts back
+exactly the stage folder of REV, a revision of the history. The git hook refuses the same."""
+import argparse, os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import SEATS, WORK_KINDS, COMMIT_HEADER, STAGE_DIR, out, die, git, toplevel, owner_ok, closed_stages, secret_hits, staged_names
+import _dfkit as _KIT; _KIT.guard("dfcommit")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+ap = argparse.ArgumentParser(usage=__doc__)
+ap.add_argument("seat", choices=SEATS)
+ap.add_argument("-m", "--message", required=True)
+ap.add_argument("--repo", default=".")
+ap.add_argument("paths", nargs="+")
+a = ap.parse_args()
+_env_seat = os.environ.get("DF_SEAT", "")
+if _env_seat and _env_seat != a.seat:  # a seat commits only as itself: its settings set DF_SEAT
+    die(f"this session is the {_env_seat}, not the {a.seat}; nothing committed", next=f"commit your own paths as dfcommit {_env_seat} ...")
+repo = toplevel(a.repo)
+_re_seal = lambda t: __import__("re").match(r"^SEAL stage (\d+)$", t)
+first = a.message.splitlines()[0].strip()
+kind = first.split(" ", 1)[0]
+if kind in WORK_KINDS and not COMMIT_HEADER.match(first):
+    die(f"first line '{first}' looks like a {kind} message but is not 'READY|STAGE|REPORT stage N' or 'VERDICT stage N rev FULLHASH PASS|BLOCK' or 'AUDIT stage N rev FULLHASH'")
+if kind in ("VERDICT", "AUDIT"):  # one name per judged revision: the READY commit, never the product commit under it
+    import re as _re, _dflib as _L
+    mm = _re.match(r"^(?:VERDICT|AUDIT) stage (\d+) rev ([0-9a-f]{7,40})", first)
+    try:
+        named = git(repo, "rev-parse", "--verify", "-q", mm.group(2) + "^{commit}", check=False).strip() if mm else None
+        why = _L.not_a_ready(repo, int(mm.group(1)), named) if mm else None
+    except Exception:  # noqa: BLE001  a fault of this check never stops a commit
+        why = None
+    if why:
+        die(why[0] + "; nothing committed", next=why[1])
+if a.seat == "verifier" and _re_seal(first):   # one seal per stage: the first valid one counts (MODELO_V12 A3, D4)
+    import _dflib as _L
+    try:
+        _sl = _L.seal_commit(repo, int(_re_seal(first).group(1)))
+    except Exception:  # noqa: BLE001  a fault of this check never stops a commit
+        _sl = None
+    if _sl:
+        die(f"stage {_re_seal(first).group(1)} is sealed already at {_sl['commit'][:12]} ({_L.iso(_sl['at'])}): the first valid seal "
+            "counts and a second one is refused; nothing committed",
+            next="a test written after the seal is late: its finding goes through the case tool (case N --id ID)")
+rel = []
+for p in a.paths:
+    ap_ = os.path.relpath(os.path.abspath(os.path.join(a.repo, p)), repo) if not os.path.isabs(p) else os.path.relpath(p, repo)
+    if ap_.startswith(".."):
+        die(f"{p} is outside the repository")
+    rel.append(ap_)
+bad = [p for p in rel if not owner_ok(a.seat, p)]
+if bad:
+    die(f"{a.seat} does not own: {', '.join(bad)}", next="each seat commits only its own paths (see the ownership table in the tools README)")
+closed = closed_stages(repo, "WORKTREE") if a.seat != "lead" else closed_stages(repo, "HEAD")
+for p in rel:
+    m = STAGE_DIR.match(p)
+    if m and int(m.group(1)) in closed:
+        die(f"{p} is in stage {m.group(1)}, which STATUS.md records as closed")
+import fcntl, time
+lockf = open(os.path.join(git(repo, "rev-parse", "--absolute-git-dir").strip(), "dfcommit.lock"), "w")
+fcntl.flock(lockf, fcntl.LOCK_EX)  # one commit at a time in a shared working tree
+for _ in range(20):
+    if not os.path.exists(os.path.join(git(repo, "rev-parse", "--absolute-git-dir").strip(), "index.lock")):
+        break
+    time.sleep(0.5)
+git(repo, "add", "-A", "--", *rel)
+staged = staged_names(repo)
+extra = [s for s in staged if not any(s == r or s.startswith(r.rstrip("/") + "/") for r in rel)
+         or not owner_ok(a.seat, s)]  # other seats' work in a shared tree stays unstaged
+if extra:
+    git(repo, "reset", "-q", "--", *extra)
+for f in staged_names(repo):
+    added = "\n".join(l[1:] for l in git(repo, "diff", "--cached", "-U0", "--", f).splitlines()
+                      if l.startswith("+") and not l.startswith("+++"))
+    hits = secret_hits(f, added)
+    if hits:
+        git(repo, "reset", "-q", "--", f)
+        die(f"{f} looks like it holds a credential ({', '.join(hits)}); nothing committed")
+# A link or a nested repository arrives empty in a clone of the delivery: only files are committed.
+links = [l.split("\t", 1)[1] for l in git(repo, "diff", "--cached", "--raw", "--no-abbrev").splitlines()
+         if "\t" in l and l.split()[1] in ("120000", "160000")]
+if links:
+    git(repo, "reset", "-q", "--", *links)
+    die(f"{', '.join(links)}: a symbolic link or a folder with its own .git; nothing committed",
+        next="commit the files themselves (remove the link, or the folder's .git)")
+if not any(s for s in staged_names(repo)):
+    die("nothing to commit in those paths")
+if a.seat == "builder":   # MODELO_V12 §11.55(b): no builder commit in the stage folder between a READY and its verdict
+    import _dflib as _LH
+    for _n in sorted({int(m.group(1)) for f in staged_names(repo) for m in [STAGE_DIR.match(f)] if m}):
+        _r = _LH.ready_hold(repo, _n)
+        if _r and not _LH.restore_exempt(repo, _n):   # the judge's answer to F6 (3): dfstage restore is exempt
+            git(repo, "reset", "-q", "--", f"stage-{_n}")
+            _why, _next = _LH.ready_hold_text(_n, _r)
+            die(_why, next=_next)
+# the seat names neither the identity nor the time of its commit (dates pass only under the test clock DF_NOW)
+env = {k: v for k, v in os.environ.items() if not (k in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+       or (k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")) and not (k.endswith("_DATE") and os.environ.get("DF_NOW"))))}
+env = dict(env, GIT_AUTHOR_NAME=a.seat, GIT_AUTHOR_EMAIL=f"{a.seat}@factory.local",
+           GIT_COMMITTER_NAME=a.seat, GIT_COMMITTER_EMAIL=f"{a.seat}@factory.local", DF_SEAT=a.seat)
+git(repo, "commit", "-q", "-m", a.message, env=env)
+rev = git(repo, "rev-parse", "HEAD").strip()
+try:  # the registers R9 (stage events), R7 (READY to verdict) and R4 (the seal) (MODELO_V12 R-18); never stops a commit
+    import _dflib as _LR
+    _LR.record_commit(repo, rev)
+except Exception:  # noqa: BLE001
+    pass
+if kind == "VERDICT":  # formatted lines of the verdict file: warn, never refuse (the commit is already made)
+    try:
+        import _dflib as L
+        texts = [L.show(repo, rev, f) or "" for f in staged if f not in extra and f.startswith("verification/")]
+        text = next((t for t in texts if L.CLAIMED.search(t)), "\n".join(texts))
+        v, block = L.parse_verdict(text), first.endswith(" BLOCK")
+        for line, miss in (("claimed stage: K", v["claimed"] is None), ("audit: <rev of the AUDIT taken in>|none", v["audit"] is None),
+                           ("counts: yes|no", block and v["counts"] is None)):
+            if miss:
+                print(f"WARN the verdict file has no '{line}' line: add it and commit again with the same message")
+        bad = [f["ref"] for f in v["findings"] if not L.FINDING_REF.match(f["ref"])]
+        if block and not v["findings"]:
+            print("WARN the verdict file has no well formed 'finding: ID | REF | family | one-line summary' line")
+        elif bad or v["finding_lines"] != len(v["findings"]):
+            print(f"WARN {v['finding_lines'] - len(v['findings']) + len(bad)} 'finding:' line(s) not well formed "
+                  "(ID | REF | family | summary; REF is a statement id or interface, quality, shape)")
+    except Exception as e:
+        print(f"WARN verdict lines not checked ({type(e).__name__})")
+out("ok", rev=rev, files=[s for s in staged if s not in extra])
+if a.seat == "builder" and kind == "NOTE":  # a progress commit shows the stage clock; it never refuses
+    import re as _re2, _dflib as _L2
+    mn = _re2.match(r"^NOTE stage (\d+)\b", first)
+    if mn and int(mn.group(1)) not in closed_stages(repo, "HEAD"):
+        for line in _L2.clock_lines(repo, int(mn.group(1))):
+            print(line if line.startswith("WARN ") else "FACT " + line)

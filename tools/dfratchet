@@ -1,0 +1,1165 @@
+#!/usr/bin/env -S python3 -I
+"""dfratchet seal N [--repo R] [--rev REV] [--url URL]     (the gate tool starts it when stage N closes)
+dfratchet check N [--repo R] (--clone DIR | --rev REV | --url URL) [--json FILE]   (the check tool runs it)
+dfratchet status [--repo R]
+Behaviour ratchet between stages. Knows HTTP and JSON, nothing about the product.
+  seal   serves stage-N/ of the closed revision (default: the 'Closed: stage N at rev R' line of STATUS.md),
+         runs the stage's own tests through a recording proxy, replays the traffic on a fresh service to
+         learn what changes by itself (volatile), and keeps the relation failures the closed stage already
+         has (baseline: its own defects, printed as BASELINE lines). Writes <git dir>/df/ratchet/stage-N/.
+  check  replays every sealed stage before N against stage-N/ of the given clone, revision or URL.
+         FLAG lines: test, statement ids its source cites, route, field, recorded value, value now.
+         Exit 1 when something is flagged. A warning until the close; the gate tool blocks the close on it.
+Comparison: only keys the recorded answer had (later keys are free); identifiers the server minted are
+equal up to a consistent renaming; text with spaces is compared by presence; text/html by status only.
+Relations on the later product: a GET repeated at once answers the same; a write with a header whose name
+contains 'idempot' repeated with the same key answers the same; with 'transfer:' export -> import keeps
+the reads and the stored answers, and a document the closed stage exported still imports; with
+'precedence:' a 401/403/404 refusal does not change when the body is broken.
+Inputs: verification/ratchet.txt in HEAD (the verifier's). Lines (free and retire lines need ' | ' and
+the quoted sentence of the specification or delta that allows them; a line without one is ignored):
+  run: [NAME={url} ...] CMD ...      how the stage's tests reach a URL, run in stage-N/tests ({url} is
+  run N: ...                         replaced; default: python3 -m unittest discover -v with the URL in
+                                     DF_URL, BASE_URL and every *URL* variable the test sources read).
+                                     'run N:' is for stage N only.
+  free: METHOD PATH JSONPATH [drift] | "sentence"   a field the specification leaves to the service
+       (globs; {} for an id segment; $ is the whole body; 'status=201|409' lets the status move between
+       those codes; drift: a difference there ends the replay of that test after a shape check)
+  retire: ID | "sentence"                           tests whose source cites ID are no longer replayed
+  retire: METHOD PATH [JSONPATH=VALUE] | "sentence" recorded answers that match are no longer compared
+  transfer: METHOD PATH METHOD PATH                 export and import of the service's state
+  precedence: on | "sentence"                       caller and path are checked before the body
+Environment: DF_RATCHET=off (nothing runs); DF_RATCHET_MAX seconds for a check (default 300);
+DF_RATCHET_SERVE a command that starts a folder ({folder}) and prints 'STATUS ok url URL name NAME'
+(default: dfserve; it is called with --stop NAME at the end).
+Fail open: a fault of the tool itself is 'STATUS ok not evaluated' and a WARN line, exit 0."""
+import argparse, fnmatch, http.client, http.server, json, os, re, shlex, shutil, socket, socketserver
+import struct, subprocess, sys, tempfile, threading, time, urllib.parse
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+INPUTS = "verification/ratchet.txt"
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+       "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding", "user-agent"}
+TAGH = ("x-ratchet-test", "x-ratchet-stmts")
+DEFAULT_RUN = "DF_URL={url} BASE_URL={url} python3 -m unittest discover -v"
+CITE = re.compile(r"[\"“«]([^\"”»]{6,})[\"”»]")
+STATUS_DONE = []
+
+
+def out(line):
+    print(line, flush=True)
+
+
+def status(line):
+    if not STATUS_DONE:
+        STATUS_DONE.append(1)
+        out("STATUS " + line)
+
+
+def warn(msg):
+    out("WARN " + " ".join(str(msg).split())[:300])
+
+
+def num_env(name, default):
+    try:
+        v = float(os.environ.get(name, "") or default)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+# ---------------------------------------------------------------- repository and state
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def state_dir(repo):
+    rc, d = git(repo, "rev-parse", "--absolute-git-dir")
+    if rc or not d.strip():
+        raise RuntimeError(f"{repo} is not a git repository")
+    return os.path.join(d.strip(), "df", "ratchet")
+
+
+def seals(repo):
+    """{stage: seal metadata} of the sealed stages."""
+    found = {}
+    base = state_dir(repo)
+    if not os.path.isdir(base):
+        return found
+    for name in os.listdir(base):
+        m = re.fullmatch(r"stage-(\d+)", name)
+        meta = os.path.join(base, name, "seal.json")
+        if m and os.path.isfile(meta):
+            try:
+                found[int(m.group(1))] = json.load(open(meta, encoding="utf-8"))
+            except (OSError, ValueError):
+                warn(f"{meta} unreadable: stage {m.group(1)} skipped")
+    return found
+
+
+def closed_rev(repo, n):
+    rc, text = git(repo, "show", "HEAD:STATUS.md")
+    revs = re.findall(rf"^Closed: stage {n} at rev ([0-9a-f]{{40}})", text if rc == 0 else "", re.M)
+    return revs[-1] if revs else None
+
+
+class Inputs:
+    def __init__(self, text):
+        self.runs, self.free, self.retire, self.transfer, self.precedence, self.notes = {}, [], [], None, False, []
+        for i, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^(run(?:\s+\d+)?|free|retire|transfer|precedence)\s*:\s*(.*)$", line)
+            if not m:
+                self.notes.append(f"{INPUTS}:{i} not a known line (run, free, retire, transfer, precedence): ignored")
+                continue
+            kind, rest = m.group(1), m.group(2).strip()
+            body, sep, cite = rest.partition(" | ")
+            body = body.strip()
+            if kind in ("free", "retire", "precedence") and not (sep and CITE.search(cite)):
+                self.notes.append(f"{INPUTS}:{i} {kind} line without ' | \"the sentence that allows it\"': ignored")
+                continue
+            if kind.startswith("run"):
+                parts = kind.split()
+                self.runs[int(parts[1]) if len(parts) > 1 else 0] = rest
+            elif kind == "free":
+                p = body.split()
+                if len(p) < 3 or len(p) > 4 or (len(p) == 4 and p[3] != "drift"):
+                    self.notes.append(f"{INPUTS}:{i} free needs METHOD PATH JSONPATH [drift]: ignored")
+                    continue
+                self.free.append((p[0] + " " + p[1], p[2], len(p) == 4))
+            elif kind == "retire":
+                p = body.split()
+                if not p or len(p) > 3:
+                    self.notes.append(f"{INPUTS}:{i} retire needs ID or METHOD PATH [JSONPATH=VALUE]: ignored")
+                    continue
+                if len(p) == 3 and "=" not in p[2]:
+                    self.notes.append(f"{INPUTS}:{i} retire condition must be JSONPATH=VALUE: ignored")
+                    continue
+                self.retire.append(" ".join(p))
+            elif kind == "transfer":
+                p = body.split()
+                if len(p) != 4:
+                    self.notes.append(f"{INPUTS}:{i} transfer needs METHOD PATH METHOD PATH: ignored")
+                    continue
+                self.transfer = (p[0] + " " + p[1], p[2] + " " + p[3])
+            elif kind == "precedence":
+                self.precedence = body.lower() in ("on", "yes", "true")
+
+    def run_for(self, n):
+        return self.runs.get(n) or self.runs.get(0) or DEFAULT_RUN
+
+    def summary(self):
+        return (f"inputs: {len(self.free)} free, {len(self.retire)} retire, transfer {'yes' if self.transfer else 'no'}, "
+                f"precedence {'on' if self.precedence else 'off'}")
+
+
+def read_inputs(repo):
+    rc, text = git(repo, "show", f"HEAD:{INPUTS}")
+    inp = Inputs(text if rc == 0 else "")
+    for note in inp.notes:
+        warn(note)
+    return inp
+
+
+# ---------------------------------------------------------------- serving
+class Served:
+    """A product started for the ratchet: from a URL (left alone) or a folder (started and stopped here)."""
+
+    def __init__(self, folder=None, url=None):
+        self.folder, self.url, self.name = folder, url, None
+
+    def __enter__(self):
+        if self.url:
+            return self
+        raw = os.environ.get("DF_RATCHET_SERVE", "").strip()
+        cmd = [x.replace("{folder}", self.folder) for x in shlex.split(raw)] if raw else \
+            [os.path.join(HERE, "dfserve"), self.folder, "--seat", "ratchet"]
+        if raw and not any("{folder}" in x for x in shlex.split(raw)):
+            cmd.append(self.folder)
+        self.cmd = cmd
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        line = next((l for l in r.stdout.splitlines() if l.startswith("STATUS")), "")
+        m = re.match(r"^STATUS ok url (\S+) name (\S+)", line)
+        if not m:
+            m2 = re.search(r"name (\S+)", line)
+            if m2:
+                self.name = m2.group(1)
+                self.stop()
+            raise NotServed(f"the product in {os.path.basename(os.path.dirname(self.folder)) or self.folder}/"
+                            f"{os.path.basename(self.folder)} did not start: {line[:160] or (r.stderr.strip()[-160:])}")
+        self.url, self.name = m.group(1), m.group(2)
+        return self
+
+    def stop(self):
+        if self.name:
+            subprocess.run(self.cmd[:1] + ["--stop", self.name], capture_output=True, stdin=subprocess.DEVNULL)
+            self.name = None
+
+    def __exit__(self, *a):
+        self.stop()
+
+
+class NotServed(Exception):
+    pass
+
+
+def reachable(url):
+    u = urllib.parse.urlsplit(url)
+    try:
+        socket.create_connection((u.hostname, u.port or 80), timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- record
+TAGGER = r'''
+import http.client, inspect, os, re, sys, threading
+_TESTDIR = os.path.realpath(os.environ.get("RATCHET_TESTDIR", os.getcwd()))
+_RE = re.compile(r"\b[A-Z]{1,3}-?\d+(?:\.\d+)*\b")
+_SKIP = {"<module>", "main", "run", "run_all", "<lambda>", "_run", "runner"}
+_local = threading.local()
+_cache = {}
+def _stmts(fn):
+    key = getattr(getattr(fn, "__func__", fn), "__code__", None) or id(fn)
+    if key not in _cache:
+        try:
+            src = inspect.getsource(fn)
+        except Exception:
+            src = ""
+        _cache[key] = ",".join(sorted(set(_RE.findall(src))))[:4000]
+    return _cache[key]
+def _tag():
+    inh = getattr(_local, "inherited", None)
+    if inh:
+        return inh
+    frames, f = [], sys._getframe(2)
+    while f:
+        frames.append(f); f = f.f_back
+    frames.reverse()
+    try:
+        import unittest
+        for fr in frames:
+            s = fr.f_locals.get("self")
+            if isinstance(s, unittest.TestCase):
+                fn = getattr(s, s._testMethodName, None)
+                return s.id(), (_stmts(fn) if fn else "")
+    except Exception:
+        pass
+    for fr in frames:
+        fn = os.path.realpath(fr.f_code.co_filename)
+        if fn.startswith(_TESTDIR) and fr.f_code.co_name not in _SKIP:
+            g = fr.f_globals.get(fr.f_code.co_name)
+            return fr.f_code.co_name, (_stmts(g) if callable(g) else "")
+    return ("?", "")
+_orig_req = http.client.HTTPConnection.request
+def _request(self, method, url, body=None, headers=None, **kw):
+    headers = dict(headers or {})
+    try:
+        t, s = _tag()
+    except Exception:
+        t, s = "?", ""
+    headers["X-Ratchet-Test"] = t
+    headers["X-Ratchet-Stmts"] = s
+    return _orig_req(self, method, url, body, headers, **kw)
+http.client.HTTPConnection.request = _request
+_orig_start, _orig_run = threading.Thread.start, threading.Thread.run
+def _start(self):
+    try:
+        self._ratchet_tag = _tag()
+    except Exception:
+        self._ratchet_tag = None
+    return _orig_start(self)
+def _run(self):
+    if getattr(self, "_ratchet_tag", None):
+        _local.inherited = self._ratchet_tag
+    return _orig_run(self)
+threading.Thread.start = _start
+threading.Thread.run = _run
+'''
+
+
+class Recorder:
+    def __init__(self, target):
+        u = urllib.parse.urlparse(target)
+        self.host, self.port = u.hostname, u.port or 80
+        self.lock, self.recs, self.seq, self.t0 = threading.Lock(), [], 0, time.monotonic()
+
+    def handler(rec):
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _do(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+                tag = {k.lower(): hdrs.pop(k) for k in list(hdrs) if k.lower() in TAGH}
+                t0 = time.monotonic() - rec.t0
+                try:
+                    c = http.client.HTTPConnection(rec.host, rec.port, timeout=60)
+                    c.request(self.command, self.path, body=body or None, headers=hdrs)
+                    r = c.getresponse()
+                    rbody = r.read()
+                    rh = {k: v for k, v in r.getheaders() if k.lower() not in HOP}
+                    st = r.status
+                    c.close()
+                except Exception as e:  # noqa: BLE001
+                    st, rbody, rh = 599, str(e).encode(), {}
+                t1 = time.monotonic() - rec.t0
+                with rec.lock:
+                    rec.seq += 1
+                    rec.recs.append({
+                        "seq": rec.seq, "ep": tag.get("x-ratchet-test", "?"),
+                        "stmts": [s for s in tag.get("x-ratchet-stmts", "").split(",") if s],
+                        "t0": round(t0, 4), "t1": round(t1, 4),
+                        "req": {"method": self.command, "path": self.path, "headers": hdrs,
+                                "body": body.decode("utf-8", "replace")},
+                        "resp": {"status": st, "ctype": rh.get("Content-Type", rh.get("content-type", "")),
+                                 "body": rbody.decode("utf-8", "replace")}})
+                self.send_response(st)
+                for k, v in rh.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(rbody)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(rbody)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _do
+        return H
+
+
+class TServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 256
+
+
+URL_ENV = re.compile(r"""environ(?:\.get\(|\[|\.setdefault\()\s*["']([A-Z][A-Z0-9_]*URL[A-Z0-9_]*)["']""")
+
+
+def url_names(testdir):
+    """Names of environment variables ending in URL that the test sources read (for the default run)."""
+    names = set()
+    for root, _, files in os.walk(testdir):
+        for f in files:
+            if f.endswith(".py"):
+                try:
+                    with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+                        names.update(URL_ENV.findall(fh.read(400000)))
+                except OSError:
+                    pass
+    return sorted(names)[:8]
+
+
+def record(target, testdir, run, limit):
+    """Run the stage's tests through a recording proxy. Returns (records, exit code, test output)."""
+    rec = Recorder(target)
+    srv = TServer(("127.0.0.1", 0), rec.handler())
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d" % srv.server_address[1]
+    inject = tempfile.mkdtemp(prefix="dfratchet-tag-")
+    try:
+        with open(os.path.join(inject, "sitecustomize.py"), "w", encoding="utf-8") as f:
+            f.write(TAGGER)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = inject + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["RATCHET_TESTDIR"] = os.path.realpath(testdir)
+        env["DF_URL"] = url
+        if run == DEFAULT_RUN:  # no run line: also give the URL to every *URL* variable the tests read
+            for name in url_names(testdir):
+                env[name] = url
+        toks = shlex.split(run)
+        while toks and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", toks[0]):
+            k, v = toks.pop(0).split("=", 1)
+            env[k] = v.replace("{url}", url)
+        cmd = [t.replace("{url}", url) for t in toks]
+        try:
+            with tempfile.TemporaryFile() as log:
+                try:
+                    rc = subprocess.run(cmd, cwd=testdir, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, timeout=limit).returncode
+                except subprocess.TimeoutExpired:
+                    rc = "timeout"
+                log.seek(0)
+                text = log.read().decode("utf-8", "replace")
+        except OSError as e:
+            rc, text = "not started", str(e)
+    finally:
+        srv.shutdown()
+        shutil.rmtree(inject, ignore_errors=True)
+    recs = sorted(rec.recs, key=lambda x: x["t0"])
+    gid, last_end, last_ep = 0, -1, None  # concurrency groups: requests of one test whose intervals overlap
+    for x in recs:
+        if x["ep"] != last_ep or x["t0"] >= last_end:
+            gid += 1
+            last_end = x["t1"]
+        else:
+            last_end = max(last_end, x["t1"])
+        last_ep = x["ep"]
+        x["grp"] = gid
+    sizes = {}
+    for x in recs:
+        sizes[x["grp"]] = sizes.get(x["grp"], 0) + 1
+    for x in recs:
+        x["conc"] = sizes[x["grp"]] > 1
+    return recs, rc, text
+
+
+# ---------------------------------------------------------------- normalizer
+DIGIT = re.compile(r"\d")
+
+
+def route(method, path, handles):
+    """Path template: segments that are minted handles or contain digits become {}; query keys kept."""
+    u = urllib.parse.urlsplit(path)
+    segs = ["{}" if (s in handles or DIGIT.search(s)) else s for s in u.path.split("/")]
+    q = sorted({k for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)})
+    return method + " " + "/".join(segs) + ("?" + "&".join(q) if q else "")
+
+
+def is_prose(s):
+    return isinstance(s, str) and " " in s.strip()
+
+
+class Rules:
+    def __init__(self, free=(), volatile=()):
+        self.free = list(free)  # (route_glob, path_glob, drift)
+        self.volatile = set(tuple(x) for x in volatile)
+        self.cur_seq = None
+
+    def free_at(self, rt, jp, a=None, b=None):
+        """'free' (ignore), 'drift' (stop the test, after a shape check) or None."""
+        for rg, pg, drift in self.free:
+            if not fnmatch.fnmatchcase(rt, rg) and not fnmatch.fnmatchcase(rt.split("?")[0], rg):
+                continue
+            if jp == "status" or pg.startswith("status"):
+                if jp != "status" or not pg.startswith("status"):
+                    continue
+                if "=" in pg:
+                    allowed = pg.split("=", 1)[1].split("|")
+                    if str(a) not in allowed or str(b) not in allowed:
+                        continue
+            elif not (pg == "$" or fnmatch.fnmatchcase(jp, pg) or jp.startswith(pg + ".") or jp.startswith(pg + "[")):
+                continue
+            return "drift" if drift else "free"
+        return None
+
+    def volatile_at(self, rt, jp):
+        g = re.sub(r"\[\d+\]", "[*]", jp)
+        return ("#%s" % self.cur_seq, g) in self.volatile or ("*", g) in self.volatile
+
+
+class Episode:
+    """Per-test replay state: handle map recorded->replayed, strings the client has sent, echoed bodies."""
+
+    def __init__(self):
+        self.map, self.rmap, self.sent, self.echoes = {}, {}, set(), {}
+
+    def note_request(self, req):
+        self.sent.update(strings_of_request(req))
+
+    def subst(self, s):
+        return self.map.get(s, s)
+
+    def echo(self, rec_text, rep_text):
+        if rec_text and len(rec_text) > 2:
+            self.echoes[canon(rec_text)] = rep_text
+
+
+def walk_strings(v, acc):
+    if isinstance(v, str):
+        acc.add(v)
+    elif isinstance(v, dict):
+        for x in v.values():
+            walk_strings(x, acc)
+    elif isinstance(v, list):
+        for x in v:
+            walk_strings(x, acc)
+
+
+def strings_of_request(req):
+    acc = set()
+    u = urllib.parse.urlsplit(req["path"])
+    acc.update(urllib.parse.unquote(x) for x in u.path.split("/") if x)
+    acc.update(v for _, v in urllib.parse.parse_qsl(u.query))
+    acc.update(req["headers"].values())
+    try:
+        walk_strings(json.loads(req["body"]), acc)
+    except Exception:  # noqa: BLE001
+        pass
+    return acc
+
+
+def canon(text):
+    try:
+        return json.dumps(json.loads(text), sort_keys=True)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def parse(text):
+    try:
+        return True, json.loads(text) if text else None
+    except Exception:  # noqa: BLE001
+        return False, text
+
+
+def retired_request(x, rt, retire):
+    """Retire lines 'METHOD PATH [JSONPATH=VALUE]' retire single recorded answers."""
+    for r in retire:
+        parts = r.split()
+        if len(parts) < 2:
+            continue
+        rg, cond = parts[0] + " " + parts[1], parts[2] if len(parts) > 2 else None
+        if not fnmatch.fnmatchcase(rt, rg) and not fnmatch.fnmatchcase(rt.split("?")[0], rg):
+            continue
+        if cond is None:
+            return True
+        jp, val = cond.split("=", 1)
+        if jp == "status":
+            if str(x["resp"]["status"]) == val:
+                return True
+            continue
+        _, cur = parse(x["resp"]["body"])
+        for k in [k for k in jp.lstrip("$").lstrip(".").split(".") if k]:
+            cur = cur.get(k) if isinstance(cur, dict) else None
+        if cur is not None and str(cur) == val:
+            return True
+    return False
+
+
+def subst_json(v, ep):
+    if isinstance(v, str):
+        return ep.subst(v)
+    if isinstance(v, dict):
+        return {k: subst_json(x, ep) for k, x in v.items()}
+    if isinstance(v, list):
+        return [subst_json(x, ep) for x in v]
+    return v
+
+
+def subst_request(req, ep):
+    u = urllib.parse.urlsplit(req["path"])
+    path = "/".join(urllib.parse.quote(ep.subst(urllib.parse.unquote(s)), safe="") for s in u.path.split("/"))
+    if u.query:
+        path += "?" + urllib.parse.urlencode([(k, ep.subst(v)) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)])
+    hdrs = {k: ep.subst(v) for k, v in req["headers"].items()}
+    body = req["body"]
+    if body and canon(body) in ep.echoes:
+        return req["method"], path, hdrs, ep.echoes[canon(body)]
+    if body:
+        try:
+            body = json.dumps(subst_json(json.loads(body), ep))
+        except Exception:  # noqa: BLE001
+            pass
+    return req["method"], path, hdrs, body
+
+
+def short(v):
+    s = json.dumps(v)
+    return s if len(s) < 200 else s[:200] + "..."
+
+
+def shape(v):
+    if isinstance(v, dict):
+        return {k: shape(x) for k, x in v.items()}
+    if isinstance(v, list):
+        el = {}
+        for x in v:
+            sx = shape(x)
+            if isinstance(sx, dict) and isinstance(el, dict):
+                for k, y in sx.items():
+                    el.setdefault(k, y)
+            else:
+                el = sx
+        return [el] if v else []
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "num"
+    return "null" if v is None else "str"
+
+
+def shape_diff(a, b, jp):
+    """Keys and types the recorded value had that the replayed value lacks (open world; null is any)."""
+    if a == "null" or b == "null":
+        return None
+    if isinstance(a, dict):
+        if not isinstance(b, dict):
+            return (jp, a, b)
+        for k in a:
+            if k not in b:
+                return (jp + "." + k, "present", "missing")
+            d = shape_diff(a[k], b[k], jp + "." + k)
+            if d:
+                return d
+        return None
+    if isinstance(a, list):
+        if not isinstance(b, list):
+            return (jp, "list", b)
+        return shape_diff(a[0], b[0], jp + "[*]") if a and b else None
+    return None if a == b else (jp, a, b)
+
+
+def compare(rec, rep, rt, rules, ep, jp="$", diffs=None, learn=True):
+    """Recorded value vs replayed value. Open world: keys added later are allowed."""
+    if diffs is None:
+        diffs = []
+    fa = rules.free_at(rt, jp)
+    if fa == "free" or rules.volatile_at(rt, jp):
+        return diffs
+    if fa == "drift":
+        bad = shape_diff(shape(rec), shape(rep), jp)
+        if bad:
+            diffs.append((bad[0], "shape", bad[1], bad[2], None))
+        elif json.dumps(subst_json(rec, ep), sort_keys=True) != json.dumps(rep, sort_keys=True):
+            diffs.append((jp, "value", short(rec), short(rep), "drift"))
+        return diffs
+    if isinstance(rec, dict):
+        if not isinstance(rep, dict):
+            diffs.append((jp, "type", rec, rep, fa))
+            return diffs
+        for k in rec:
+            sub = jp + "." + k
+            if k not in rep and ep.map.get(k) in rep:  # a key that is an identifier the server minted
+                compare(rec[k], rep[ep.map[k]], rt, rules, ep, sub, diffs, learn)
+                continue
+            if k not in rep:
+                if rules.free_at(rt, sub) != "free" and not rules.volatile_at(rt, sub):
+                    diffs.append((sub, "missing", rec[k], None, rules.free_at(rt, sub)))
+            else:
+                compare(rec[k], rep[k], rt, rules, ep, sub, diffs, learn)
+        return diffs
+    if isinstance(rec, list):
+        if not isinstance(rep, list) or len(rec) != len(rep):
+            diffs.append((jp, "list", short(rec), short(rep), fa))
+            return diffs
+        for i, (x, y) in enumerate(zip(rec, rep)):
+            compare(x, y, rt, rules, ep, "%s[%d]" % (jp, i), diffs, learn)
+        return diffs
+    if isinstance(rec, str):
+        if not isinstance(rep, str):
+            diffs.append((jp, "type", rec, rep, fa))
+            return diffs
+        if rec in ep.map:
+            if ep.map[rec] != rep:
+                diffs.append((jp, "value", rec, rep, fa))
+            return diffs
+        if DIGIT.search(rec) and rec not in ep.sent and learn:
+            # an identifier the server minted: equal up to a consistent renaming
+            if rep in ep.rmap and ep.rmap[rep] != rec:
+                diffs.append((jp, "handle", rec, rep, fa))
+            else:
+                ep.map[rec] = rep
+                ep.rmap[rep] = rec
+            return diffs
+        if is_prose(rec):
+            return diffs
+        if rec != rep:
+            diffs.append((jp, "value", rec, rep, fa))
+        return diffs
+    if type(rec) != type(rep) and not (isinstance(rec, (int, float)) and isinstance(rep, (int, float))
+                                        and not isinstance(rec, bool) and not isinstance(rep, bool)):
+        diffs.append((jp, "type", rec, rep, fa))
+    elif rec != rep:
+        diffs.append((jp, "value", rec, rep, fa))
+    return diffs
+
+
+def compare_resp(rs, rtext, ps, ptext, rt, rules, ep, learn=True, ctype=""):
+    diffs = []
+    if rs != ps:
+        diffs.append(("status", "status", rs, ps, rules.free_at(rt, "status", rs, ps)))
+        return diffs
+    if "html" in (ctype or "").lower():
+        return diffs  # pages for people: status only (an interface changes every stage)
+    okr, r = parse(rtext)
+    okp, p = parse(ptext)
+    if okr and okp:
+        compare(r, p, rt, rules, ep, "$", diffs, learn)
+    elif not okr and not rules.free_at(rt, "$"):
+        if rtext != ptext and not rules.volatile_at(rt, "$"):
+            diffs.append(("$", "text", rtext[:120], ptext[:120], None))
+    elif okr != okp:
+        diffs.append(("$", "json", rtext[:120], ptext[:120], rules.free_at(rt, "$")))
+    return diffs
+
+
+# ---------------------------------------------------------------- replay
+class Client:
+    """A fresh connection per request, closed with a reset once the answer is read: no socket waits in TIME_WAIT,
+    so thousands of requests do not exhaust the local ports, and no keep-alive stalls on small writes. A request is
+    sent again only when its connection could not open (it never left)."""
+
+    def __init__(self, base):
+        u = urllib.parse.urlsplit(base)
+        self.host, self.port = u.hostname, u.port or 80
+
+    def send(self, method, path, hdrs, body):
+        c = None
+        for wait in (0.3, 1.0, 2.0, None):
+            c = http.client.HTTPConnection(self.host, self.port, timeout=15)
+            try:
+                c.connect()
+                break
+            except OSError as e:
+                c.close()
+                if wait is None:
+                    return 599, "transport: %s" % e
+                time.sleep(wait)
+        try:
+            c.request(method, path or "/", body=body.encode("utf-8") if body else None, headers=hdrs)
+            r = c.getresponse()
+            return r.status, r.read().decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            return 599, "transport: %s" % e
+        finally:
+            try:
+                if c.sock is not None:
+                    c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except OSError:
+                pass
+            c.close()
+
+
+def episodes(recs):
+    res, last = [], object()
+    for x in recs:
+        if x["ep"] != last:
+            res.append([])
+            last = x["ep"]
+        res[-1].append(x)
+    return res
+
+
+IDEM = re.compile(r"idempot", re.I)
+
+
+class OutOfTime(Exception):
+    pass
+
+
+def mk(name, stmts, x, rt, d, first, kind="trace"):
+    return {"test": name, "stmts": stmts, "seq": x["seq"], "route": rt, "kind": kind, "first": first,
+            "path": d[0], "what": d[1], "rec": d[2] if not isinstance(d[2], (dict, list)) else short(d[2]),
+            "got": d[3] if not isinstance(d[3], (dict, list)) else short(d[3])}
+
+
+def replay(recs, base, rules, retire=(), transfer=None, learn_volatile=False, precedence=False, deadline=None):
+    cl = Client(base)
+    findings = []
+    stats = {"tests": 0, "retired": 0, "drifted": 0, "requests": 0, "compared": 0, "relation_checks": 0,
+             "retired_answers": 0, "transport": 0}
+    volatile = set()
+    ids = {r for r in retire if len(r.split()) == 1}
+    for eprecs in episodes(recs):
+        if deadline and time.time() > deadline:
+            raise OutOfTime(stats)
+        name, stmts = eprecs[0]["ep"], sorted({s for x in eprecs for s in x["stmts"]})
+        stats["tests"] += 1
+        if ids & set(stmts):
+            stats["retired"] += 1
+            continue
+        ep, drift, first, gets_seen, last_write, i = Episode(), None, None, {}, None, 0
+        while i < len(eprecs):
+            x = eprecs[i]
+            grp = [y for y in eprecs[i:] if y["grp"] == x["grp"]]
+            i += len(grp)
+            if len(grp) > 1:  # concurrent requests: compare the multiset of statuses
+                got = []
+                for y in grp:
+                    ep.note_request(y["req"])
+                    got.append(cl.send(*subst_request(y["req"], ep))[0])
+                    stats["requests"] += 1
+                want = sorted(y["resp"]["status"] for y in grp)
+                if learn_volatile:
+                    if sorted(got) != want:
+                        volatile.add(("#%s" % x["seq"], "conc"))
+                    continue
+                if ("#%s" % x["seq"], "conc") in rules.volatile:
+                    if drift is None:  # nondeterministic in the closed product: stop this test here
+                        drift = x["seq"]
+                        stats["drifted"] += 1
+                        findings.append(mk(name, stmts, x, "-", ("conc", "nondeterministic", "", "", "drift"), False, kind="drift"))
+                    continue
+                if drift is None and sorted(got) != want:
+                    rt = route(x["req"]["method"], x["req"]["path"], ep.map)
+                    findings.append(mk(name, stmts, x, rt, ("statuses", "concurrent", want, sorted(got), None), first is None))
+                    first = first or x["seq"]
+                continue
+            ep.note_request(x["req"])
+            m, p, h, b = subst_request(x["req"], ep)
+            st, txt = cl.send(m, p, h, b)
+            stats["requests"] += 1
+            if st == 599:
+                stats["transport"] += 1
+                stats["transport_error"] = txt[:120]
+            rt = route(m, x["req"]["path"], ep.map)
+            if drift is not None:
+                continue
+            stats["compared"] += 1
+            rules.cur_seq = x["seq"]
+            if retired_request(x, rt, retire):
+                stats["retired_answers"] += 1
+                ep.echo(x["resp"]["body"], txt)
+                continue
+            ds = compare_resp(x["resp"]["status"], x["resp"]["body"], st, txt, rt, rules, ep, ctype=x["resp"].get("ctype"))
+            ep.echo(x["resp"]["body"], txt)
+            if learn_volatile:
+                for d in ds:
+                    volatile.add(("#%s" % x["seq"], re.sub(r"\[\d+\]", "[*]", d[0])))
+                continue
+            for d in ds:
+                if d[4] == "drift":
+                    drift = x["seq"]
+                    stats["drifted"] += 1
+                    findings.append(mk(name, stmts, x, rt, d, False, kind="drift"))
+                    break
+            if drift is None:
+                for d in ds:
+                    findings.append(mk(name, stmts, x, rt, d, first is None))
+                    first = first or x["seq"]
+            if precedence and drift is None and st in (401, 403, 404) and b and x["resp"]["status"] == st:
+                st2, txt2 = cl.send(m, p, h, "{")
+                stats["relation_checks"] += 1
+                for d in compare_resp(st, txt, st2, txt2, rt, rules, Episode(), learn=False):
+                    findings.append(mk(name, stmts, x, rt, d, False, kind="precedence"))
+            if drift is None:
+                if m == "GET":
+                    gets_seen[p] = (m, p, h, b, rt, x["seq"])
+                    st2, txt2 = cl.send(m, p, h, b)
+                    stats["relation_checks"] += 1
+                    for d in compare_resp(st, txt, st2, txt2, rt, rules, Episode(), learn=False):
+                        findings.append(mk(name, stmts, x, rt, d, False, kind="read-purity"))
+                elif any(IDEM.search(k) for k in h):
+                    last_write = (m, p, h, b, st, txt, rt, x["seq"])
+                    st2, txt2 = cl.send(m, p, h, b)
+                    stats["relation_checks"] += 1
+                    for d in compare_resp(st, txt, st2, txt2, rt, rules, Episode(), learn=False):
+                        findings.append(mk(name, stmts, x, rt, d, False, kind="retry"))
+        if transfer and drift is None and not learn_volatile:
+            findings += transfer_checks(cl, name, stmts, eprecs, gets_seen, transfer, rules, stats, last_write)
+    if learn_volatile:
+        return volatile, stats
+    return findings, stats
+
+
+def transfer_checks(cl, name, stmts, eprecs, gets_seen, transfer, rules, stats, last_write=None):
+    res = []
+    (em, epath), (im, ipath) = [t.split(" ", 1) for t in transfer]
+    auth = {}
+    for x in eprecs:  # the headers the test used on the export route, else none
+        if x["req"]["path"].split("?")[0] == epath:
+            auth = {k: v for k, v in x["req"]["headers"].items() if not IDEM.search(k)}
+    if gets_seen:  # round trip: export -> import -> the reads answer the same; a stored answer survives
+        st, doc = cl.send(em, epath, auth, None)
+        if st == 200:
+            before = {p: cl.send(*g[:4]) for p, g in gets_seen.items()}  # g: method, path, headers, body, route, seq
+            st2, _ = cl.send(im, ipath, {"Content-Type": "application/json", **auth}, doc)
+            stats["relation_checks"] += 1
+            if st2 // 100 != 2:
+                res.append(mk(name, stmts, eprecs[-1], im + " " + ipath, ("status", "status", "2xx", st2, None), False, kind="round-trip"))
+            else:
+                for p, g in gets_seen.items():
+                    after = cl.send(*g[:4])
+                    rules.cur_seq = g[5]
+                    for d in compare_resp(before[p][0], before[p][1], after[0], after[1], g[4], rules, Episode(), learn=False):
+                        res.append(mk(name, stmts, eprecs[-1], g[4], d, False, kind="round-trip"))
+                if last_write:
+                    m, p, h, b, st0, txt0, rt, rules.cur_seq = last_write
+                    st4, t4 = cl.send(m, p, h, b)
+                    for d in compare_resp(st0, txt0, st4, t4, rt, rules, Episode(), learn=False):
+                        res.append(mk(name, stmts, eprecs[-1], rt, d, False, kind="round-trip-retry"))
+    for i, x in enumerate(eprecs):  # upgrade: a document the closed stage exported imports and reads the same
+        if x["req"]["method"] == em and x["req"]["path"].split("?")[0] == epath and x["resp"]["status"] == 200:
+            reads = []
+            for y in eprecs[i + 1:]:
+                if y["req"]["method"] != "GET":
+                    break
+                reads.append(y)
+            for y in reversed(eprecs[:i]):
+                if y["req"]["method"] != "GET":
+                    break
+                reads.append(y)
+            if not reads:
+                continue
+            st2, _ = cl.send(im, ipath, {"Content-Type": "application/json", **auth}, x["resp"]["body"])
+            stats["relation_checks"] += 1
+            if st2 // 100 != 2:
+                res.append(mk(name, stmts, x, im + " " + ipath, ("status", "status", "2xx", st2, None), False, kind="upgrade"))
+                continue
+            for y in reads:
+                rt = route("GET", y["req"]["path"], {})
+                rules.cur_seq = y["seq"]
+                st3, t3 = cl.send("GET", y["req"]["path"], dict(y["req"]["headers"]), None)
+                for d in compare_resp(y["resp"]["status"], y["resp"]["body"], st3, t3, rt, rules, Episode(), learn=False):
+                    res.append(mk(name, stmts, y, rt, d, False, kind="upgrade"))
+    return res
+
+
+# ---------------------------------------------------------------- commands
+def load_trace(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def fmt(f):
+    return (f"{f['test']} [{','.join(f['stmts'][:6])}] {f['kind']} {f['route']} {f['path']}: "
+            f"recorded {json.dumps(f['rec'])[:120]} got {json.dumps(f['got'])[:120]}")
+
+
+def checkout(repo, rev):
+    work = tempfile.mkdtemp(prefix="dfratchet-")
+    clone = os.path.join(work, "repo")
+    if subprocess.run(["git", "clone", "-q", repo, clone], capture_output=True).returncode or \
+       subprocess.run(["git", "-C", clone, "checkout", "-q", rev], capture_output=True).returncode:
+        shutil.rmtree(work, ignore_errors=True)
+        raise NotServed(f"cannot check out {rev[:12]}")
+    return work, clone
+
+
+def cmd_seal(a):
+    repo = os.path.abspath(a.repo)
+    n = a.stage
+    rev = a.rev or closed_rev(repo, n)
+    if not rev:
+        status(f"ok not sealed: STATUS.md has no 'Closed: stage {n} at rev R' line (give --rev)")
+        return 0
+    rc, full = git(repo, "rev-parse", "--verify", "-q", rev + "^{commit}")
+    if rc:
+        status(f"ok not sealed: revision {rev} not found")
+        return 0
+    full = full.strip()
+    base = state_dir(repo)
+    dest = os.path.join(base, f"stage-{n}")
+    old = seals(repo).get(n)
+    if old and old.get("rev") == full and not a.force:
+        status(f"ok stage {n} already sealed at {full[:12]}: {old.get('requests')} requests in {old.get('tests')} tests")
+        return 0
+    os.makedirs(base, exist_ok=True)
+    running = os.path.join(base, f"stage-{n}.running")
+    with open(running, "w") as f:
+        f.write(str(os.getpid()))
+    work = None
+    try:
+        work, clone = checkout(repo, full)
+        folder, tests = os.path.join(clone, f"stage-{n}"), os.path.join(clone, f"stage-{n}", "tests")
+        if not os.path.isdir(tests) or not os.listdir(tests):
+            status(f"ok not sealed: stage-{n}/tests is empty at {full[:12]} (nothing to record)")
+            return 0
+        inp = read_inputs(repo)
+        run = inp.run_for(n)
+        t0 = time.time()
+        with Served(folder, a.url) as s:
+            recs, trc, log = record(s.url, tests, run, num_env("DF_RATCHET_RECORD_MAX", 900))
+        if not recs:
+            status(f"ok not sealed: the tests of stage {n} made no request through the proxy (exit {trc}; run: {run[:80]})")
+            for line in log.strip().splitlines()[-3:]:
+                out("  " + line[:200])
+            return 0
+        rules = Rules(inp.free)
+        vol, baseline = set(), []
+        with Served(folder, a.url) as s:  # a fresh service: what differs from the recording is volatile
+            for _ in range(max(1, int(num_env("DF_RATCHET_ROUNDS", 3)))):
+                v, _ = replay(recs, s.url, Rules(inp.free, sorted(vol)), learn_volatile=True)
+                vol |= v
+            baseline, bst = replay(recs, s.url, Rules(inp.free, sorted(vol)), inp.retire, inp.transfer,
+                                   precedence=inp.precedence)
+        baseline = [f for f in baseline if f["kind"] != "drift"]
+        tmp = dest + f".{os.getpid()}.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        with open(os.path.join(tmp, "trace.jsonl"), "w", encoding="utf-8") as f:
+            for x in recs:
+                f.write(json.dumps(x) + "\n")
+        json.dump(sorted(vol), open(os.path.join(tmp, "volatile.json"), "w"), indent=0)
+        json.dump(baseline, open(os.path.join(tmp, "baseline.json"), "w"), indent=1)
+        open(os.path.join(tmp, "tests.log"), "w", encoding="utf-8").write(log)
+        meta = {"stage": n, "rev": full, "requests": len(recs), "tests": len({x["ep"] for x in recs}),
+                "concurrent": sum(1 for x in recs if x["conc"]), "volatile": len(vol), "baseline": len(baseline),
+                "tests_exit": trc, "run": run, "secs": round(time.time() - t0, 1),
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        json.dump(meta, open(os.path.join(tmp, "seal.json"), "w"), indent=1)
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(tmp, dest)
+        status(f"ok sealed stage {n} at {full[:12]}: {meta['requests']} requests in {meta['tests']} tests, "
+               f"{meta['volatile']} volatile, {meta['baseline']} baseline, {meta['secs']}s")
+        out(inp.summary())
+        if trc != 0:
+            warn(f"the tests of stage {n} exited {trc} through the proxy; their traffic is sealed as the closed product answered it")
+        for f in baseline[:10]:
+            out("BASELINE " + fmt(f))
+        if len(baseline) > 10:
+            out(f"BASELINE (+{len(baseline) - 10} more in {dest}/baseline.json)")
+        out(f"SEAL {dest}")
+        return 0
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        try:
+            os.remove(running)
+        except OSError:
+            pass
+
+
+def cmd_check(a):
+    repo = os.path.abspath(a.repo)
+    n = a.stage
+    sealed = {k: v for k, v in seals(repo).items() if k < n}
+    if not sealed:
+        status(f"ok none: no sealed stage before {n}")
+        write_json(a.json, {"state": "none", "flagged": 0, "tests": [], "stages": []})
+        return 0
+    inp = read_inputs(repo)
+    work = None
+    try:
+        folder = None
+        if not a.url:
+            if a.clone:
+                folder = os.path.join(os.path.abspath(a.clone), f"stage-{n}")
+            else:
+                rc, full = git(repo, "rev-parse", "--verify", "-q", (a.rev or "HEAD") + "^{commit}")
+                if rc:
+                    raise NotServed(f"revision {a.rev} not found")
+                work, clone = checkout(repo, full.strip())
+                folder = os.path.join(clone, f"stage-{n}")
+            if not os.path.isdir(folder):
+                raise NotServed(f"no stage-{n}/ folder to serve")
+        deadline = time.time() + num_env("DF_RATCHET_MAX", 300)
+        t0 = time.time()
+        flagged, per, partial = [], [], False
+        with Served(folder, a.url) as s:
+            if not reachable(s.url):
+                raise NotServed(f"the product does not answer at {s.url}")
+            for k in sorted(sealed):
+                d = os.path.join(state_dir(repo), f"stage-{k}")
+                recs = load_trace(os.path.join(d, "trace.jsonl"))
+                vol = json.load(open(os.path.join(d, "volatile.json")))
+                base = {(f["test"], f["kind"], f["path"]) for f in json.load(open(os.path.join(d, "baseline.json")))}
+                try:
+                    fs, st = replay(recs, s.url, Rules(inp.free, vol), inp.retire, inp.transfer,
+                                    precedence=inp.precedence, deadline=deadline)
+                except OutOfTime as e:
+                    partial = True
+                    warn(f"time cap reached during the trace of stage {k} (DF_RATCHET_MAX): later tests not replayed")
+                    fs, st = [], e.args[0]
+                if st["requests"] and st["transport"] >= st["requests"]:
+                    raise NotServed(f"every replayed request failed: {st.get('transport_error', '')}")
+                st["baseline"] = sum((f["test"], f["kind"], f["path"]) in base for f in fs)
+                fs = [f for f in fs if (f["test"], f["kind"], f["path"]) not in base and f["kind"] != "drift"]
+                for f in fs:
+                    f["stage"] = k
+                flagged += fs
+                per.append((k, st, sorted({f["test"] for f in fs})))
+                if partial:
+                    break
+        tests = sorted({(f["stage"], f["test"]) for f in flagged})
+        secs = time.time() - t0
+        word = "fail" if tests else "ok"
+        status(f"{word} {len(tests)} flagged test(s) on stage {n} from sealed stage(s) "
+               f"{' '.join(str(k) for k in sorted(sealed))} in {secs:.0f}s" + (" (partial)" if partial else ""))
+        out(inp.summary())
+        for k, st, ts in per:
+            out(f"TRACE stage {k} sealed at {sealed[k].get('rev', '?')[:12]}: {st['tests']} tests, {st['retired']} retired, "
+                f"{st['drifted']} drifted, {len(ts)} flagged; {st['requests']} requests ({st['compared']} compared, "
+                f"{st['retired_answers']} retired answers, {st['relation_checks']} relation checks), {st.get('baseline', 0)} baseline")
+        shown = 0
+        for k, tname in tests:
+            fs = [f for f in flagged if f["stage"] == k and f["test"] == tname]
+            if shown < 20:
+                out(f"FLAG stage {k} " + fmt(fs[0]) + (f" (+{len(fs) - 1} more)" if len(fs) > 1 else ""))
+            shown += 1
+        if shown > 20:
+            out(f"FLAG (+{shown - 20} more tests)")
+        lost = sum(st.get("transport", 0) for _, st, _ in per)
+        if lost:
+            last = next((st["transport_error"] for _, st, _ in reversed(per) if st.get("transport_error")), "")
+            warn(f"{lost} replayed request(s) got no answer (the service stopped answering or was stopped): {last}")
+        if tests:
+            out("NEXT fix the regression, or retire it in " + INPUTS + " with the sentence of the specification that changes it")
+        write_json(a.json, {"state": "flagged" if tests else "clean", "flagged": len(tests),
+                            "tests": [f"stage {k} {t}" for k, t in tests][:20], "stages": sorted(sealed),
+                            "partial": partial, "findings": flagged[:200]})
+        return 1 if tests else 0
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def write_json(path, data):
+    if not path:
+        return
+    try:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        warn(f"report not written to {path}: {e}")
+
+
+def cmd_status(a):
+    repo = os.path.abspath(a.repo)
+    s = seals(repo)
+    status(f"ok {len(s)} sealed stage(s)" + (": " + " ".join(str(k) for k in sorted(s)) if s else ""))
+    for k in sorted(s):
+        m = s[k]
+        out(f"SEALED stage {k} at {str(m.get('rev'))[:12]} {m.get('at')}: {m.get('requests')} requests in {m.get('tests')} tests, "
+            f"{m.get('volatile')} volatile, {m.get('baseline')} baseline")
+    out(read_inputs(repo).summary())
+    return 0
+
+
+def main():
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if len(sys.argv) > 1 else 2
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import _dfkit
+    _dfkit.guard("dfratchet")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+    ap = argparse.ArgumentParser(usage=__doc__)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("seal")
+    s.add_argument("stage", type=int)
+    s.add_argument("--repo", default=os.environ.get("DF_REPO", "."))
+    s.add_argument("--rev")
+    s.add_argument("--url")
+    s.add_argument("--force", action="store_true")
+    c = sp.add_parser("check")
+    c.add_argument("stage", type=int)
+    c.add_argument("--repo", default=os.environ.get("DF_REPO", "."))
+    c.add_argument("--rev")
+    c.add_argument("--clone")
+    c.add_argument("--url")
+    c.add_argument("--json")
+    t = sp.add_parser("status")
+    t.add_argument("--repo", default=os.environ.get("DF_REPO", "."))
+    a = ap.parse_args()
+    if os.environ.get("DF_RATCHET", "").strip().lower() in ("off", "0", "no"):
+        status("ok off (DF_RATCHET=off)")
+        return 0
+    try:
+        return {"seal": cmd_seal, "check": cmd_check, "status": cmd_status}[a.cmd](a)
+    except NotServed as e:
+        status("ok not evaluated")
+        warn(f"ratchet: {e}")
+        write_json(getattr(a, "json", None), {"state": "error", "flagged": 0, "reason": str(e)[:200]})
+        return 0
+    except Exception as e:  # noqa: BLE001 - fail open: a fault of the tool never stops the run
+        status("ok not evaluated")
+        warn(f"ratchet fault: {type(e).__name__}: {str(e)[:200]}")
+        write_json(getattr(a, "json", None), {"state": "error", "flagged": 0, "reason": f"{type(e).__name__}"})
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""dfcheck --repo REPO --rev REV --stage N [--track T] [--package DIR] [--out DIR] [--mode isolated] [-- PYTEST_ARGS]
+Clean clone of REPO at REV in a new folder, runs the package's check command for stage N (its suite and every
+earlier one) under the machine lock, and prints a short structured summary. Only stages 1..N are reported.
+The claimed stage and the run state come from the report file the check writes (claimed_stage, state), not
+from its printed text. A check that did not complete is 'STATUS fail check did not complete'.
+DF_CHECK_CMD: the check command, run from the package folder (default: PACKAGE/.venv/bin/python -m harness).
+  With placeholders {stage} {repo} {out} {track} {mode} {package} it is the whole command; without them the
+  harness arguments are appended (run --track T --repo CLONE --stage N --mode M --out OUT).
+DF_CHECK_CLAIM: where the claim comes from. 'report' (the default with the harness): report.json only.
+  'printed' (the default when DF_CHECK_CMD is set): report.json if the check writes one, else the last
+  'claimed stage: N|none' line it prints, counted only when it exits 0.
+DF_CHECK_ENV_FILE: a file of K=V lines (mode 600, outside the seats' folders) passed to the check process
+  only, for a key the checker needs; the values are never printed (masked in the check's output).
+DF_CHECK_MAX: seconds the check may hold the machine lock (default 900).
+DF_CHECK_IMAGE: the check's test image (MODELO_V12 §11.57 g, i, R-43), which the setup builds. Named, or with the
+  package's harness in isolated mode (then the harness's own runner image, RUNNER_IMAGE of PACKAGE/harness/cli.py), a
+  check whose image is not on this machine is STATUS error, exit 3: dfcheck never builds it during the run.
+Ratchet: when a stage before N is sealed (dfratchet), its traffic is replayed on stage N of the clone after the
+  check: RATCHET lines, a WARN when a test of a closed stage answers differently (the gate tool blocks the close on
+  it), field 'ratchet' in the receipt. Never changes the answer. DF_RATCHET=off skips it.
+Receipt: one JSON line {"rev","stage","claimed","state","ok","at"} in <git dir of REPO>/df/check/<fullrev>-s<N>.json."""
+import argparse, glob, json, os, re, shlex, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _dflib  # noqa: F401  output that survives a reader closing the pipe
+except Exception:  # noqa: BLE001
+    pass
+import _dfkit as KIT  # the operator's configuration and the lock witness (MODELO_V12 §11.44, §11.45)
+
+DEFAULT_MAX = 900
+
+
+HELD = []  # warnings raised before the STATUS line: it stays the first line of the output
+
+
+def warn(msg):
+    line = "WARN " + " ".join(str(msg).split())[:200]
+    HELD.append(line) if HELD is not None else print(line)
+
+
+def status(line):
+    global HELD
+    print("STATUS " + line)
+    held, HELD = HELD or [], None
+    for w in held:
+        print(w)
+
+
+def check_max():
+    v = os.environ.get("DF_CHECK_MAX", "")
+    if not v:
+        return DEFAULT_MAX
+    try:
+        n = int(float(v))
+        if n > 0:
+            return n
+    except ValueError:
+        pass
+    warn(f"DF_CHECK_MAX={v!r} is not a positive number of seconds; using {DEFAULT_MAX}")
+    return DEFAULT_MAX
+
+
+def as_stage(v):
+    """claimed_stage of the report as an int, or None (the report gives a number, a numeric string or null)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v.strip())
+    return v if isinstance(v, int) and v >= 1 else None
+
+
+def runner_text(text):
+    """Printed text of the check, safe to show: the claim is read from the report only, so a line of the
+    runner that states one must not reach a reader of this output."""
+    return "\n".join(l for l in text.splitlines() if not re.search(r"claimed\s+stage", l, re.I))
+
+
+PLACEHOLDERS = ("{stage}", "{repo}", "{out}", "{track}", "{mode}", "{package}")
+
+
+def check_command(package, values):
+    """The check command as a list: DF_CHECK_CMD (template or prefix) or the harness of the package."""
+    raw = os.environ.get("DF_CHECK_CMD", "").strip()
+    harness_args = ["run", "--track", values["track"], "--repo", values["repo"], "--stage", values["stage"],
+                    "--mode", values["mode"], "--out", values["out"]]
+    if not raw:
+        return [os.path.join(package, ".venv/bin/python"), "-m", "harness"] + harness_args
+    try:
+        toks = shlex.split(raw)
+    except ValueError as e:
+        print(f"STATUS fail DF_CHECK_CMD cannot be read as a command: {e}"); sys.exit(2)
+    if not any(ph in t for t in toks for ph in PLACEHOLDERS):
+        return toks + harness_args
+    out = []
+    for t in toks:
+        for k, v in values.items():
+            t = t.replace("{" + k + "}", v)
+        out.append(t)
+    return out
+
+
+def check_env():
+    """Environment of the check process: this one plus DF_CHECK_ENV_FILE. Returns (env, secret values)."""
+    env = dict(os.environ)
+    path = os.environ.get("DF_CHECK_ENV_FILE", "")
+    if not path:
+        return env, []
+    try:
+        st = os.stat(path)
+        if st.st_mode & 0o077:
+            print(f"STATUS fail DF_CHECK_ENV_FILE {path} must be readable by its owner only (chmod 600)"); sys.exit(2)
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError as e:
+        print(f"STATUS fail DF_CHECK_ENV_FILE {path} cannot be read ({type(e).__name__})"); sys.exit(2)
+    secrets = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        k, sep, v = line.partition("=")
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[7:].strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", k):
+            warn(f"DF_CHECK_ENV_FILE: a line that is not NAME=VALUE was skipped"); continue
+        v = v.strip().strip("'\"")
+        env[k] = v
+        if len(v) >= 4:
+            secrets.append(v)
+    return env, secrets
+
+
+def mask(text, secrets):
+    for v in sorted(secrets, key=len, reverse=True):
+        text = text.replace(v, "[masked]")
+    return text
+
+
+def printed_claim(text):
+    """The last 'claimed stage: N|none' line a check printed: (found, stage or None)."""
+    m = re.findall(r"^\s*claimed\s+stage\s*:\s*(\d+|none)\b", text, re.I | re.M)
+    if not m:
+        return False, None
+    return True, (int(m[-1]) if m[-1].isdigit() and int(m[-1]) >= 1 else None)
+
+
+def now_iso():
+    v = os.environ.get("DF_NOW", "")
+    try:
+        t = float(v) if v else time.time()
+    except ValueError:
+        t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+RATCHET = None  # what the ratchet replay found on this clone (receipt field), when it ran
+
+
+def ratchet(a, clone, out):
+    """Replay of the closed stages' sealed traffic on stage N of the clone (dfratchet check), only when a stage
+    before N is sealed. Its lines go after the STATUS line; a flag is a WARN here and blocks the close in the gate
+    tool. Never changes this tool's answer: a fault is a WARN."""
+    if a.rest or os.environ.get("DF_RATCHET", "").strip().lower() in ("off", "0", "no"):
+        return None
+    try:
+        g = subprocess.run(["git", "-C", a.repo, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
+        base = os.path.join(g.stdout.strip(), "df", "ratchet")
+        if g.returncode or not any(os.path.isfile(os.path.join(base, f"stage-{k}", "seal.json")) for k in range(1, a.stage)):
+            return None
+        try:
+            cap = max(30, int(float(os.environ.get("DF_RATCHET_MAX", "") or 300)))
+        except ValueError:
+            cap = 300
+        os.makedirs(out, exist_ok=True)
+        rep = os.path.join(out, "ratchet.json")
+        here = os.path.dirname(os.path.abspath(__file__))
+        cmd = KIT.lock_argv(1, f"{os.environ.get('DF_SEAT', 'seat')} dfratchet s{a.stage}", cap + 120, "dfratchet") \
+            + [sys.executable, "-I", os.path.join(here, "dfratchet"), "check", str(a.stage), "--repo", os.path.abspath(a.repo),
+               "--clone", clone, "--json", rep]
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=cap + 300, pass_fds=KIT.fds(cmd))
+        lines = [l for l in r.stdout.splitlines() if l.strip() and not l.startswith("WAIT ")]
+        for l in lines[:28]:
+            HELD.append("RATCHET " + l[:300])
+        with open(rep, encoding="utf-8") as f:
+            d = json.load(f)
+        field = {"state": str(d.get("state", "error")), "flagged": int(d.get("flagged") or 0),
+                 "tests": [str(t)[:160] for t in (d.get("tests") or [])][:10], "stages": d.get("stages") or []}
+        if field["state"] == "flagged" and field["flagged"]:
+            warn(f"ratchet: {field['flagged']} test(s) of closed stages answer differently on this revision: a warning now; "
+                 "the close is blocked until each is fixed or retired with its sentence of the specification")
+        return field
+    except Exception as e:  # noqa: BLE001 - the ratchet never stops the check
+        warn(f"ratchet not evaluated: {type(e).__name__}: {e}")
+        return {"state": "error", "flagged": 0, "tests": [], "stages": []}
+
+
+def receipt(repo, full, stage, claimed, state, ok, complete=True):
+    """Local evidence for the gate tool. Never raises: a receipt that cannot be written is a WARN."""
+    try:
+        g = subprocess.run(["git", "-C", repo, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
+        if g.returncode or not g.stdout.strip():
+            return warn(f"receipt not written: {repo} is not a local git repository")
+        path = os.path.join(g.stdout.strip(), "df", "check", f"{full}-s{stage}.json")
+        if not complete:
+            try:  # a check that did not complete says nothing about the revision: keep a completed receipt
+                with open(path, encoding="utf-8") as f:
+                    if json.load(f).get("state") == "completed":
+                        print(f"RECEIPT kept {path} (an earlier completed check)")
+                        return
+            except (OSError, ValueError, AttributeError):
+                pass
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            data = {"rev": full, "stage": stage, "claimed": claimed, "state": state, "ok": bool(ok), "at": now_iso()}
+            if RATCHET is not None:
+                data["ratchet"] = RATCHET
+            f.write(json.dumps(data) + "\n")
+        os.replace(tmp, path)
+        print(f"RECEIPT {path}")
+    except Exception as e:  # noqa: BLE001 - the receipt must never stop the check
+        warn(f"receipt not written: {type(e).__name__}: {e}")
+
+
+p = argparse.ArgumentParser(usage=__doc__); p.add_argument("--repo", required=True); p.add_argument("--rev", required=True)
+p.add_argument("--stage", required=True, type=int); p.add_argument("--track", default=os.environ.get("DF_TRACK", ""))
+p.add_argument("--package", default=os.environ.get("DF_PACKAGE", "")); p.add_argument("--out")
+p.add_argument("--mode", default="isolated"); p.add_argument("rest", nargs="*")
+if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
+    print(__doc__); sys.exit(0 if len(sys.argv) > 1 else 2)
+a = p.parse_args()
+KIT.guard("dfcheck")   # the check command and its take are the operator's (MODELO_V12 §11.44)
+# The package whose code runs in class 1 and leaves an ok receipt is the operator's (MODELO_V12 §11.56(a), A6): the
+# operator's file names it (seatenv writes it); a seat's --package or DF_PACKAGE that names another one is refused.
+try:
+    _OP_PKG = KIT.read_operator().get("DF_PACKAGE", "")
+except (OSError, ValueError):
+    _OP_PKG = ""
+if os.environ.get("DF_SEAT"):
+    if not _OP_PKG:
+        print("STATUS fail the operator's configuration (tools/operator.env) names no challenge package (DF_PACKAGE): "
+              "a seat checks only against the operator's package (MODELO_V12 §11.56(a))"); sys.exit(2)
+    if any(x == "--package" or x.startswith("--package=") for x in sys.argv[1:]) and \
+            os.path.realpath(a.package) != os.path.realpath(_OP_PKG):
+        print(f"STATUS refused --package {a.package} is not the operator's package: a seat checks only against "
+              f"{_OP_PKG} (MODELO_V12 §11.56(a))"); sys.exit(2)
+    a.package = _OP_PKG
+    a.track = a.track if "--track" in sys.argv else KIT.read_operator().get("DF_TRACK", a.track)
+elif not a.package and _OP_PKG:
+    a.package = _OP_PKG
+if not a.package: print("STATUS fail set --package or DF_PACKAGE to the challenge package folder"); sys.exit(2)
+if a.stage < 1: print(f"STATUS fail --stage must be 1 or more, got {a.stage}"); sys.exit(2)
+a.package = os.path.abspath(a.package)  # the check runs from the package folder: relative paths would move
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def check_image(package, mode):
+    """MODELO_V12 §11.57 g, i (R-43): the test image the check needs, or None: DF_CHECK_IMAGE when the operator names
+    it; else, with the package's harness (no DF_CHECK_CMD) in isolated mode, the harness's runner image. (image, why):
+    why says the harness's runner image cannot be read (then the check does not run: the harness would build it)."""
+    img = os.environ.get("DF_CHECK_IMAGE", "").strip()
+    if img or os.environ.get("DF_CHECK_CMD", "").strip() or mode != "isolated":
+        return img or None, None
+    cli = os.path.join(package, "harness", "cli.py")
+    try:
+        m = re.search(r'^RUNNER_IMAGE\s*=\s*["\']([^"\']+)["\']', open(cli).read(), re.M)
+    except OSError as e:
+        return None, f"{cli} cannot be read ({type(e).__name__})"
+    return (m.group(1), None) if m else (None, f"{cli} names no RUNNER_IMAGE")
+
+
+_img, _noimg = check_image(a.package, a.mode)
+if _noimg:   # MODELO_V12 §11.57 i (the judge's condition on G4): fail closed, never let the harness build it on the clock
+    status(f"error the check's test image is not known ({_noimg}): set DF_CHECK_IMAGE to the image the setup built; dfcheck "
+           "never builds it during the run (MODELO_V12 §11.57 g, R-43)")
+    sys.exit(3)
+if _img:
+    try:
+        _ip = subprocess.run(["docker", "image", "inspect", _img], capture_output=True, text=True, timeout=60)
+        _why = None if _ip.returncode == 0 else (" ".join((_ip.stderr or _ip.stdout).split())[:160] or f"rc={_ip.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _why = f"{type(e).__name__}: {e}"
+    if _why:
+        status(f"error the check's test image {_img} is not on this machine ({_why}): the setup builds it; dfcheck never "
+               "builds it during the run (MODELO_V12 §11.57 g, R-43). Tell the lead: the operator builds it")
+        sys.exit(3)
+limit = check_max()
+cenv, secrets = check_env()  # before the clone: a key file that cannot be used stops here
+work = tempfile.mkdtemp(prefix=f"dfcheck-{a.rev[:7]}-")
+clone = os.path.join(work, "repo")
+if subprocess.run(["git", "clone", "-q", a.repo, clone]).returncode or \
+   subprocess.run(["git", "-C", clone, "checkout", "-q", a.rev]).returncode:
+    print("STATUS fail clone or checkout", a.rev); sys.exit(1)
+full = subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+out = os.path.abspath(a.out or os.path.join(os.environ.get("DF_CHECKS", work), f"s{a.stage}-{full[:7]}-{time.strftime('%H%M%S')}"))
+rep = os.path.join(out, "report.json")
+try:  # a report left by an earlier run in the same folder is not this run's answer
+    for f in [rep] + glob.glob(os.path.join(out, "stage-*.*")):
+        if os.path.isfile(f): os.remove(f)
+    stale = os.path.exists(rep)
+except OSError:
+    stale = os.path.exists(rep)
+if stale: print(f"STATUS fail cannot clear an earlier report in {out}; give another --out"); sys.exit(1)
+values = {"stage": str(a.stage), "repo": clone, "out": out, "track": a.track, "mode": a.mode, "package": a.package}
+cmd = KIT.lock_argv(1, f"{os.environ.get('DF_SEAT', 'seat')} dfcheck s{a.stage} {full[:7]}", limit, "dfcheck") \
+    + check_command(a.package, values) + a.rest
+claim_mode = os.environ.get("DF_CHECK_CLAIM", "").strip().lower() or ("printed" if os.environ.get("DF_CHECK_CMD", "").strip() else "report")
+if claim_mode not in ("report", "printed"):
+    warn(f"DF_CHECK_CLAIM={claim_mode!r} is neither report nor printed; using report"); claim_mode = "report"
+if os.environ.get("DF_CHECK_CMD", "").strip():
+    os.makedirs(out, exist_ok=True)  # a checker that writes files expects its output folder
+t = time.time()
+with tempfile.TemporaryFile() as log:  # a file, not a pipe: a process the check leaves behind must not hold us
+    rc = subprocess.run(cmd, cwd=a.package, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=cenv,
+                        pass_fds=KIT.fds(cmd)).returncode
+    log.seek(0); printed = mask(log.read().decode("utf-8", "replace"), secrets)
+secs = time.time() - t
+RATCHET = ratchet(a, clone, out)
+if rc == 127 or (rc == 126 and not os.path.exists(rep)):
+    warn(f"the check command could not start (exit {rc}): {' '.join(cmd[6:9])[:120]}")
+found, pclaim = printed_claim(printed)
+if claim_mode == "printed" and not os.path.exists(rep) and found:
+    # The checker states its claim in its output and writes no report: its exit code says whether it completed.
+    complete = rc == 0
+    claimed = pclaim if complete else None
+    ok = complete and claimed is not None and claimed >= a.stage
+    state = "completed" if complete else f"exit {rc}"
+    head = f"rev {full[:12]} mode {a.mode} {secs:.0f}s | claim printed by the check"
+    if complete:
+        status(f"{'pass' if ok else 'fail'} {head}")
+    else:
+        status(f"fail check did not complete state {state} cap {limit}s {head}")
+    body = runner_text(printed).strip().splitlines()
+    for line in body[-15:]:
+        print("  " + line[:300])
+    if claimed is not None:
+        print(f"claimed stage: {claimed}")
+    elif not complete:
+        print(f"claimed stage: none (the check exited {rc})")
+    else:
+        print("claimed stage: none")
+    if a.rest:
+        print("RECEIPT none (extra check arguments were given; run without them for the receipt)")
+    else:
+        receipt(a.repo, full, a.stage, claimed, state, ok, complete)
+    try:
+        with open(os.path.join(out, "check.log"), "w", encoding="utf-8") as f:
+            f.write(printed)
+    except OSError:
+        pass
+    print(f"ARTIFACTS {os.path.join(out, 'check.log')}")
+    print(f"CLONE {clone}")
+    sys.exit(0 if ok else 1)
+try:
+    with open(rep, encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        raise ValueError("report is not a JSON object")
+except (OSError, ValueError) as e:
+    what = "no report" if not os.path.exists(rep) else f"report unreadable ({type(e).__name__})"
+    status(f"fail {what} rev {full[:12]} {secs:.0f}s (cap {limit}s)"); print(runner_text(printed[-3000:]))
+    print("claimed stage: none (the check left no readable report)")
+    receipt(a.repo, full, a.stage, None, "no report", False, complete=False)
+    sys.exit(1)
+# The package also probes the next stage's suite. Seats must not read later stages: drop that output.
+try:
+    if "probe" in d:
+        d.pop("probe"); json.dump(d, open(rep, "w"), indent=1)
+    for f in glob.glob(os.path.join(out, "stage-*.*")):
+        m = re.match(r"stage-(\d+)\.", os.path.basename(f))
+        if m and int(m.group(1)) > a.stage: os.remove(f)
+except OSError as e:
+    warn(f"could not trim later-stage output: {e}")
+stages = d.get("stages") if isinstance(d.get("stages"), dict) else {}
+checks = d.get("checks") if isinstance(d.get("checks"), dict) else {}
+state = d.get("state")
+if "state" not in d:  # a runner without the field: cannot be evaluated, do not block on it
+    warn("the report has no state field; completion not checked"); state = "unknown"; complete = True
+else:
+    state = str(state); complete = state == "completed"
+ok = complete and all(stages.get(str(s)) == "pass" for s in range(1, a.stage + 1))
+parts = []
+for s in range(1, a.stage + 1):
+    c = checks.get(str(s)) if isinstance(checks.get(str(s)), dict) else {}
+    parts.append(f"stage {s} {stages.get(str(s), '?')} {c.get('passed', 0)}/{c.get('collected', 0)}")
+tail = f"rev {full[:12]} mode {a.mode} {secs:.0f}s | " + " | ".join(parts)
+if not complete:
+    status(f"fail check did not complete state {state} cap {limit}s " + tail)
+    note = os.path.join(out, "startup.log")
+    text = open(note, errors="replace").read().strip() if os.path.exists(note) else "\n".join(runner_text(printed).strip().splitlines()[-3:])
+    if text: print("REASON " + " ".join(runner_text(text).split())[-300:])
+else:
+    status(f"{'pass' if ok else 'fail'} " + tail)
+for s in range(1, a.stage + 1):
+    log = os.path.join(out, f"stage-{s}.log")
+    if os.path.exists(log):
+        for line in open(log, errors="replace"):
+            if line.startswith(("FAILED", "ERROR")): print(f"FAILED stage {s}: {line.strip()[:300]}")
+if "claimed_stage" not in d:
+    claimed = None
+    print("claimed stage: unknown (the report has no claimed_stage field)")
+else:
+    claimed = as_stage(d.get("claimed_stage")) if complete else None
+    if claimed is not None:
+        share = d.get("share")
+        print(f"claimed stage: {claimed}" + (f" (share {share:.0%})" if isinstance(share, (int, float)) and not isinstance(share, bool) else ""))
+    elif not complete:
+        print("claimed stage: none (the check did not complete)")
+    elif d.get("overshoot"):
+        print(f"claimed stage: none (the folder also passes a later stage's checks; it is not a stage {a.stage} answer)")
+    else:
+        print("claimed stage: none")
+if a.rest:  # a filtered run is not the official check: it leaves no evidence for the gate
+    print("RECEIPT none (extra check arguments were given; run without them for the receipt)")
+else:
+    receipt(a.repo, full, a.stage, claimed, state, ok, complete)
+print(f"ARTIFACTS {rep} " + " ".join(sorted(glob.glob(os.path.join(out, 'stage-*.log')))))
+print(f"CLONE {clone}")
+sys.exit(0 if ok else 1)

@@ -1,0 +1,9 @@
+# ~/.config/autostart/df-autostart.desktop  -- desktop PC with Docker Desktop (needs automatic login).
+# Runs df-boot (with DF_SKIP_DOCKER=1 in df.env: Docker Desktop owns Docker) and then the watch, in a terminal
+# the operator can see on the recording machine. Prefer the systemd --user units when they work (RESILIENCE.md 1.4).
+[Desktop Entry]
+Type=Application
+Name=Dark factory boot
+Exec=x-terminal-emulator -T df-vigia -e /bin/bash -c 'sleep 60; /usr/local/sbin/df-boot.sh --env /etc/dark-factory/df.env; exec /usr/local/sbin/df-vigia.sh --env /etc/dark-factory/df.env'
+X-GNOME-Autostart-enabled=true
+Terminal=false

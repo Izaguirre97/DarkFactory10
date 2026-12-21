@@ -1,0 +1,234 @@
+#!/bin/bash
+# seatenv SEAT REPO PACKAGE TRACK [WORKDIR]   Prepare one seat's working folder and print the
+# environment it runs with. The tools come from REPO/tools, so the run uses the shipped copy.
+# Writes WORKDIR/.claude/settings.json with two blocks:
+#   env          PATH (REPO/tools first), DF_SEAT, DF_REPO, DF_PACKAGE, DF_TRACK and a TMPDIR of the seat's own,
+#                CLAUDE_CODE_SHELL_PREFIX=REPO/tools/memcap (a per-process memory cap on every shell command, see memcap),
+#                so the seat has its environment even when nobody sources a file for it; automatic memory off;
+#   permissions  the factory tools, git, docker and python pre-approved (a seat never waits on a prompt);
+#                denied: web access, printing the environment, the room client itself, skills, questions to a
+#                person, raw git commits and every way around the commit tool (another seat's identity or clock,
+#                skipped hooks), writes to the tools, the git dir and the seat's own settings, any shell command
+#                naming the package's challenges or a DF_DENY_READ folder (its path then a separator: a longer
+#                name that only starts the same way stays allowed), and
+#                file tools on the problem package and on each folder in DF_DENY_READ. The same folders are denied
+#                by a hook (tools/dfhook denied) to a shell command that reaches them by a variable, a relative path,
+#                a glob or a link, which a rule on the written command cannot see.
+# DF_SIMULATOR_USE=off (set here and for mkjob) is the run's one switch against the seats' use of the package's
+# simulator: no stage material is released, the simulator's case command refuses, the job names neither.
+# Also writes WORKDIR/seat.env with the same variables for a shell. DF_BASE_PATH replaces the PATH that
+# follows REPO/tools (default: the PATH of the caller). A DF_DENY_READ folder that holds the run's folder, the seat's
+# folder or the tools is refused: list its other subfolders one by one.
+# Extra variables for the seats (non-secret only; each printed as ENV NAME=VALUE):
+#   the tool settings DF_CHECK_CMD DF_CHECK_CLAIM DF_CHECK_ENV_FILE DF_CHECK_MAX DF_SPEC_PATTERNS DF_SERVE_PROBE
+#   DF_STAGE_MATERIAL DF_MATERIAL_DIR DF_COMPANION DF_COMPANION_MAX DF_MIN_FREE_GB DF_CLOCK_WARN_MIN DF_AUDIT_WAIT_MIN
+#   DF_AUDIT_WAIT_MAX DF_MEM_CAP_GB DF_MEM_CAP_POLL DF_SIMULATOR_USE DF_LIMIT_EXCEPT_SHARE DF_LIMIT_MARGIN DF_AREA_MIN
+#   DF_CROSS_OPEN_MAX DF_LIMIT_QUIET_MIN DF_INCIDENT_LOG (the watch's incident log: the lead's watch tool reads it)
+#   DF_NOCONVERGE_ROUNDS,
+#   copied when set in the caller's
+#   environment (the stage material folder, where dfspec releases each opened stage's material, is readable and
+#   never writable by the seats);
+#   DF_SEAT_ENV, a file of NAME=VALUE lines added as they are. A name that looks like a secret (KEY, TOKEN,
+#   SECRET, PASSWORD, CREDENTIAL, AUTH) is refused: a key the checker needs goes in DF_CHECK_ENV_FILE, a file
+#   (mode 600, outside the run's folders) that only dfcheck reads; seatenv writes its path, never its contents,
+#   and denies the seats' file tools on it.
+set -e
+case "$1" in -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+SEAT=${1:?usage: seatenv SEAT REPO PACKAGE TRACK [WORKDIR]}; REPO=$(readlink -f "${2:?}"); PKG=$(readlink -f "${3:?}"); TRACK=${4:?}
+echo "$SEAT" | grep -Eqx 'lead|builder|verifier|auditor' || { echo "STATUS fail unknown seat $SEAT"; exit 1; }
+printf '%s' "$TRACK" | grep -Eqx '[A-Za-z0-9][A-Za-z_0-9.-]*' || { echo "STATUS fail track must be the plain name of a track of the package"; exit 1; }
+WD=${5:-$(dirname "$REPO")/seats/$SEAT}; mkdir -p "$WD/.claude" "$WD/tmp"; WD=$(readlink -f "$WD")
+BASE=${DF_BASE_PATH:-$PATH}
+TOOLS=(dfcommit dfstage dfmsg dflock dfserve dfcheck dfspec dfdefine dfgate dfwatch dfload dfreplay dfmutate dfencode dfquality dfui dfreport dfratchet dfpreflight dfport dfcycle dflimit ready case dfdetach dfimprove dfwalk)
+SEATENV_TOOLS="$(cd "$(dirname "$0")/../tools" 2>/dev/null && pwd)" python3 - "$WD/.claude/settings.json" "$SEAT" "$REPO" "$PKG" "$TRACK" "$WD/tmp" "$BASE" "${TOOLS[@]}" <<'PY'
+import json, os, sys
+import re, stat
+path, seat, repo, pkg, track, tmp, base = sys.argv[1:8]
+tools = sys.argv[8:]
+tdir = os.path.join(repo, "tools")
+parts = [tdir] + [x for x in base.split(":") if x and x != tdir]
+env = {"PATH": ":".join(dict.fromkeys(parts)), "DF_SEAT": seat, "DF_REPO": repo,
+       "DF_PACKAGE": pkg, "DF_TRACK": track, "TMPDIR": tmp}
+def stop(msg):
+    print("STATUS fail " + msg); sys.exit(1)
+SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|PRIVATE", re.I)
+PASS = ["DF_CHECK_CMD", "DF_CHECK_CLAIM", "DF_CHECK_ENV_FILE", "DF_CHECK_MAX", "DF_SPEC_PATTERNS", "DF_SERVE_PROBE",
+        "DF_STAGE_MATERIAL", "DF_MATERIAL_DIR", "DF_COMPANION", "DF_COMPANION_MAX", "DF_MIN_FREE_GB", "DF_RATCHET", "DF_RATCHET_MAX", "DF_RATCHET_SERVE",
+        "DF_CLOCK_WARN_MIN", "DF_AUDIT_WAIT_MIN", "DF_AUDIT_WAIT_MAX", "DF_MEM_CAP_GB", "DF_MEM_CAP_POLL", "DF_CYCLE_MIN_EXPERIMENTS", "DF_CYCLE_MIN_FAMILIES", "DF_CYCLE_LIMIT_TRIES", "DF_WORLD_LIMIT",
+        "DF_SIMULATOR_USE", "DF_LIMIT_EXCEPT_SHARE", "DF_LIMIT_MARGIN", "DF_AREA_MIN", "DF_CROSS_OPEN_MAX", "DF_LIMIT_QUIET_MIN",
+        "DF_INCIDENT_LOG", "DF_NOCONVERGE_ROUNDS"]
+extra = {k: os.environ[k] for k in PASS if os.environ.get(k)}
+envfile = os.environ.get("DF_SEAT_ENV", "")
+if envfile:
+    try:
+        lines = open(envfile, encoding="utf-8").read().splitlines()
+    except OSError as e:
+        stop(f"DF_SEAT_ENV {envfile} cannot be read ({type(e).__name__})")
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        k, sep, v = line.partition("=")
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[7:].strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", k):
+            stop(f"DF_SEAT_ENV line {n} is not NAME=VALUE")
+        if k in env:
+            stop(f"DF_SEAT_ENV line {n}: {k} is set by seatenv itself")
+        if SECRET.search(k):
+            stop(f"DF_SEAT_ENV line {n}: {k} looks like a secret; seats get no secrets (a key for the checker goes in DF_CHECK_ENV_FILE)")
+        extra[k] = v.strip().strip("'\"")
+keyfile = extra.get("DF_CHECK_ENV_FILE")
+if keyfile:
+    keyfile = os.path.realpath(keyfile)
+    if not os.path.isfile(keyfile):
+        stop(f"DF_CHECK_ENV_FILE {keyfile} is not a file")
+    if os.stat(keyfile).st_mode & 0o077:
+        stop(f"DF_CHECK_ENV_FILE {keyfile} must be readable by its owner only (chmod 600)")
+    run = os.path.dirname(repo)
+    for inside in (repo, run, os.path.dirname(os.path.dirname(tmp))):
+        if keyfile == inside or keyfile.startswith(inside.rstrip("/") + "/"):
+            stop(f"DF_CHECK_ENV_FILE must be outside the run's folders ({inside})")
+    extra["DF_CHECK_ENV_FILE"] = keyfile
+for k, v in extra.items():
+    if "\n" in v:
+        stop(f"{k}: a value must be one line")
+env.update(extra)
+# The operator's configuration (MODELO_V12 §11.44): every setting that changes what the tools measure or how they take
+# the machine lock goes into tools/operator.env, which the seats cannot write; a seat's environment that differs from
+# it makes the tool answer STATUS error. The other settings of the operator already in that file are kept.
+kit = tdir if os.path.isfile(os.path.join(tdir, "_dfkit.py")) else os.environ.get("SEATENV_TOOLS", "")
+sys.path.insert(0, kit if os.path.isfile(os.path.join(kit, "_dfkit.py")) else tdir)
+try:
+    import _dfkit as K
+    opfile = os.path.join(tdir, "operator.env")   # the run's own kit: REPO/tools
+    conf = K.read_operator(opfile)
+except Exception as e:  # noqa: BLE001
+    stop(f"tools/operator.env cannot be read ({e})")
+conf.update({k: v for k, v in os.environ.items() if K.guarded(k) and k not in ("DF_LOCK_HELD", "DF_LOCK_HOLDER_PID", "DF_LOCK_CLASS_HELD")})   # the operator's own lock and clock settings
+conf.update({k: v for k, v in extra.items() if K.guarded(k)})
+conf.update({k: v for k, v in (("DF_PACKAGE", pkg), ("DF_TRACK", track)) if v})   # the package the tools run (§11.56(a): A6, A9)
+# MODELO_V12 §11.57 b, R-39: one source of truth. Every value is normalized before operator.env is written (as the
+# tools read the file: no surrounding blanks or quotes; the run's switch DF_SIMULATOR_USE written "off" whatever its
+# case), and what the seat gets (settings.json, seat.env) is what is then read back from operator.env.
+def norm(k, v):
+    v = str(v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    if k == "DF_SIMULATOR_USE" and v.lower() == "off":
+        v = "off"
+    return v
+# MODELO_V12 §11.57 c, f, i (R-40, R-42): the thresholds of the lead's watch are the operator's, in operator.env; one the
+# operator does not give is written with its default (_dfkit.OPERATOR_DEFAULTS), so the file names every one.
+for k, v in getattr(K, "OPERATOR_DEFAULTS", {}).items():
+    conf.setdefault(k, v)
+# MODELO_V12 §11.57 d, i (R-41): the cap of a class-3 take by stage, DF_LOCK_TAKE_MAX_STAGE_N, 180 s in every stage of the
+# run (1 to 4) unless the operator gives it; no tool measures it (I59 watches the takes cut; the operator adjusts it).
+for n in range(1, 5):
+    conf.setdefault(f"DF_LOCK_TAKE_MAX_STAGE_{n}", "180")
+conf = {k: norm(k, v) for k, v in conf.items()}
+for k in list(extra):
+    if K.guarded(k):
+        extra[k] = norm(k, extra[k])
+written = False
+if os.path.isdir(tdir):
+    with open(opfile + ".tmp", "w") as f:
+        f.write("# The operator's configuration of the factory's tools (written by seatenv; MODELO_V12 §11.44)\n")
+        f.write("".join(f"{k}={v}\n" for k, v in sorted(conf.items())))
+    os.replace(opfile + ".tmp", opfile)
+    try:
+        back = K.read_operator(opfile)
+    except Exception as e:  # noqa: BLE001
+        stop(f"tools/operator.env cannot be read back ({e})")
+    for k in list(extra):
+        if K.guarded(k) and k in back:
+            extra[k] = back[k]
+    for k in ("DF_PACKAGE", "DF_TRACK"):
+        if back.get(k):
+            env[k] = back[k]
+    env.update({k: v for k, v in extra.items() if K.guarded(k)})
+    written = True
+elif conf:
+    print(f"WARN no tools folder at {tdir}: the operator's settings ({', '.join(sorted(conf))}) are not written")
+with open(os.path.join(os.path.dirname(tmp), "extra.env.tmp"), "w") as f:  # names for seat.env, read by the shell part
+    f.write("".join(f"{k}\0{v}\0" for k, v in extra.items()))
+allow = [f"Bash({t}:*)" for t in tools] + ["Bash(git:*)", "Bash(docker:*)", "Bash(python3:*)", "Bash(curl:*)",
+         "Bash(ls:*)", "Bash(cat:*)", "Bash(mkdir:*)", "Bash(cp:*)", "Read", "Edit", "Write", "Glob", "Grep"]
+deny = ["WebFetch", "WebSearch", "Bash(env:*)", "Bash(printenv:*)", "Bash(band:*)", "Skill", "AskUserQuestion"]
+# The problem package is read only through the job's tools; DF_DENY_READ adds other folders (colon list),
+# such as earlier runs, so no file tool opens them.
+inside = lambda child, parent: child == parent or child.startswith(parent.rstrip("/") + "/")
+denied = [os.path.realpath(x) for x in os.environ.get("DF_DENY_READ", "").split(":") if x]
+for d in denied:  # a denied folder that holds the run's own folders would deny the seat its own work
+    for own in (os.path.dirname(repo), os.path.dirname(os.path.dirname(tmp)), tdir):
+        if inside(own, d):
+            stop(f"DF_DENY_READ folder {d} holds {own}, which the seat works in: list its other subfolders one by one")
+for d in [pkg] + denied:
+    d = os.path.realpath(d)
+    deny += [f"Read(/{d}/**)", f"Edit(/{d}/**)"]
+# The bypasses of the commit tool and the gates: a raw commit, a skipped hook, a borrowed seat identity or clock,
+# hooks turned off, and writes to the tools, the receipts and the git dir, or to the seat's own settings.
+deny += ["Bash(git commit:*)", "Bash(git -c:*)", "Bash(git config:*)", "Bash(*--no-verify*)", "Bash(*core.hooksPath*)",
+         "Bash(*DF_SEAT*)", "Bash(*unset DF_*)", "Bash(*env -u*)", "Bash(*DF_NOW=*)", "Bash(*DFHOOK_OFF*)", "Bash(*DF_LOCK_HELD*)", "Bash(*DF_LOCK_CLASS*)", "Bash(*DF_LOCK_HOLDER_PID*)", "Bash(*GIT_AUTHOR_*)", "Bash(*GIT_COMMITTER_*)",
+         "Bash(*.git/df*)", "Bash(*.git/hooks*)", "Bash(*DF_PACKAGE*challenges*)",
+         f"Bash(*{pkg}/challenges*)"]  # the package's stages and tests; its measuring tool stays callable
+material = extra.get("DF_MATERIAL_DIR") or os.path.join(os.path.dirname(repo), "material")  # released by dfspec only
+if extra.get("DF_SIMULATOR_USE", "").strip().lower() == "off":
+    # The run's one switch for the seats' use of the package's simulator: dfspec releases no stage material, mkjob
+    # names neither it nor the simulator's command, the simulator's case command answers ERROR, and no seat's shell
+    # or file tool reaches it or a copy of the material released before the switch.
+    extra["DF_SIMULATOR_USE"] = env["DF_SIMULATOR_USE"] = "off"
+    deny += ["Bash(*worldcase*)", f"Read(/{os.path.realpath(material)}/**)"] + [f"Bash(*{os.path.realpath(material)}{sep}*)" for sep in ("/", " ", "'", '"', ";", "|", "&", ")", ">")]
+# The lock witness's key and the operator's file: no seat reads or names them (MODELO_V12 §11.45).
+deny += [f"Read(/{os.path.join(os.path.realpath(tdir), '.dfwitness')})", f"Read(/{os.path.join(os.path.realpath(tdir), 'operator.env')})", "Bash(*dfwitness*)", "Bash(*--witness*)", "Bash(*operator.env*)"]
+for d in (tdir, os.path.join(repo, ".git"), os.path.join(os.path.dirname(path)), material):
+    d = os.path.realpath(d)
+    deny += [f"Edit(/{d}/**)", f"Write(/{d}/**)"]
+# A shell command naming a denied folder: the folder's path followed by a separator, never a longer name that only
+# starts the same way (a denied /a/b must not deny /a/b-run).
+for d in denied:
+    deny += [f"Bash(*{d})"] + [f"Bash(*{d}{sep}*)" for sep in ("/", " ", "'", '"', ";", "|", "&", ")", ">")]
+if keyfile:
+    deny += [f"Read(/{keyfile})", f"Edit(/{keyfile})", f"Bash(cat {keyfile}:*)"]
+# Claude Code hooks (tools/dfhook, the shipped copy; each fails open): every seat's room messages need the header
+# and handles (any jam tool that sends or replies); the builder's reads stop at the other seats' reserved paths,
+# and its tool calls carry a reminder after ten minutes without a commit of its own while it builds.
+hook = os.path.join(tdir, "dfhook")
+H = lambda mode: [{"type": "command", "command": "python3", "args": ["-I", hook, mode], "timeout": 10}]
+hooks = {"PreToolUse": [{"matcher": r"^mcp__(?:.+_)?jam__(?!jam_no_reply$)\w*(?:send|reply)\w*$", "hooks": H("header")}]}
+# Every seat, at its start or relaunch (startup, resume, ...): its open work from git and the receipts (dfwatch --open,
+# MODELO_V12 R-09), the one thing a relaunched seat receives.
+hooks["SessionStart"] = [{"hooks": [{"type": "command", "command": "python3", "args": ["-I", hook, "open"], "timeout": 30}]}]
+if seat == "builder":
+    hooks["PreToolUse"].append({"matcher": "Read|Grep|Glob|Bash", "hooks": H("holdout")})
+    hooks["PostToolUse"] = [{"matcher": "Bash|Edit|Write", "hooks": H("commit")}]
+# Every seat: a shell command that reaches a denied folder through a variable, a relative path, a glob or a link (the
+# permission rules above match the command as written; the hook resolves the paths it can).
+hooks["PreToolUse"].append({"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit", "hooks": H("denied")})   # file tools: the receipts folder
+env["DFHOOK_DENY"] = ":".join(dict.fromkeys([os.path.join(os.path.realpath(pkg), "challenges")] + [os.path.realpath(d) for d in denied]))
+env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"  # memory starts and stays empty: the room and git are the only record
+env["DFHOOK_STATE"] = tmp  # hooks run with TMPDIR=/tmp whatever env says; their state goes to the seat's tmp
+env["DFHOOK_DEBUG"] = os.path.join(tmp, "dfhook-errors.log")  # a fault of a hook (it then let the call pass)
+# Every shell command of the seat runs under tools/memcap: one process over DF_MEM_CAP_GB (6 by default) is killed
+# alone with a line naming it, also logged in the seat's tmp/memcap.log; DF_MEM_CAP_GB=0 turns the cap off.
+env["CLAUDE_CODE_SHELL_PREFIX"] = os.path.join(tdir, "memcap")
+env["DF_MEM_CAP_LOG"] = os.path.join(tmp, "memcap.log")
+if written:   # §11.57 b: seatenv checks itself: the seat's environment against the operator's file, here and not mid-run
+    used, why = K.operator_config("seatenv", dict(env), path=opfile)
+    if used is None:
+        stop(f"the {seat} seat's environment would not pass the tools' guard: {why}")
+tmpf = path + ".tmp"
+with open(tmpf, "w") as f:
+    json.dump({"env": env, "autoMemoryEnabled": False, "permissions": {"allow": allow, "deny": deny}, "hooks": hooks}, f, indent=2)
+    f.write("\n")
+os.replace(tmpf, path)
+PY
+# Every value quoted by the shell itself: a path with a space or a quote must not break (or run) on source.
+{ printf 'export PATH=%q:"$PATH"\n' "$REPO/tools"
+  printf 'export DF_SEAT=%q DF_REPO=%q DF_PACKAGE=%q DF_TRACK=%q TMPDIR=%q\n' "$SEAT" "$REPO" "$PKG" "$TRACK" "$WD/tmp"
+  while IFS= read -r -d '' K && IFS= read -r -d '' V; do printf 'export %s=%q\n' "$K" "$V"; done < "$WD/extra.env.tmp"
+} > "$WD/seat.env"
+echo "STATUS ok"; echo "WORKDIR $WD"; echo "SETTINGS $WD/.claude/settings.json"; echo "ENV source $WD/seat.env"
+while IFS= read -r -d '' K && IFS= read -r -d '' V; do echo "ENV $K=$V"; done < "$WD/extra.env.tmp"
+rm -f "$WD/extra.env.tmp"

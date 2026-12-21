@@ -1,0 +1,13 @@
+# Fallback for the run machine, in root's crontab (`crontab -e` as the run user, or /etc/cron.d/df with a user
+# column added). Works alone on a machine without systemd, and next to the systemd units without harm:
+#  - df-boot.sh takes a lock and does nothing new when everything is already up;
+#  - vigia refuses to start a second watch on the same incident log (exit 1, no log line).
+# cron has a bare environment: everything comes from df.env.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 90 s after boot: give systemd (if any) the first go, then make sure.
+@reboot sleep 90; /usr/local/sbin/df-boot.sh --env /etc/dark-factory/df.env >> /root/df/boot.out 2>&1; nohup /usr/local/sbin/df-vigia.sh --env /etc/dark-factory/df.env >> /root/df/vigia.out 2>&1 &
+
+# Every 5 minutes: a watch that died (or was never started) is started again. Silent when one runs.
+*/5 * * * * nohup /usr/local/sbin/df-vigia.sh --env /etc/dark-factory/df.env >> /root/df/vigia.out 2>&1 &

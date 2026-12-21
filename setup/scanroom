@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""scanroom ROOM_EXPORT [--seats-home DIR] [--band-config DIR] [--no-machine] [--ignore-name NAME]... [--max N]
+Operator gate before the room export is published: does it carry a secret?
+
+The export publishes every command a seat ran and its output. This looks, message by message, for
+  machine-secret   a real secret value of this machine: the value of an environment variable whose
+                   name contains KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL; the content of the
+                   credential files of the seats' configuration (default DF_SEATS_HOME or
+                   ~/.claude-seats); the secrets of the room client's configuration (~/.jam)
+  assignment       text of the form NAME=value or NAME: value where NAME is written in capitals and
+                   looks like a secret's name (--ignore-name NAME skips one that is public)
+  token-shape      a string with the shape of a well-known access token, or a password inside a URL
+A machine value is also looked for as JSON, a URL or base64 would write it, and cut by a line end.
+It NEVER prints or stores a secret value, not even part of one: a finding names only where the
+secret comes from (variable or file name), the message number and the kind.
+ROOM_EXPORT is the exported room (JSON with a `messages` list, or one JSON message per line).
+Run it on the machine where the run happened: the machine's values are read only to compare.
+Exit code 0 when nothing is found, 1 when something is, 2 when the export cannot be read."""
+import argparse, base64, json, os, re, sys, urllib.parse
+
+NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
+ASSIGN_RE = re.compile(r"(?<![A-Za-z_0-9])([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*)"
+                       r"(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?([^\s\"'\\,;)}\]]{8,})")
+# Names that look like a secret's and are public values of common base images.
+PUBLIC_NAMES = {"GPG_KEY"}
+# The same name written in small letters (password=..., "access_token": "...", api-key: ...).
+LOWER_RE = re.compile(r"(?<![A-Za-z_0-9\-])((?:[a-z0-9]+[_\-])*(?:password|passwd|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|credentials?)"
+                      r"(?:[_\-][a-z0-9]+)*)(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?([^\s\"'\\,;)}\]]{8,})")
+# Shapes: never narrower than a public-repository credential scan would be (an export that passes
+# here must not be refused later for a shape this tool did not look for).
+SHAPES = [("sk- key", re.compile(r"\bsk-[A-Za-z0-9._\-]{16,}")), ("github token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z_0-9]{20,})")),
+          ("aws key id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")), ("slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
+          ("private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+          ("bearer token", re.compile(r"(?i)\bbearer\s+(?=[A-Za-z0-9._\-=]*\d)[A-Za-z0-9._\-=]{20,}")),
+          ("credentials in a URL", re.compile(r"""(?<=://)[^/\s:@"'\\]+:(?!\[redacted\]@)[^/\s@"'\\]+(?=@)"""))]
+SAFE_KEY = re.compile(r"[A-Za-z_][A-Za-z_0-9.\-]{0,31}")
+SQUASH = re.compile(r"(?:\\[nrt]|\s)+")
+TOKEN_RE = re.compile(r"[A-Za-z_0-9\-+/=.~:]{16,}")
+PLACEHOLDER = re.compile(r"^(\$|<|\{|\*+$|x+$|\.+$|redacted|none$|null$|true$|false$|example|changeme|your[-_]|dummy|placeholder|os\.environ|process\.env|getenv)", re.I)
+MIN = 8
+
+
+def add(secrets, value, origin):
+    v = value.strip()
+    if len(v) >= MIN and not PLACEHOLDER.match(v) and v not in secrets:
+        if v.startswith("/") and os.path.exists(v):
+            return  # a path is not a secret
+        if v.isdigit() or re.fullmatch(r"[a-z]+", v):
+            return  # a number or one plain word matches everywhere and is not a credential
+        secrets[v] = origin
+
+
+def field(k):
+    """A field name that is safe to print: a short plain name; anything else could itself be a value."""
+    k = str(k)
+    if SAFE_KEY.fullmatch(k) and not any(rx.search(k) for _, rx in SHAPES) and not (len(k) >= 20 and re.search(r"\d", k)):
+        return k
+    return "(name not shown)"
+
+
+def forms(val):
+    """The ways one value can appear in an export: as it is, escaped by JSON, in a URL, in base64."""
+    out = {val, json.dumps(val)[1:-1], json.dumps(json.dumps(val)[1:-1])[1:-1]}
+    try:
+        out |= {urllib.parse.quote(val, safe=""), urllib.parse.quote_plus(val), urllib.parse.quote(val)}
+        out.add(base64.b64encode(val.encode()).decode().rstrip("="))
+        out.add(base64.urlsafe_b64encode(val.encode()).decode().rstrip("="))
+    except Exception:  # noqa: BLE001
+        pass
+    return [f for f in out if len(f) >= MIN]
+
+
+def leaves(o, key=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from leaves(v, str(k))
+    elif isinstance(o, list):
+        for v in o:
+            yield from leaves(v, key)
+    elif isinstance(o, str):
+        yield key, o
+
+
+def from_file(secrets, path, label, only_named_keys):
+    """Add the secret values of one credential file; never raises."""
+    try:
+        if os.path.getsize(path) > 512 * 1024:
+            return 0
+        raw = open(path, "rb").read()
+    except OSError:
+        return 0
+    text = raw.decode("utf-8", errors="ignore")
+    before = len(secrets)
+    try:
+        data = json.loads(text)
+        for k, v in leaves(data):
+            if len(v) >= 16 and (not only_named_keys or NAME_RE.search(k)):
+                add(secrets, v, f"file:{label} field {field(k)}")
+        return len(secrets) - before
+    except ValueError:
+        pass
+    if not only_named_keys:
+        for tok in TOKEN_RE.findall(text):
+            add(secrets, tok, f"file:{label}")
+    return len(secrets) - before
+
+
+def machine_secrets(a):
+    secrets, counts = {}, {"env": 0, "files": 0}
+    for k, v in os.environ.items():
+        if NAME_RE.search(k):
+            n = len(secrets)
+            add(secrets, v, f"env:{k}")
+            # NAME_FILE=/path: the secret is what the file holds.
+            if v.startswith("/") and os.path.isfile(v):
+                from_file(secrets, v, f"named by env:{k}", False)
+            counts["env"] += len(secrets) - n
+        # A password inside a URL (scheme://user:password@host), whatever the variable is called.
+        m = re.search(r"://[^/\s:@]+:([^/\s@]+)@", v)
+        if m:
+            n = len(secrets)
+            add(secrets, m.group(1), f"env:{k} (password in a URL)")
+            add(secrets, urllib.parse.unquote(m.group(1)), f"env:{k} (password in a URL)")
+            counts["env"] += len(secrets) - n
+    cred_name = re.compile(r"(credential|secret|token|\.key$|\.pem$|api[-_]?key)", re.I)
+    sh = a.seats_home
+    for root, dirs, files in os.walk(sh):
+        depth = root[len(sh):].count(os.sep)
+        dirs[:] = [d for d in dirs if d not in ("projects", "file-history", "cache", "shell-snapshots", "plugins", "backups")] if depth < 2 else []
+        for f in files:
+            p = os.path.join(root, f)
+            if cred_name.search(f):
+                counts["files"] += 1 if from_file(secrets, p, os.path.relpath(p, sh), False) else 0
+            elif f.endswith(".json") and depth == 0:
+                counts["files"] += 1 if from_file(secrets, p, os.path.relpath(p, sh), True) else 0
+    bc = a.band_config
+    for root, dirs, files in os.walk(bc):
+        depth = root[len(bc):].count(os.sep)
+        if depth >= 3:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if d not in ("logs", "inbound-spool", "locks")]
+        in_secret_dir = bool(cred_name.search(os.path.relpath(root, bc)))
+        for f in files:
+            p = os.path.join(root, f)
+            if f.endswith((".db", ".db-wal", ".db-shm", ".sock", ".lock", ".pre-upgrade", ".log")):
+                continue
+            if in_secret_dir or cred_name.search(f):
+                counts["files"] += 1 if from_file(secrets, p, "band:" + os.path.relpath(p, bc), False) else 0
+            elif f.endswith(".json"):
+                counts["files"] += 1 if from_file(secrets, p, "band:" + os.path.relpath(p, bc), True) else 0
+    return secrets, counts
+
+
+def load_messages(path):
+    """List of text blobs, one per message, numbered from 1."""
+    raw = open(path, errors="replace").read()
+    try:
+        d = json.loads(raw)
+        msgs = d.get("messages") if isinstance(d, dict) else d
+        if isinstance(msgs, list):
+            return [m if isinstance(m, str) else json.dumps(m, ensure_ascii=False) for m in msgs], "messages"
+    except ValueError:
+        pass
+    lines = [l for l in raw.splitlines()]
+    return lines, "lines"
+
+
+def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("export")
+    ap.add_argument("--seats-home", default=os.environ.get("DF_SEATS_HOME") or os.path.expanduser("~/.claude-seats"))
+    ap.add_argument("--band-config", default=os.environ.get("JAM_CONFIG_DIR") or os.path.expanduser("~/.jam"))
+    ap.add_argument("--no-machine", action="store_true")
+    ap.add_argument("--max", type=int, default=15)
+    ap.add_argument("--ignore-name", action="append", default=[])
+    a = ap.parse_args()
+    try:
+        msgs, unit = load_messages(a.export)
+    except OSError as e:
+        print(f"STATUS error cannot read the export: {e.strerror}")
+        return 2
+    warns = []
+    secrets, counts = {}, {"env": 0, "files": 0}
+    if not a.no_machine:
+        try:
+            secrets, counts = machine_secrets(a)
+        except Exception as e:  # noqa: BLE001  report without the message: it could quote a value
+            warns.append(f"WARN the machine's secrets could not all be read ({type(e).__name__}); patterns still checked")
+    hits, seen = [], set()
+    ignore = PUBLIC_NAMES | set(a.ignore_name)
+    # Each value with its other written forms; the last one has its blanks removed, to compare with
+    # the message without blanks and line ends (a value cut in two by a line break).
+    by_len = [(forms(val), SQUASH.sub("", val), origin) for val, origin in sorted(secrets.items(), key=lambda kv: -len(kv[0]))]
+    for i, text in enumerate(msgs, 1):
+        squashed = SQUASH.sub("", text)
+        for fs, bare, origin in by_len:
+            if any(f in text for f in fs) or (len(bare) >= MIN and bare in squashed):
+                k = (i, "machine-secret", origin)
+                if k not in seen:
+                    seen.add(k)
+                    hits.append(k)
+        for m in list(ASSIGN_RE.finditer(text)) + list(LOWER_RE.finditer(text)):
+            name, val = m.group(1), m.group(2)
+            if name in ignore:
+                continue
+            if PLACEHOLDER.match(val) or val.isdigit() or re.fullmatch(r"[A-Za-z_]+", val) and not re.search(r"[A-Z].*[a-z].*[A-Z]|[a-z].*[A-Z].*[a-z]", val):
+                continue
+            if not re.search(r"[0-9]", val) and len(val) < 20:
+                continue
+            k = (i, "assignment", "name " + name[:60])
+            if k not in seen:
+                seen.add(k)
+                hits.append(k)
+        for label, rx in SHAPES:
+            if rx.search(text):
+                k = (i, "token-shape", label)
+                if k not in seen:
+                    seen.add(k)
+                    hits.append(k)
+    kinds = {}
+    for _, kind, _ in hits:
+        kinds[kind] = kinds.get(kind, 0) + 1
+    if hits:
+        print(f"STATUS fail {len(hits)} finding(s) in {len(set(h[0] for h in hits))} of {len(msgs)} {unit}")
+    else:
+        print(f"STATUS ok nothing found in {len(msgs)} {unit}")
+    print("KINDS " + (", ".join(f"{k} {v}" for k, v in sorted(kinds.items())) or "none"))
+    print(f"COMPARED {len(secrets)} machine value(s): {counts['env']} from the environment, from {counts['files']} file(s)"
+          + (" (machine not read: --no-machine)" if a.no_machine else ""))
+    for i, kind, origin in hits[:a.max]:
+        print(f"HIT {unit[:-1]} {i} | {kind} | {origin}")
+    if len(hits) > a.max:
+        print(f"MORE {len(hits) - a.max} finding(s) not listed; raise --max to see them")
+    for w in warns:
+        print(w)
+    if hits:
+        print("NEXT do not publish this export as it is; redact it, and rotate any machine secret found")
+    return 1 if hits else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001  the type only: an exception text could quote a value
+        print(f"STATUS error scanroom could not finish: {type(e).__name__}")
+        sys.exit(2)

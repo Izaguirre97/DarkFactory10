@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""dfspec N [--repo R] [--copy DEST]   (specification tool)
+   dfspec 2 --lane [--repo R]
+   dfspec N --open-check [--repo R]
+Print the specification of stage N from the package named in DF_PACKAGE (track DF_TRACK), only if
+STATUS.md at HEAD in the product repo records every earlier stage as closed (a committed Closed line; when the
+commit that added it is a seat's, it must be the lead's) and the close gate (dfgate 5 k) passed for every earlier
+stage at the revision its Closed line names: gate 5 leaves a close receipt under the git dir when it passes; a
+fresh clone has none, and running dfgate 5 k again there writes it. And every earlier stage is closed «del todo»
+(MODELO_V12 R-31): no full measure of it still running (the closing measure, the anchor's) and stage-k/ in HEAD the
+revision its Closed line names (the restore finished).
+
+After the text: SIZE words W, and the line "Define box: stage N, M min" ready to copy into STATUS.md
+(M = 5 up to 600 words, 10 up to 2000, 20 above) and, next to it, "First READY target: stage N, M min"
+(M = 15, 45, 60 for the same sizes; informative, counted from the Defined line of the plan), and
+"Stage ends: stage N at <ISO UTC>", with Run ends from STATUS.md and K stages from a "Stages: K" line there or the
+number of stages in the package. With K = 4 it follows the plan of the run (A13, R-26), counted from now, with the
+minimum of each stage held for it (middle of its time to the PASS plus its close: 105, 170, 235, 265 min): stages
+1 and 2 end when what is left is only what is held for the later stages (each closes as soon as it is solid; that
+is their own share); stage 3 is planned its minimum plus 3/7 of what is left beyond the minimums of stages 3 and 4
+(3:4; its lane is cut at its PASS by that share), and may run on to its PASS: its Stage ends leaves stage 4 its hard
+floor of 190 min (fastest PASS 150 + close 40), unless less than 190 + 235 min are left when it opens: then stage 3
+has priority up to its PASS (folder 4 counts only if folder 3 does) and stage 4 opens with what is left, at least
+30 min (WARN; with nothing left, the block goes to the REPORT); stage 4 the rest of the run. Every stage opens; when time is short the open stage
+(its improvement lane first) is cut, never what is held for the later ones, and never below 30 min unless that
+would cut the floor of stage 4 (190 min), which nothing cuts. A PLAN line
+says the minutes and what is held; a WARN says when the time left is below the minimum of the stages left (a
+"Stage weights" line is then not used: WARN). Stage 2's interface lane runs beside it, and its cut lengthens the
+stage at most 60 min past its first PASS: once the PASS is committed, dfspec 2 --lane prints the Stage ends line of
+stage 2 to copy, the first PASS + 60 min, never past Run ends less what stages 3-4 hold (500 min). With another
+K: the stage's share of the time left, now + (Run ends - now) / (K - N + 1), or with a "Stage weights: w1, ..., wK"
+line w_N / (w_N + ... + w_K). Without a Run ends line it says "not computed"; the watch and gate tools then count
+the share by weights or equally from the STAGE commit (they do not know the plan: copy the Stage ends line).
+Source: DF_SPEC_PATTERNS, globs separated by ":" relative to challenges/TRACK, with {n} for the stage
+(default "spec/stage-{n}.*"). Several text files are printed with a separator line; files that are
+not text are listed as BINARY. --copy DEST copies the material of the stage into DEST.
+
+Stage material besides the specification (DF_STAGE_MATERIAL, same form as DF_SPEC_PATTERNS; unset: none), such as a
+simulator the package gives each stage: once the stage opens, it is released like the specification, as read-only
+copies in one flat folder, DF_MATERIAL_DIR (default: the folder "material" next to the repository), the material of
+stages 1..N together (a stage's material may import an earlier one's); a pattern without {n} is released from stage 1.
+With DF_SIMULATOR_USE=off (the run's switch for the seats' use of the package's simulator) nothing is released.
+Never printed, only listed (MATERIAL lines). A test file (test_*, *_test.*, conftest.*) is never released (WARN):
+the supplied checks reach the seats only through the check tool.
+At each call it runs the preflight tool's light check (dfpreflight --light): PREFLIGHT lines, a "WARN env changed"
+for each difference from the first preflight (the lead puts what is missing in the REPORT). DF_SPEC_PREFLIGHT=off
+skips it.
+--open-check (MODELO_V12 §11.57 a, R-39): only whether stage N is open, by the same checks: STATUS ok (exit 0) or
+STATUS fail with the FAILED line of the first check that keeps it closed (exit 1). It prints no specification, releases
+no material, runs no preflight and copies nothing: the world adapter asks it before it plays a stage (a visible argument,
+never an order through the environment)."""
+import glob, os, shutil, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _dflib import out, die, toplevel, closed_stages, warn, run_ends, stage_count, stage_budget, stage_weights, now, iso, unclosed_by_gate, verdicts, close_unfinished
+import _dfkit as _KIT; _KIT.guard("dfspec")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+# ---------------------------------------------------------------- plan of the run (A13, R-26)
+# Minutes held for each stage: its minimum, the middle of its time up to the PASS plus its close measure, from the
+# model's simulation (construccion/09_experimentos/modelo_v12/plan_run.py: PASS 70-110, 110-200, 130-260, 150-300;
+# CLOSE 15, 15, 40, 40; "mínimo medio de las siguientes", its line 33).
+# plan_run.py gives stages 1 and 2 min(time left - held for the later stages, own need [+ 60 min interface]); the tool
+# cannot know the need, so their Stage ends is the first part: the clock that protects the later stages. Their own
+# part is the stage closing as soon as it is solid (no quality lane; the interface lane of stage 2 is 60 min, R-28).
+# Stage 3 (MODELO_V12 §11.38): its planned share is its minimum plus 3/7 of what is left beyond the minimums of stages
+# 3 and 4 (the rest 3:4); its lane is cut at its PASS by that share (dfcycle), but the stage itself may run on to its
+# PASS: its Stage ends is the hard floor of stage 4, A13_FLOOR4 = the fastest PASS of stage 4 (150) + its close (40).
+# The 265 min of stage 4 are a planning reserve, not a floor. Stage 4 ends with the run. Every stage opens; when time
+# is short the open stage is cut (its lane first), never what is held for the later ones; at least A13_FLOOR min
+# (plan_run.py line 40). A pure function of (n, left): it moves to _dflib as it is.
+A13_HELD = {1: (70 + 110) / 2 + 15, 2: (110 + 200) / 2 + 15, 3: (130 + 260) / 2 + 40, 4: (150 + 300) / 2 + 40}
+A13_SPLIT = (3, 4)
+A13_FLOOR = 30
+A13_FLOOR4 = int(_KIT.operator_num("DF_A13_FLOOR4"))   # R-61: 150 + 40 by default; the operator may raise it
+A13_HELD[4] = max(A13_HELD[4], A13_FLOOR4)              # R-61: what stages 1-2 hold for stage 4 is never under its floor
+
+
+def plan_stage_minutes(n, left):
+    """Minutes of stage n (1..4) by the plan of the run, with `left` minutes to Run ends when it opens.
+    {"minutes" (to its Stage ends), "planned" (its planned share; for stage 3, where the 3:4 cut of its lane is
+    counted), "priority" (stage 3 without the time for its minimum and stage 4's floor: it goes first, §11.42), "left",
+    "reserve" (held for the later stages), "need" (minimum of stages n..4), "short"}."""
+    reserve = sum(A13_HELD[k] for k in range(n + 1, 5))
+    if n == 3:
+        spare = left - reserve - A13_HELD[3]
+        planned = min(A13_HELD[3] + max(0.0, spare) * A13_SPLIT[0] / sum(A13_SPLIT), left - reserve)
+        m = left - A13_FLOOR4            # it may run to its PASS while stage 4 keeps its hard floor
+        if left < A13_FLOOR4 + A13_HELD[3]:   # §11.42: folder 4 counts only if folder 3 does: stage 3 has priority
+            m = max(left - A13_FLOOR, min(left, A13_FLOOR))   # stage 4 opens with what is left: 30 min when there is room; with < 60 min left stage 3 takes its 30 first (§11.42)
+    else:  # 1, 2: up to what is not held for the later stages; 4: the rest of the run
+        m = planned = left - reserve
+    m = min(left, max(m, A13_FLOOR))
+    if n < 3 or (n == 3 and left >= A13_FLOOR4 + A13_HELD[3]):   # the hard floor of stage 4 holds against the
+        m = max(0.0, min(m, left - A13_FLOOR4))                     # earlier stages, the 30 min too (not a stage 3
+    priority = n == 3 and left < A13_FLOOR4 + A13_HELD[3]           # without the time for its minimum, §11.42)
+    planned = min(m, max(planned, A13_FLOOR))
+    need = A13_HELD[n] + reserve
+    return {"minutes": m, "planned": planned, "priority": priority, "left": left, "reserve": reserve, "need": need,
+            "short": left < need}
+
+
+A13_UI_LANE = 60   # R-26: the cut of stage 2's interface lane lengthens the stage at most 60 min past its first PASS
+
+
+def interface_lane_end(first_pass, ends):
+    """Epoch where stage 2 ends at the latest once it has its first PASS: the first PASS plus A13_UI_LANE min, never
+    past what is held for stages 3 and 4 (Run ends less their minimums), never before the first PASS (no lane)."""
+    hold = ends - (A13_HELD[3] + A13_HELD[4]) * 60 if ends else None
+    cut = first_pass + A13_UI_LANE * 60
+    return max(first_pass, min(cut, hold)) if hold is not None else cut
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__); sys.exit(0)
+    if not args or not args[0].isdigit():
+        die("usage: dfspec N [--repo R] [--copy DEST] | dfspec 2 --lane [--repo R] | dfspec N --open-check [--repo R]")
+    if "--open-check" in args and ("--lane" in args or "--copy" in args):
+        die("--open-check says only whether the stage is open: no --lane, no --copy")
+    n = int(args[0]); repo = toplevel(args[args.index("--repo") + 1] if "--repo" in args else ".")
+    dest = args[args.index("--copy") + 1] if "--copy" in args and args.index("--copy") + 1 < len(args) else None
+    if "--copy" in args and not dest:
+        die("--copy needs a destination folder")
+    pkg, track = os.environ.get("DF_PACKAGE", ""), os.environ.get("DF_TRACK", "")
+    if not pkg or not track:
+        die("DF_PACKAGE and DF_TRACK must name the package folder and the track (the job sets them)")
+    closed = closed_stages(repo, "HEAD")  # a Closed line counts once committed, not while it sits in the working tree
+    missing = [k for k in range(1, n) if k not in closed]
+    if missing:
+        k = missing[0]
+        if k in closed_stages(repo, "WORKTREE"):
+            die(f"the Closed line of stage {k} is in STATUS.md but not committed; the lead commits it, then stage {n} opens")
+        die(f"stage {k} is not recorded as closed in STATUS.md; stage {n} stays unopened")
+
+
+    def closer(k, h):
+        """Author e-mail of the commit that added 'Closed: stage k at rev h' to STATUS.md at HEAD, or None (never raises)."""
+        try:
+            p = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%ae", "-S", f"Closed: stage {k} at rev {h}", "HEAD", "--", "STATUS.md"],
+                               capture_output=True, text=True, timeout=30)
+            return (p.stdout.strip() or None) if p.returncode == 0 else None
+        except Exception:  # noqa: BLE001
+            return None
+
+
+    for k in range(1, n):  # seat commits carry <seat>@factory.local: a Closed line only the lead may have committed
+        who = closer(k, closed[k])
+        if who and who.endswith("@factory.local") and who != "lead@factory.local":
+            die(f"the Closed line of stage {k} was committed by {who.split('@')[0]}, not the lead; stage {n} stays unopened")
+    unpassed, notes = unclosed_by_gate(repo, n, closed)  # the Closed line is committed first, then gate 5 must pass on it
+    for w in notes:
+        warn(w)
+    if unpassed:
+        k, h = unpassed[0]
+        die(f"the close gate has not passed for stage {k} at rev {h[:12]}; stage {n} stays unopened",
+            next=f"the lead runs dfgate 5 {k}: when it passes it leaves the close receipt (receipts live under the git dir, so a fresh clone needs it run again); when it fails, remove the Closed line, commit and do what it names")
+    for k in range(1, n):   # stage k closed «del todo»: its closing measure ended and its closed revision restored (R-31)
+        uf = close_unfinished(repo, k, closed.get(k))
+        if uf:
+            die(f"{uf[0]}; stage {n} stays unopened", next=f"wait for it (dfstage measure {k} shows the closing measure), then run dfspec {n} again")
+    if "--open-check" in args:   # §11.57 a: whether the stage is open, nothing else (no text, no material, no preflight)
+        out("ok", open=f"stage {n} is open")
+        return
+    if "--lane" in args:   # R-26: stage 2's end once its first PASS is in (the interface lane runs beside it)
+        if n != 2:
+            die("--lane is for stage 2, the stage with the interface lane (A13)")
+        ends = run_ends(repo, "WORKTREE") or run_ends(repo, "HEAD")
+        passes = [v["at"] for v in verdicts(repo, 2) if v["result"] == "PASS"]
+        if not passes:
+            out("ok", lane="stage 2 has no PASS yet: the interface lane can lengthen it at most "
+                f"{A13_UI_LANE} min past its first PASS; run this again once the PASS is in")
+            return
+        first = min(passes); end = interface_lane_end(first, ends)
+        held = "" if not ends else f"; Run ends {iso(ends)} less {A13_HELD[3] + A13_HELD[4]:.0f} min held for stages 3-4"
+        out("ok", lane=f"first PASS of stage 2 at {iso(first)}; the interface lane is cut and the stage ends at most "
+            f"{A13_UI_LANE} min after it{held}", record="copy the next line into STATUS.md, in place of the stage 2 one")
+        if end <= first:
+            warn("no time is left for the interface lane: what stages 3-4 hold is not given to it; close stage 2 on its PASS")
+        print(f"Stage ends: stage 2 at {iso(end)}")
+        return
+    base = os.path.join(pkg, "challenges", track)
+    patterns = [p for p in os.environ.get("DF_SPEC_PATTERNS", "").split(":") if p.strip()] or ["spec/stage-{n}.*"]
+    files = []
+    for pat in patterns:
+        for f in sorted(glob.glob(os.path.join(base, pat.strip().replace("{n}", str(n))))):
+            if os.path.isfile(f) and f not in files:
+                files.append(f)
+    if not files:
+        die(f"no specification for stage {n} in the package")
+    texts, binaries = [], []
+    for f in files:
+        try:
+            raw = open(f, "rb").read()
+            if b"\0" in raw[:8192]:
+                raise UnicodeDecodeError("utf-8", b"", 0, 1, "binary")
+            texts.append((f, raw.decode("utf-8")))
+        except (UnicodeDecodeError, OSError):
+            binaries.append(f)
+    words = 0
+    for f, text in texts:
+        if len(texts) > 1:
+            print(f"===== {os.path.relpath(f, base)} =====")
+        print(text)
+        words += len(text.split())
+    copied = []
+    if dest:
+        try:
+            os.makedirs(dest, exist_ok=True)
+            for f in files:
+                shutil.copy(f, os.path.join(dest, os.path.basename(f)))
+                copied.append(os.path.join(dest, os.path.basename(f)))
+        except OSError as e:
+            warn(f"copy to {dest} failed: {e}")
+    material, held = [], []
+    mpats = [p.strip() for p in os.environ.get("DF_STAGE_MATERIAL", "").split(":") if p.strip()]
+    sim_off = os.environ.get("DF_SIMULATOR_USE", "").strip().lower() == "off"
+    if sim_off and mpats:   # the run's one switch: the seats do not use the package's stage material
+        warn("stage material is not released in this run (DF_SIMULATOR_USE=off): work from the specification and the check tool")
+        mpats = []
+    if mpats:
+        mdir = os.environ.get("DF_MATERIAL_DIR") or os.path.join(os.path.dirname(repo), "material")
+        isatest = lambda b: b.startswith("test_") or b.startswith("conftest.") or os.path.splitext(b)[0].endswith("_test")
+        for k in range(1, n + 1):
+            for pat in mpats:
+                if "{n}" not in pat and k > 1:
+                    continue
+                for f in sorted(glob.glob(os.path.join(base, pat.replace("{n}", str(k))))):
+                    b = os.path.basename(f)
+                    if not os.path.isfile(f) or f in files:
+                        continue
+                    if isatest(b):
+                        held.append(os.path.relpath(f, base)); continue
+                    t = os.path.join(mdir, b)
+                    try:
+                        os.makedirs(mdir, exist_ok=True)
+                        tmp = t + ".dfspec-tmp"
+                        shutil.copyfile(f, tmp); os.chmod(tmp, 0o444); os.replace(tmp, t)
+                        if t not in material:
+                            material.append(t)
+                    except OSError as e:
+                        warn(f"material {b} not released to {mdir}: {e}")
+        for h in held:
+            warn(f"{h} is a test file: not released as stage material (the check tool runs the supplied checks)")
+    pre = []
+    if os.environ.get("DF_SPEC_PREFLIGHT", "on").strip().lower() != "off":
+        try:  # the light preflight at each STAGE: what changed since the first one (a WARN, never a stop)
+            pf = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), "dfpreflight"), "--light", repo],
+                                capture_output=True, text=True, timeout=120, env=dict(os.environ, DF_PREFLIGHT_STAGE=str(n)))
+            pre = [l for l in pf.stdout.splitlines() if l.startswith(("WARN", "STATUS", "FAILED"))]
+            pre = [l.replace("STATUS ", "", 1) if l.startswith("STATUS") else l for l in pre]
+        except Exception as e:  # noqa: BLE001
+            pre = [f"WARN light preflight not run ({type(e).__name__})"]
+    minutes = 5 if words <= 600 else 10 if words <= 2000 else 20
+    size = lambda f: os.path.getsize(f) if os.path.exists(f) else 0
+    out("ok", spec=[f for f, _ in texts], binary=[f"{f} ({size(f)} bytes; --copy DEST to get it)" for f in binaries],
+        copied=copied, material=material, size=f"words {words}", preflight=pre or None,
+        record="copy the next three lines into STATUS.md")
+    print(f"Define box: stage {n}, {minutes} min")
+    print(f"First READY target: stage {n}, {15 if words <= 600 else 45 if words <= 2000 else 60} min")
+    # Stage time budget (R-26): with four stages, the plan of the run (A13, plan_stage_minutes); otherwise the time
+    # left to Run ends shared among this stage and the ones after it, equally or by the "Stage weights:" line.
+    ends = run_ends(repo, "WORKTREE") or run_ends(repo, "HEAD")
+    stages = stage_count(repo, "WORKTREE")
+    weights = stage_weights(repo, "WORKTREE") or stage_weights(repo, "HEAD")
+    t = now()
+    plan = None
+    if ends and ends > t and stages == len(A13_HELD) and 1 <= n <= stages:
+        plan = plan_stage_minutes(n, (ends - t) / 60)
+        until = min(ends, t + plan["minutes"] * 60)
+        if weights:
+            warn("the Stage weights line is not used: with four stages the stage ends follow the plan of the run (A13)")
+        if plan["priority"]:
+            warn(f"stage 3 has priority up to its PASS (folder 4 counts only if folder 3 does): stage 4 opens with what "
+                 f"is left, {plan['left'] - plan['minutes']:.0f} min" if plan["minutes"] < plan["left"] else
+                 "stage 3 takes the rest of the run (folder 4 counts only if folder 3 does); the lead records the block "
+                 "of stage 4 in the REPORT")
+            warn(f"{plan['left']:.0f} min left, under the floor of stage 4 ({A13_FLOOR4} min) plus the minimum of stage 3 "
+                 f"({A13_HELD[3]:.0f} min)")
+        if n == stages and plan["left"] < A13_FLOOR4:
+            warn(f"stage {n} opens with {plan['left']:.0f} min, under its floor of {A13_FLOOR4} min (stage 3 had priority)")
+        if n < stages and plan["minutes"] <= 0:
+            warn(f"no time is left for stage {n} beyond the hard floor of stage 4 ({A13_FLOOR4} min): it opens and ends now")
+        if plan["short"]:
+            warn(f"the time left ({plan['left']:.0f} min) does not cover the minimum of stages {n}..{stages} "
+                 f"({plan['need']:.0f} min): the stage opens all the same; its improvement lane is what is cut")
+    else:
+        until = stage_budget(t, ends, stages, n, weights) if ends and ends > t else None
+    if until:
+        print(f"Stage ends: stage {n} at {iso(until)}")
+    elif ends and ends <= t:
+        if stages == len(A13_HELD) and n == stages:
+            warn(f"no time is left for stage {n}: the lead records the block in the REPORT")
+        print(f"Stage ends: stage {n} now (Run ends {iso(ends)} has passed)")
+    else:
+        print(f"Stage ends: stage {n}, not computed ("
+              + ("no Run ends line in STATUS.md yet; the watch tool counts it from the STAGE commit once the line is there"
+                 if not ends else f"stage count unknown or below {n}") + ")")
+    if plan and n == 2 and until:
+        print(f"Interface lane: stage 2 ends at most {A13_UI_LANE} min after its first PASS (dfspec 2 --lane gives the time)")
+    if plan and until and n == 3:
+        print(f"PLAN stage 3: {plan['planned']:.0f} of the {plan['left']:.0f} min left planned, its lane cut at its PASS "
+              f"by 3:4; the stage may run to its PASS until Stage ends, {A13_FLOOR4} min before the run ends (floor of stage 4) (A13)")
+    elif plan and until:
+        print(f"PLAN stage {n}: {plan['minutes']:.0f} of the {plan['left']:.0f} min left; held for stages {n + 1}..{stages}: "
+              f"{plan['reserve']:.0f} min (A13)" if n < stages else f"PLAN stage {n}: the last stage ends with the run (A13)")
+
+
+if __name__ == "__main__":
+    main()

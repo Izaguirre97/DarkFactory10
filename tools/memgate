@@ -1,0 +1,20 @@
+#!/bin/bash
+# memgate [CONFIG_DIR] [FOLDER ...]   Fails if the seats carry standing instructions the mandates do not show
+# (rule: memory starts and stays empty; a global CLAUDE.md or a skill counts as part of a mandate).
+# Looks in CONFIG_DIR for memory files, CLAUDE.md, rules, skills, agents, commands and output styles; in each FOLDER
+# (seat working folders, the product repository) for CLAUDE.md, CLAUDE.local.md and .claude/{CLAUDE.md,rules,skills,
+# agents,commands}; in every folder above each FOLDER for the CLAUDE.md files Claude Code also loads from there; and in
+# the machine-wide /etc/claude-code (DF_MANAGED_DIR) for a managed CLAUDE.md. Installed plugins are a WARN line.
+D=${1:-${CLAUDE_CONFIG_DIR:-/root/.claude-seats}}; [ $# -gt 0 ] && shift
+M=${DF_MANAGED_DIR:-/etc/claude-code}
+up(){ local d; d=$(readlink -f "$1" 2>/dev/null) || return; d=$(dirname "$d")
+  while :; do ls -d "$d"/CLAUDE.md "$d"/CLAUDE.local.md "$d"/.claude/CLAUDE.md "$d"/.claude/rules 2>/dev/null
+    [ "$d" = / ] && break; d=$(dirname "$d"); done; }
+F=$(find "$D" -path '*/memory/*' -type f 2>/dev/null
+    ls -d "$D"/CLAUDE.md "$D"/rules "$D"/skills "$D"/agents "$D"/commands "$D"/output-styles "$M"/CLAUDE.md 2>/dev/null
+    for W in "$@"; do ls -d "$W"/CLAUDE.md "$W"/CLAUDE.local.md "$W"/.claude/CLAUDE.md "$W"/.claude/rules "$W"/.claude/skills \
+      "$W"/.claude/agents "$W"/.claude/commands 2>/dev/null; up "$W"; done | sort -u)
+P=$(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1])).get("plugins", {})))' "$D/plugins/installed_plugins.json" 2>/dev/null)
+[ -n "$P" ] && echo "WARN installed plugins in $D (their skills and instructions count as mandate): $P"
+if [ -n "$F" ]; then echo "STATUS fail memory, global instructions or skills present:"; echo "$F"; exit 1; fi
+echo "STATUS ok no memory, global instructions or skills in $D${*:+ and $*}"

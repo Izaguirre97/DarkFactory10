@@ -1,0 +1,74 @@
+#!/bin/bash
+# new-run DEST [--remote URL]   Create the product repository of one run, in the layout a delivery expects:
+# README.md, FACTORY.md, mandates/ (the four seat files), tools/, STATUS.md, verification/, audit/, plan/,
+# and setup/ (the scripts that mounted this run, so the factory travels with its product), and mandates_src/
+# (the shared Band rules block and its sync, so the mandates can be changed the same way in the product).
+# The setup commit is made before the hooks exist; from then on every commit goes through dfcommit.
+set -e
+case "$1" in -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+DEST=${1:?usage: new-run DEST [--remote URL]}; REMOTE=""
+[ "$2" = "--remote" ] && REMOTE=${3:?--remote needs a URL}
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+SRC=$(cd "$HERE/.." && pwd)
+[ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ] && { echo "STATUS fail $DEST exists and is not empty"; exit 1; }
+for f in lead builder verifier auditor; do
+  [ -f "$SRC/mandates/$f.md" ] || { echo "STATUS fail missing mandate $SRC/mandates/$f.md"; exit 1; }
+done
+grep -qE '@OWNER/[a-z0-9]+-' "$SRC"/mandates/*.md && { echo "STATUS fail the mandates still name the placeholder @OWNER/df-SEAT"
+  echo "NEXT $SRC/mandates_src/sync --owner YOUR_ROOM_HANDLE, then new-run again"; exit 1; }
+mkdir -p "$DEST" && cd "$DEST"
+DEST=$(pwd)
+git init -q -b main
+mkdir -p mandates tools verification audit plan setup
+cp "$SRC"/mandates/{lead,builder,verifier,auditor}.md mandates/
+find "$SRC/tools" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p {} tools/ \;
+# Quality-case adapters the job may name (the job cites them from the run repo, outside the package).
+[ -d "$SRC/job/adapters" ] && { mkdir -p tools/adapters; find "$SRC/job/adapters" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p {} tools/adapters/ \; ; }
+touch verification/.keep audit/.keep plan/.keep
+# The source of the mandates' shared block travels too: mandates_src/sync rewrites ../mandates from it.
+if [ -d "$SRC/mandates_src" ]; then
+  mkdir -p mandates_src
+  find "$SRC/mandates_src" -maxdepth 1 -type f ! -name '*.pyc' -exec cp -p {} mandates_src/ \;
+  mandates_src/sync --check >/dev/null || { echo "STATUS fail mandates/ is out of sync with mandates_src/_shared.md: run mandates_src/sync in $SRC first"; exit 1; }
+fi
+# Setup scripts: the job writer lives in job/ in the factory and next to the others in a run repository.
+COPIED=0
+for f in new-run seatenv bandup vigia drill seatcheck scanroom cleancheck STANDUP.md CHECKLIST.md RESILIENCE.md FACTORY_TEMPLATE.md PRESENTATION_TEMPLATE.md VIDEO_SCRIPT.md; do
+  [ -f "$HERE/$f" ] && { cp -p "$HERE/$f" setup/; COPIED=$((COPIED+1)); }
+done
+# Start-at-boot units and scripts (RESILIENCE.md section 1).
+[ -d "$HERE/boot" ] && cp -Rp "$HERE/boot" setup/
+for f in mkjob params.example.json; do
+  for d in "$SRC/job" "$HERE"; do
+    [ -f "$d/$f" ] && { cp -p "$d/$f" setup/; COPIED=$((COPIED+1)); break; }
+  done
+done
+cat > README.md <<'R'
+# Product of one factory run
+
+Team: TEAM (fill in before delivery). Track: TRACK. Stage reached: N (fill in from the REPORT).
+
+Built by a band of four seats (lead, builder, verifier, auditor) from one human message per run.
+How to read this repository:
+- FACTORY.md: how the factory works, its design choices and their cost, and what this run measured.
+- mandates/: what each seat was told (mandates_src/: their shared block and its sync); tools/: what the seats ran; setup/: what the operator ran (STANDUP.md, CHECKLIST.md).
+- room.json: the room, downloaded whole from Band; usage.json: tokens per model; incidents.log: the operator's actions.
+- stage-N/: one complete service per stage, each with its Dockerfile and RUN.md; verification/ and audit/: the seats' evidence.
+R
+cat > FACTORY.md <<'R'
+# FACTORY
+
+Written after the run from the REPORT, the room export, the operator's incident log and git.
+R
+printf '# STATUS\n\n## Readings\n' > STATUS.md
+cat > .gitignore <<'R'
+__pycache__/
+*.pyc
+.venv/
+R
+git -c user.name=setup -c user.email=setup@factory.local add -A
+git -c user.name=setup -c user.email=setup@factory.local commit -qm "NOTE stage 0 setup"
+"$DEST/tools/install-hooks" "$DEST" >/dev/null
+# main tracks origin/main from the start: a seat pushes with a plain git push (its git config is denied).
+[ -n "$REMOTE" ] && { git remote add origin "$REMOTE"; git config branch.main.remote origin; git config branch.main.merge refs/heads/main; }
+echo "STATUS ok"; echo "REPO $DEST"; echo "REV $(git rev-parse HEAD)"; echo "SETUP_FILES $COPIED"

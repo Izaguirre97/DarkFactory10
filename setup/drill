@@ -1,0 +1,91 @@
+#!/bin/bash
+# drill [--yes] [--skip-docker] [--room ROOM] [--out DIR] [--wait S]
+# Restart drill for the run machine (CHECKLIST step 10, RESILIENCE.md section 5). Power-cut model without a reboot:
+# SIGKILL to the room daemon (jamd) and, unless --skip-docker, to dockerd; then setup/bandup until STATUS ok, and the
+# time it took. It never writes to the room or to a repository, and it never restarts a seat: with --room it only
+# runs `bandup ROOM --dry-run` afterwards to show what the watch would do.
+#
+# Run it before the run, never during one. It refuses while a seat looks busy (a seat process that used CPU in the
+# last 5 s) and while containers are running after --wait seconds (default 600): stopping Docker would kill them.
+# Without --yes it only prints what it would kill. One heavy job at a time: run it under `tools/dflock --`.
+# Needs DF_OWNER (as bandup). Output: one line per step on stdout and in DIR/drill.log (default ~/df/drill),
+# plus the outputs of band and bandup in DIR; the result goes to the incident log as `restart drill`.
+# Last line: STATUS ok recovered in S s | STATUS fail REASON. Exit 0 / 1; 2 for a usage error.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+YES=0; SKIP=(); ROOM=""; OUT=${HOME:-/root}/df/drill; WAIT=600
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes) YES=1;;
+    --skip-docker) SKIP=(--skip-docker);;
+    --room) ROOM=${2:-}; shift;;
+    --out) OUT=${2:-}; shift;;
+    --wait) WAIT=${2:-}; shift;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    *) echo "STATUS fail unknown argument $1 (see --help)"; exit 2;;
+  esac
+  shift
+done
+case "$WAIT" in ''|*[!0-9]*) echo "STATUS fail --wait needs seconds"; exit 2;; esac
+[ -n "${DF_OWNER:-}" ] || { echo "STATUS fail no owner: set DF_OWNER to your Band owner handle"; exit 2; }
+BANDUP=${DF_BANDUP:-$HERE/bandup}
+BAND=${DF_BAND_CMD:-band}
+KILL=${DF_KILL_CMD:-pkill}   # tests set DF_BANDUP, DF_BAND_CMD, DF_KILL_CMD and DF_SEAT_PATTERN
+SEATPAT=${DF_SEAT_PATTERN:-claude --print .*--name }
+LOG=${DF_INCIDENT_LOG:-${HOME:-/root}/df/incidents.log}
+mkdir -p "$OUT" "$(dirname "$LOG")"
+ts() { date -u +%FT%TZ; }
+now() { date +%s.%N; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN{printf "%.1f", b-a}'; }
+say() { echo "$(ts) $*" | tee -a "$OUT/drill.log"; }
+fail() { say "STATUS fail $*"; echo "$(ts) | restart drill | drill | fail: $*" >> "$LOG"; echo "STATUS fail $*"; exit 1; }
+seatprocs() { pgrep -f "$SEATPAT" 2>/dev/null; }
+
+say "drill start (lock held: ${DF_LOCK_HELD:-no}, docker ${SKIP[*]:-killed too})"
+# 1. No seat in a turn.
+for p in $(seatprocs); do
+  a=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null || echo 0); sleep 5
+  b=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null || echo "$a")
+  say "seat process $p: $((b-a)) cpu ticks in 5 s"
+  [ $((b-a)) -gt 50 ] && fail "seat process $p looks busy (a turn?): run the drill when no seat is working"
+done
+# 2. No running container (only when docker is killed).
+if [ ${#SKIP[@]} = 0 ]; then
+  for i in $(seq 0 10 "$WAIT"); do
+    [ "$(docker ps -q 2>/dev/null | wc -l)" = 0 ] && break
+    [ "$i" = 0 ] && say "running containers: $(docker ps --format '{{.Names}}' | tr '\n' ' ')- waiting up to $WAIT s"
+    [ "$i" -ge "$WAIT" ] && fail "containers still running after $WAIT s; stop them or use --skip-docker"
+    sleep 10
+  done
+fi
+"$BAND" list > "$OUT/list_before.txt" 2>&1
+say "before: jamd=$(pgrep -x jamd | tr '\n' ' ')dockerd=$(pgrep -x dockerd | tr '\n' ' ')seats listed=$(grep -c 'df-\(lead\|builder\|verifier\|auditor\)' "$OUT/list_before.txt")"
+if [ $YES = 0 ]; then
+  say "WOULD kill -9 jamd$([ ${#SKIP[@]} = 0 ] && echo ' dockerd'), then $BANDUP ${SKIP[*]} until STATUS ok (give --yes)"
+  echo "STATUS ok dry run, nothing killed"; exit 0
+fi
+
+# 3. Power cut.
+T0=$(now); say "KILL -9 jamd$([ ${#SKIP[@]} = 0 ] && echo ' dockerd')"
+"$KILL" -9 -x jamd; [ ${#SKIP[@]} = 0 ] && "$KILL" -9 -x dockerd
+[ "$KILL" = pkill ] && for i in $(seq 1 50); do pgrep -x jamd >/dev/null || { [ ${#SKIP[@]} = 0 ] && pgrep -x dockerd >/dev/null; } || break; sleep 0.1; done
+say "after kill: jamd=$(pgrep -x jamd | tr '\n' ' ')dockerd=$(pgrep -x dockerd | tr '\n' ' ')seat processes=$(seatprocs | tr '\n' ' ')"
+
+# 4. Recovery, the way df-boot.sh does it.
+k=0; rc=1
+while [ $rc != 0 ] && [ $k -lt 20 ]; do
+  k=$((k+1)); "$BANDUP" "${SKIP[@]}" > "$OUT/bandup_$k.txt" 2>&1; rc=$?
+  say "bandup run $k rc=$rc: $(head -1 "$OUT/bandup_$k.txt")"
+  [ $rc != 0 ] && sleep 3
+done
+S=$(since "$T0")
+[ $rc = 0 ] || fail "bandup never said STATUS ok in $k runs ($S s); see $OUT"
+"$BAND" list > "$OUT/list_after.txt" 2>&1
+say "after: jamd=$(pgrep -x jamd | tr '\n' ' ')seats listed=$(grep -c 'df-\(lead\|builder\|verifier\|auditor\)' "$OUT/list_after.txt") connected=$(grep -c 'Connected' "$OUT/list_after.txt")"
+if [ -n "$ROOM" ]; then
+  "$BANDUP" "$ROOM" --dry-run "${SKIP[@]}" > "$OUT/room_dryrun.txt" 2>&1
+  say "bandup ROOM --dry-run rc=$? (what the watch would do; see $OUT/room_dryrun.txt)"
+fi
+echo "$(ts) | restart drill | drill --yes ${SKIP[*]} | recovered in $S s, $k bandup run(s)" >> "$LOG"
+say "STATUS ok recovered in $S s, $k bandup run(s)"
+echo "STATUS ok recovered in $S s"

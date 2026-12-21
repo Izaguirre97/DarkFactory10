@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""dfimprove measure N --patch audit/stage-N/patches/D<k>NAME.patch [--readings K] [--repo R]
+dfimprove gate N [--rev READY] [--repo R]          dfimprove status N [--repo R]
+The improvement tool: the gate of the quality lane (MODELO_V12 A2, A4, R-05, R-13, R-19). Whether an improvement wins
+is the tool's decision, never a seat's.
+
+The lane runs in stages 3 and 4 only. The auditor writes each improvement as a patch in its own path
+(audit/stage-N/patches/, name starting with the item of its diagnosis: D3.patch, D3-b.patch), committed with the commit
+tool as the auditor; it never changes stage-N/. The builder applies it (git apply PATCH), commits it with the line
+"Improvement: PATH" in the message, runs the readiness tool and sends the READY: the improvement line of the READY
+prose (D-n, patch, gain receipt) comes from the readiness receipt, which refuses what the lane does not admit.
+
+  measure  plays the stage's generated worlds on seeds reserved for this tool (DF_WORLD_SEED_BASE + 100 x N + 51 ..,
+           DF_IMPROVE_SEEDS per profile, 8), never on seeds of the auditor's own cases (any file of the
+           auditor's folder audit/ or of its cycle tool's places that names one of them, in any form or format,
+           makes the measure refuse), in the default
+           mode, each world one class-3 take of the machine lock (DF_LOCK_TAKE_MAX_STAGE_N). Each reading is the
+           mean score of its worlds (the share of the gap from the base mode to the bound, 0..100, as the quality
+           tool computes it; the base mode is played once), and its score per seed. The paired rule (MODELO_V12
+           §11.57 h): the side without the patch is read twice first; when the two readings give the same score on
+           every seed (within DF_PAIRED_TOL, 0), the side with the patch is read once on the same seeds and the
+           decision is the paired difference seed by seed: a win when its mean goes up and no more than
+           DF_PAIRED_WORSE_MAX (1) of the DF_PAIRED_SEEDS (6) seeds is worse. When the two differ, K readings per side
+           (K >= 4, default 4), alternated; the gain is the mean of the K paired differences of the readings' means
+           and it wins when it is above max(0.5, 2.8 x its standard error). A world not measured makes the whole measure
+           "not measured" (no decision, the attempt does not count); an invalid world on the side with the patch
+           is no gain.
+           Before the first PASS of the stage: against the candidate, the stage folder as committed in HEAD; the
+           gain counts only for that candidate (a READY whose product without the patch is another is refused).
+           After it: against the anchor, the product of the first PASS, with the patch applied to HEAD (the chain of
+           accepted improvements), never against the last improvement.
+           Refused: a stage outside the lane, a closed lane, a change the lane already withdrew (under any name), a patch not committed by the auditor or touching
+           anything outside stage-N/ (or its tests), a third patch of the same D-n (two attempts per D-n), a patch
+           already measured against the same product, and, before the PASS, once an improvement caused a BLOCK.
+           Receipt <git dir>/df/gain/ID.json (readings, gain, standard error, threshold, result win | no gain |
+           not measured), with a heartbeat while it runs.
+  gate     the lane's decision on the READY (default the latest of stage N) and why. Before the PASS: one
+           improvement per READY; a BLOCK of that READY one of whose findings names a file of the patch withdraws it
+           (it leaves the next READY and spends its round; after one such BLOCK no other improvement enters until
+           the PASS). After the PASS: ready passes on the product and a gain receipt of that very product wins over
+           the anchor; the verifier may object for DF_OBJECTION_MIN (15) minutes after the READY with a VERDICT BLOCK
+           of that READY with its finding (a reproducible failure): the objection withdraws the improvement and spends
+           no round (the cap of 4 counts only before the first PASS). Without objection it is accepted and the close
+           may stand on it (gate 5). Two withdrawals in a row close the lane. Withdrawals and acceptances are
+           receipts <git dir>/df/improve/KEY.json with state withdrawn | accepted. The lane's history (withdrawals,
+           attempts, BLOCKs by an improvement, withdrawals in a row) is read from those receipts and the gain
+           receipts, never from the patches left in HEAD: deleting a patch erases nothing.
+  status   the lane of stage N: active or closed and why (no lane in this stage, the cycle tool closed it for
+           stagnation, two withdrawals in a row, the closing reserve of DF_CLOSE_RESERVE_MIN, 40, minutes before
+           Stage ends), the anchor, the attempts per D-n and the decisions. Writes <git dir>/df/lane/stage-N.json
+           (active | closed): a report tells zero withdrawals from a lane that was never active.
+First line STATUS ok|fail|error. Exit 0 ok, 1 fail (refused, no gain, withdrawn), 2 usage, 3 not evaluated."""
+import argparse, importlib.machinery, importlib.util, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import short
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, alias):
+    ld = importlib.machinery.SourceFileLoader(alias, os.path.join(HERE, name))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(alias, ld)); ld.exec_module(m)
+    return m
+
+
+RD = _load("ready", "_ready")
+Q = _load("dfquality", "_quality")
+HELD = []
+
+
+class Decided(Exception):
+    """A reading decided the measure before its end (a world not measured, or invalid)."""
+
+
+def say(line):
+    HELD.append(line)
+
+
+def finish(status, code):
+    print(status, flush=True)
+    for x in HELD:
+        print(x, flush=True)
+    sys.exit(code)
+
+
+def fail(why, code=1, nxt=None):
+    if nxt:
+        say(f"NEXT {nxt}")
+    finish(f"STATUS fail {short(why, 300)}", code)
+
+
+def repo_of(a):
+    r = a.repo or os.environ.get("DF_REPO") or "."
+    rc, top = L.git_try(r, "rev-parse", "--show-toplevel")
+    if rc:
+        finish(f"STATUS error not a git repository: {r}", 3)
+    return top.strip()
+
+
+# ---------------------------------------------------------------- reserved seeds
+def reserved_seeds(n):
+    base = int(RD.env_num("DF_WORLD_SEED_BASE", 850000)) + 100 * int(n) + 50
+    return [base + i for i in range(1, int(RD.env_num("DF_IMPROVE_SEEDS", 8)) + 1)]
+
+
+SCAN_MAX = 2_000_000   # bytes read of each file of the auditor's
+
+
+def _hits(text, seeds):
+    """The reserved seeds a text names, in any form a number takes in it (§11.52 f: an int, a string, an item of a
+    list, in any file format): every run of digits that is one of them."""
+    return {int(x) for x in re.findall(r"(?<![0-9])([0-9]+)(?![0-9])", text or "") if int(x) in seeds}
+
+
+def tuned_seeds(repo, n):
+    """The reserved seeds of stage n that a file of the auditor's names (§11.52 f): every file of its folder (audit/) in
+    HEAD, whatever its name or format, and every file of the cycle tool's places of stage n (their state folders, and
+    the case and tuning files their configuration names). {seed: where}."""
+    seeds, out = set(reserved_seeds(n)), {}
+    rc, o = L.git_try(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", "audit")
+    for p in (o.splitlines() if rc == 0 else []):
+        for s in _hits((L.show(repo, "HEAD", p) or "")[:SCAN_MAX], seeds):
+            out.setdefault(s, p)
+    files = []
+    for st in L.cycle_places(repo, n):
+        for root, _dirs, names in os.walk(st):
+            files += [os.path.join(root, x) for x in names]
+        try:
+            with open(os.path.join(st, "config.json"), encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            cfg = {}
+        for key in ("cases", "tuning"):
+            spec = cfg.get(key) if isinstance(cfg, dict) else None
+            if spec:
+                files += list(Q.case_files(spec) if hasattr(Q, "case_files") else [])
+                if isinstance(spec, str) and os.path.isfile(spec):
+                    files.append(spec)
+                elif isinstance(spec, str) and os.path.isdir(spec):
+                    for root, _dirs, names in os.walk(spec):
+                        files += [os.path.join(root, x) for x in names]
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read(SCAN_MAX)
+        except OSError:
+            continue
+        for s in _hits(text, seeds):
+            out.setdefault(s, f)
+    return out
+
+
+# ---------------------------------------------------------------- playing
+TAKES = {}
+
+
+def take(n, side):
+    """One class-3 take per world, asked with the tool's witness (MODELO_V12 §11.45); the gain receipt names its label."""
+    if L.lock_held():
+        return None
+    seat = os.environ.get("DF_SEAT") or "seat"
+    if (n, side) not in TAKES:
+        TAKES[(n, side)] = L.KIT.lock_argv(3, f"{seat} improve s{n} {side}", L.take_max(), "dfimprove", inside=False)
+    return TAKES[(n, side)]
+
+
+def worlds(n, wc, tmp):
+    profs, why = RD.profiles(wc, n)
+    if profs is None:
+        raise RuntimeError(f"the simulator gave no profiles: {why}")
+    rows = []
+    for p in profs:
+        for s in reserved_seeds(n):
+            c = {"stage": int(n), "seed": s}
+            if p:
+                c["profile"] = p
+            wid = f"{p or 'default'}/{s}"
+            path = os.path.join(tmp, wid.replace("/", "_") + ".json")
+            with open(path, "w") as f:
+                json.dump(c, f)
+            rows.append((wid, path))
+    return rows
+
+
+def reading(n, wc, folder, setting, cases, side):
+    """{wid: result} of one reading: the folder served in one mode, its worlds one after another, one take each."""
+    res = {}
+    limit = RD.env_num("DF_READY_WORLD_MAX", 600)
+    with RD.Served(folder, setting) as s:
+        for wid, p in cases:
+            res[wid] = RD.play(wc, s.url, p, limit, take(n, side))
+    return res
+
+
+def score(res, base, direction):
+    """(mean score, why not): the mean score of a reading over its worlds; None with the reason when it cannot be
+    used: a world not measured ('not measured') or invalid ('invalid')."""
+    vals = []
+    for wid, d in sorted(res.items()):
+        if "error" in d:
+            return None, f"not measured: world {wid}: {short(d['error'], 100)}"
+        if d.get("valid") is not True or not isinstance(d.get("value"), (int, float)):
+            return None, f"invalid: world {wid}: {short(d.get('reason') or 'invalid', 100)}"
+        b = (base.get(wid) or {}).get("value")
+        bound = d.get("bound") if d.get("bound") is not None else (base.get(wid) or {}).get("bound")
+        sc = Q.score_of(b, float(d["value"]), bound, direction) if b is not None and bound is not None else None
+        if sc == Q.NOGAP:
+            continue
+        if sc is None:   # no bound or no base value: the value itself, signed so that more is better
+            sc = float(d["value"]) if direction == "max" else -float(d["value"])
+        vals.append(sc)
+    if not vals:
+        return None, "not measured: no world with a gap to recover"
+    return sum(vals) / len(vals), None
+
+
+def seed_scores(res, base, direction):
+    """{seed: score} of one reading: the score of each world as score() takes it, averaged over the profiles of each
+    seed (more is better); worlds without a gap to recover are left out, as in score(). The paired rule (§11.57 h)."""
+    by = {}
+    for wid, d in sorted(res.items()):
+        if "error" in d or d.get("valid") is not True or not isinstance(d.get("value"), (int, float)):
+            continue
+        b = (base.get(wid) or {}).get("value")
+        bound = d.get("bound") if d.get("bound") is not None else (base.get(wid) or {}).get("bound")
+        sc = Q.score_of(b, float(d["value"]), bound, direction) if b is not None and bound is not None else None
+        if sc == Q.NOGAP:
+            continue
+        if sc is None:
+            sc = float(d["value"]) if direction == "max" else -float(d["value"])
+        by.setdefault(wid.rsplit("/", 1)[-1], []).append(sc)
+    return {k: sum(v) / len(v) for k, v in by.items()}
+
+
+# ---------------------------------------------------------------- actions
+def do_measure(repo, n, a):
+    if a.readings < L.LANE_MIN_READINGS:
+        fail(f"--readings {a.readings}: at least {L.LANE_MIN_READINGS} per side", 2)
+    s = L.lane_state(repo, n)
+    if s["closed"]:
+        fail(f"the quality lane of stage {n} is closed: {s['closed']}")
+    p = L.patch_info(repo, a.patch or "", "HEAD")
+    if p is None:
+        fail(f"{a.patch} is no committed patch of the lane (audit/stage-{n}/patches/D<k>NAME.patch in HEAD)", 2)
+    if p["stage"] != n:
+        fail(f"{p['path']} is a patch of stage {p['stage']}, not of stage {n}", 2)
+    if p["author"] != L.AUDITOR_EMAIL:
+        fail(f"{p['path']} was last committed by {p['author'] or 'unknown'}: the patch is the auditor's, committed by the auditor")
+    bad = [f for f in p["files"] if not f.startswith(f"stage-{n}/") or f.startswith(f"stage-{n}/tests/")]
+    if not p["files"] or bad:
+        fail(f"{p['path']} changes {', '.join(bad[:3]) or 'nothing'}: an improvement changes the product (stage-{n}/ outside its tests) only")
+    if s["phase"] == "before PASS" and len(s["improvement_blocks"]) >= L.LANE_IMPROVEMENT_BLOCKS:
+        fail(f"an improvement already caused a BLOCK in stage {n} before the PASS ({s['improvement_blocks'][0]['patch']}): "
+             "no other enters until the PASS")
+    if p["sha"] in L.withdrawn_keys(repo, n, s) or p["key"] in L.withdrawn_keys(repo, n, s):
+        fail(f"{p['path']} makes a change the lane already withdrew in stage {n}: a withdrawn change does not come back, "
+             "under any name")
+    done = [d for d in L.gain_receipts(repo, n) if d["run"] == "done" and d.get("result") in ("win", "no gain")]
+    tried = {d.get("sha") for d in done if d.get("dn") == p["dn"]}
+    if p["sha"] not in tried and len(tried) >= L.LANE_ATTEMPTS:
+        fail(f"{p['dn']} already had {len(tried)} attempts measured: two per item of the diagnosis")
+    # the two sides
+    if s["phase"] == "before PASS":
+        if L.patch_applies(repo, "HEAD", p["text"], reverse=True):
+            fail(f"{p['path']} is already in stage-{n}/ at HEAD: before the PASS it is measured before the builder applies it")
+        a_rev, what = L.git(repo, "rev-parse", "HEAD").strip(), "candidate"
+    else:
+        a_rev, what = s["anchor"], "anchor"
+    a_tree = L.product_tree(repo, a_rev, n)
+    if L.patch_applies(repo, "HEAD", p["text"], reverse=True):
+        b_obj = L.git(repo, "rev-parse", "HEAD^{tree}").strip()
+    else:
+        b_obj = L.apply_tree(repo, "HEAD", p["text"])
+        if b_obj is None:
+            fail(f"{p['path']} does not apply to stage-{n}/ at HEAD: the auditor writes it against the stage as committed")
+    b_tree = L.product_tree(repo, b_obj, n)
+    if b_tree == a_tree:
+        fail(f"{p['path']} changes nothing against the {what}")
+    for d in done:
+        if d.get("sha") == p["sha"] and d.get("tree") == b_tree and (d.get("against") or {}).get("tree") == a_tree:
+            fail(f"{p['path']} was already measured on this product against this {what}: {d.get('result')} (receipt gain/{d['file']})")
+    tuned = tuned_seeds(repo, n)
+    hit = [(sd, w) for sd, w in tuned.items() if sd in reserved_seeds(n)]
+    if hit:
+        fail(f"seed {hit[0][0]} of the reserved seeds is in the auditor's own cases ({hit[0][1]}): the gain is measured only on "
+             "seeds the auditor does not tune on; remove it from your cases")
+    wc = RD.worldcase_cmd(repo)
+    if wc is None:
+        finish("STATUS error no world case command (DF_WORLDCASE or tools/adapters/worldcase)", 3)
+    direction = os.environ.get("DF_IMPROVE_DIRECTION", "min") if os.environ.get("DF_IMPROVE_DIRECTION") in ("min", "max") else "min"
+    rid = f"s{n}-{p['dn']}-{p['sha'][:12]}-{int(time.time() * 1000)}"
+    data = {"tool": "dfimprove", "stage": n, "dn": p["dn"], "patch": p["path"], "sha": p["sha"], "commit": p["commit"],
+            "phase": s["phase"], "against": {"what": what, "rev": a_rev, "tree": a_tree}, "tree": b_tree,
+            "seat": os.environ.get("DF_SEAT") or None, "state": "running", "pid": os.getpid(), "started": time.time(),
+            "k": a.readings, "direction": direction, "readings": [], "reserved_seeds": len(reserved_seeds(n)),
+            "lock_label": f"{os.environ.get('DF_SEAT') or 'seat'} improve s{n}", **L.KIT.config_fields()}
+    rec = RD.Receipt(repo, "gain", rid, data)
+    tmp = tempfile.mkdtemp(prefix="dfimprove-")
+    result, why = None, None
+    try:
+        fa, fb = os.path.join(tmp, "a"), os.path.join(tmp, "b")
+        os.makedirs(fa); os.makedirs(fb)
+        if not RD.extract(repo, a_rev, f"stage-{n}", fa) or not RD.extract(repo, b_obj, f"stage-{n}", fb):
+            raise RuntimeError(f"stage-{n} could not be laid out")
+        fa, fb = os.path.join(fa, f"stage-{n}"), os.path.join(fb, f"stage-{n}")
+        cases = worlds(n, wc, tmp)
+        setting = RD.base_setting(repo, a_rev, n)
+        base = reading(n, wc, fa, setting, cases, "base") if setting else {}
+        say(f"BASE {'played once on the ' + what + ' (' + setting + ')' if setting else 'no base mode named: values, signed by direction'}"
+            f" | {len(cases)} reserved world(s)")
+        # MODELO_V12 §11.57 h: two readings of side A (the candidate before the PASS, the anchor after it) first; when
+        # they give the same score on every seed, one reading of side B on the same seeds and the paired difference
+        # decides; when they differ, LANE_MIN_READINGS (K) readings per side, alternated, with the gate's rule.
+        reads = {"A": [], "B": []}
+        means = {"A": [], "B": []}
+        rec.d.update(a_reads=[], b_reads=[], loads={"A": [], "B": []})
+
+        def read(side):
+            i = len(reads[side]) + 1
+            load = L.reading_load()
+            res = reading(n, wc, fa if side == "A" else fb, None, cases, f"{side}{i}")
+            sc, bad = score(res, base, direction)
+            rec.d["readings"].append({"side": side, "i": i, "score": sc, "why": bad, "t": time.time(), "load": load})
+            rec.write()
+            say(f"READING {side}{i} {'without' if side == 'A' else 'with'} the patch: " + (f"{sc:.3f}" if sc is not None else bad)
+                + (f" (load {load})" if load is not None else ""))
+            if bad:
+                global_bad = ("no gain", f"the side with the patch: {bad}") if bad.startswith("invalid") and side == "B" \
+                    else ("not measured", f"side {side} reading {i}: {bad}")
+                raise Decided(*global_bad)
+            seeds = seed_scores(res, base, direction)
+            reads[side].append(seeds); means[side].append(sc)
+            rec.d["a_reads" if side == "A" else "b_reads"].append(seeds)
+            rec.d["loads"][side].append(load)
+            rec.write()
+
+        read("A"); read("A")
+        plan = L.paired_plan(reads["A"], reads["B"])
+        say(f"ANCHOR two readings of side A " + ("give the same score on every seed: the paired rule (one reading with the patch)"
+                                                 if plan["mode"] == "paired" else
+                                                 f"differ: {a.readings} readings per side (the rule of the gate)"))
+        if plan["mode"] == "paired":
+            read("B")
+            dec = L.paired_decision(reads["A"][0], reads["B"][0])
+            result, why = dec["result"], dec["text"]
+            rec.d.update(rule="paired", gain=dec["mean"], worse=dec["worse"], seeds=dec["seeds"],
+                         diffs=[dec["diffs"][k] for k in sorted(dec["diffs"])])
+        else:
+            read("B")
+            while len(reads["B"]) < a.readings:
+                if len(reads["A"]) < len(reads["B"]) + 1:
+                    read("A")
+                read("B")
+            while len(reads["A"]) < a.readings:
+                read("A")
+            diffs = [means["B"][i] - means["A"][i] for i in range(a.readings)]
+            dec = L.lane_decision(diffs)
+            mean, se, thr, result = dec["gain"], dec["se"], dec["threshold"], dec["result"]
+            why = f"gain {mean:+.3f} over {len(diffs)} paired readings, se {se:.3f}, threshold max({L.LANE_MIN_GAIN}, {L.LANE_SE_FACTOR} x se) = {thr:.3f}"
+            rec.d.update(rule="fallback", gain=mean, se=se, threshold=thr, diffs=diffs)
+    except Decided as e:
+        if e.args:
+            result, why = e.args
+    except Exception as e:  # noqa: BLE001  a fault of the tool: not measured, never a win
+        result, why = "not measured", f"fault of the tool: {type(e).__name__}: {short(e, 160)}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    rec.done(result=result, why=why)
+    path = L.receipt_path(repo, "gain", rid)
+    say(f"GAIN {why}")
+    say(f"RECEIPT {path}")
+    head = f"gain stage {n} {p['dn']} {p['path']} against the {what} {str(a_rev)[:12]}: {result}"
+    if result == "win":
+        say(f"NEXT the builder applies it (git apply {p['path']}), commits it with the line 'Improvement: {p['path']}', runs ready {n} "
+            "and sends the READY: one improvement per READY" + ("; after the PASS the product sent must be the one measured" if what == "anchor" else ""))
+        finish(f"STATUS ok {head}", 0)
+    if result == "not measured":
+        say("NEXT measure it again (the attempt does not count)")
+        finish(f"STATUS error {head}", 3)
+    say(f"NEXT it does not enter; attempts of {p['dn']}: {len(tried | {p['sha']})} of {L.LANE_ATTEMPTS}")
+    finish(f"STATUS fail {head}", 1)
+
+
+def event_line(ev):
+    return (f"EVENT READY {ev['ready'][:12]} {ev['phase']} {ev['dn']} {ev['patch']}: {ev['state']}"
+            + (f" ({short(ev['reason'], 200)})" if ev.get("reason") else ""))
+
+
+def do_gate(repo, n, a):
+    rev = a.rev or L.ready_rev(repo, n)
+    if rev is None:
+        fail(f"no READY of stage {n}", 1)
+    rc, full = L.git_try(repo, "rev-parse", "--verify", "-q", rev + "^{commit}")
+    if rc:
+        fail(f"{rev} is no commit of this repository", 2)
+    rev = full.strip()
+    s = L.lane_state(repo, n)
+    ev = next((e for e in s["events"] if e["ready"] == rev), None)
+    c = L.carried(repo, n, rev)
+    why = L.lane_refusal(repo, n, rev, s)
+    say(f"LANE stage {n} {s['phase']}: {'closed (' + s['closed'] + ')' if s['closed'] else 'active'}"
+        + (f"; anchor {s['anchor'][:12]}" if s["anchor"] else ""))
+    if ev is None and not c["new"]:
+        if why:
+            fail(f"READY {rev[:12]}: {why}")
+        finish(f"STATUS ok gate stage {n} rev {rev[:12]}: carries no new improvement", 0)
+    if ev is None:
+        p = c["new"][0]
+        if why:
+            fail(f"READY {rev[:12]} carries {p['path']}: {why}")
+        finish(f"STATUS ok gate stage {n} rev {rev[:12]}: {p['path']} travels in this READY (no verdict on it yet)", 0)
+    say(event_line(ev))
+    if ev["state"] in ("accepted", "pending"):
+        finish(f"STATUS ok gate stage {n} rev {rev[:12]}: {ev['patch']} {ev['state']}", 0)
+    fail(f"READY {rev[:12]}: {ev['patch']} {ev['state']}" + (f" ({ev['reason']})" if ev.get("reason") else ""))
+
+
+def do_status(repo, n, a):
+    s = L.lane_state(repo, n)
+    say(f"PHASE {s['phase']}" + (f"; anchor {s['anchor']} (product {str(s['anchor_tree'])[:12]})" if s["anchor"] else "; no anchor yet: improvements win over the candidate"))
+    att = {}
+    for d in L.gain_receipts(repo, n):
+        if d["run"] == "done" and d.get("result") in ("win", "no gain"):
+            att.setdefault(d.get("dn"), set()).add(d.get("sha"))
+        say(f"GAIN {d.get('dn')} {d.get('patch')} {d.get('phase')} against the {(d.get('against') or {}).get('what')}: "
+            f"{d.get('result') if d['run'] == 'done' else d['run']}" + (f" ({short(d.get('why'), 160)})" if d.get("why") else ""))
+    for dn, shas in sorted(att.items()):
+        say(f"ATTEMPTS {dn} {len(shas)} of {L.LANE_ATTEMPTS}")
+    for ev in s["events"]:
+        say(event_line(ev))
+    say(f"BLOCKS caused by an improvement before the PASS: {len(s['improvement_blocks'])} of {L.LANE_IMPROVEMENT_BLOCKS}")
+    say(f"WITHDRAWN in a row after the PASS: {s['withdrawn_run']} of {L.LANE_WITHDRAWALS}")
+    finish(f"STATUS ok lane stage {n}: " + (f"closed ({s['closed']})" if s["closed"] else "active"), 0)
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit(0 if len(sys.argv) > 1 else 2)
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("action", choices=["measure", "gate", "status"])
+    ap.add_argument("stage", type=int)
+    ap.add_argument("--patch"); ap.add_argument("--readings", type=int, default=L.LANE_MIN_READINGS)
+    ap.add_argument("--rev"); ap.add_argument("--repo")
+    a = ap.parse_args()
+    L.operator_guard("dfimprove")   # what it measures (seeds, direction, window) is the operator's (MODELO_V12 §11.44)
+    repo = repo_of(a)
+    {"measure": do_measure, "gate": do_gate, "status": do_status}[a.action](repo, a.stage, a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001  a fault of the tool is never a decision on an improvement
+        HELD.clear()
+        print(f"STATUS error dfimprove not evaluated ({type(e).__name__}: {short(e, 160)})")
+        sys.exit(3)

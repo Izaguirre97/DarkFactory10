@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""dfencode TEMPLATE.json --url BASE [--values V1,V2,...]
+Identifiers that need encoding. TEMPLATE.json:
+  {"setup"?: [req], "create": req, "access": [req + "expect"?: STATUS or [STATUS...]]}
+Every {ID} in create and access is replaced by the value under test, encoded for its channel:
+path (percent-encoded), query (percent-encoded), header (as is), body (as is, inside JSON).
+Per value: setup, create, then each access; an access passes with its expected status (default
+any 2xx). A plain value runs first; when it fails, the template is reported as not working.
+Default values: space, slash, percent, hash, question mark, plus, accented letter, double quote,
+single quote, and an already percent-encoded sequence.
+Requests: {"method","path","headers"?,"body"?,"unique_header"?}."""
+import argparse, json, os, sys, urllib.parse, uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import out, die, load_json, fill, call, is2xx, short, under_lock
+
+PLAIN = "idplain7"
+VALUES = ["id x", "id/x", "id%x", "id#x", "id?x", "id+x", "idé", 'id"x', "id'x", "id%20x"]
+
+
+def build(req, value):
+    """Request with {ID} replaced per channel; returns (request, channels)."""
+    req = json.loads(json.dumps(req))
+    channels = []
+    path = req["path"]
+    base, sep, query = path.partition("?")
+    if "{ID}" in base:
+        channels.append("path")
+    if "{ID}" in query:
+        channels.append("query")
+    enc = urllib.parse.quote(value, safe="")
+    req["path"] = base.replace("{ID}", enc) + sep + query.replace("{ID}", enc)
+    h = req.get("headers") or {}
+    if any("{ID}" in k or "{ID}" in str(v) for k, v in h.items()):
+        channels.append("header")
+    req["headers"] = fill(h, {"ID": value})
+    if "body" in req:
+        if "{ID}" in json.dumps(req["body"], ensure_ascii=False):
+            channels.append("body")
+        req["body"] = fill(req["body"], {"ID": value})
+    req.pop("expect", None)
+    return req, channels
+
+
+def send(base, req):
+    hdr = {req["unique_header"]: uuid.uuid4().hex} if req.get("unique_header") else {}
+    return call(base, req, 30.0, hdr)
+
+
+def expected(spec, status):
+    if spec is None:
+        return is2xx(status)
+    return status in (spec if isinstance(spec, list) else [spec])
+
+
+def run_value(a, t, value):
+    """Returns (passes, failures) as text lines."""
+    for req in t.get("setup", []):
+        r = send(a.url, fill(req, {"ID": value}))
+        if not is2xx(r[0]):
+            return [], [f"value {json.dumps(value, ensure_ascii=False)}: setup {req['path']} answered {r[0]} {short(r[1])}"]
+    creq, cch = build(t["create"], value)
+    r = send(a.url, creq)
+    v = json.dumps(value, ensure_ascii=False)
+    if not is2xx(r[0]):
+        return [], [f"value {v}: create via {'+'.join(cch) or 'none'} {creq.get('method', 'GET')} {creq['path']} "
+                    f"answered {r[0]} {short(r[1])}"]
+    passes, fails = [], []
+    for acc in t["access"]:
+        req, ch = build(acc, value)
+        r = send(a.url, req)
+        line = (f"value {v} channel {'+'.join(ch) or 'none'}: {req.get('method', 'GET')} {req['path']} "
+                f"answered {r[0]}")
+        if expected(acc.get("expect"), r[0]):
+            passes.append(line)
+        else:
+            want = acc.get("expect") or "2xx"
+            fails.append(f"{line} (expected {want}) {short(r[1], 100)}")
+    return passes, fails
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("template", nargs="?"); p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--url"); p.add_argument("--values")
+    a = p.parse_args()
+    if a.help or not a.template or not a.url:
+        print(__doc__); sys.exit(2)
+    under_lock(__file__)   # a piece of the verifier's judgement: class 1 for the verifier, 3 for another seat (MODELO_V12 §11.32, §11.49)
+    t = load_json(a.template, "template")
+    if not isinstance(t, dict) or "create" not in t or not t.get("access"):
+        die("template needs create and access")
+    if not any("{ID}" in json.dumps(x) for x in [t["create"]] + t["access"]):
+        die("template has no {ID}")
+    values = a.values.split(",") if a.values else VALUES
+    ok, bad = run_value(a, t, PLAIN)
+    if bad:
+        die("the template does not work with a plain value", result=bad)
+    results, failed = [], []
+    for value in values:
+        passes, fails = run_value(a, t, value)
+        results.append(f"value {json.dumps(value, ensure_ascii=False)}: {len(passes)} passed, {len(fails)} failed")
+        failed += fails
+    out("fail" if failed else "ok", result=results, failed=failed or None)
+    sys.exit(1 if failed else 0)
+
+
+main()

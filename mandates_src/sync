@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""sync [--check] [--owner HANDLE] [--prefix P] [--model ID]   Copy _shared.md over the "## Band rules" block of each seat file in
+../mandates, and the model named in the file `model` (one line, next to this tool) into the "Model:" line of each.
+--owner first writes @HANDLE/df-SEAT into the Seats line of _shared.md (the shipped line is the placeholder
+@OWNER/df-SEAT, which new-run refuses). --prefix P (R-50) first writes the seats' agent names P-SEAT into that line
+(default df: @OWNER/df-SEAT; a second run in the same Band account beside a live one takes another, e.g. df3).
+--model first writes ID into the file `model`: the one place that names the
+model every seat runs (the operator's scripts read it from the mandates' first lines). --check changes nothing and
+exits 1 if a seat file is out of sync. Standard library only."""
+import os, re, sys
+here = os.path.dirname(os.path.realpath(__file__))
+if sys.argv[1:] and sys.argv[1] in ("-h", "--help"):
+    print(__doc__); sys.exit(0)
+check = "--check" in sys.argv[1:]
+src = os.path.join(here, "_shared.md")
+shared = open(src, encoding="utf-8").read()
+owner = prefix = None
+if "--owner" in sys.argv[1:]:  # write the owner's handles into the Seats line first, then sync as usual
+    i = sys.argv.index("--owner")
+    owner = (sys.argv[i + 1] if i + 1 < len(sys.argv) else "").lstrip("@")
+    if check or not re.fullmatch(r"[A-Za-z0-9][A-Za-z_0-9.-]*", owner):
+        print("STATUS fail --owner needs the plain owner handle of the room account (no --check)"); sys.exit(1)
+if "--prefix" in sys.argv[1:]:  # R-50: the seats' agent names, P-SEAT, from one value
+    i = sys.argv.index("--prefix")
+    prefix = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+    if check or not re.fullmatch(r"[a-z][a-z0-9]*", prefix):
+        print("STATUS fail --prefix needs the seats' name prefix, lower-case letters and digits (e.g. df3; no --check)"); sys.exit(1)
+if owner or prefix:
+    hand = re.compile(r"@([^/\s,]+)/([A-Za-z0-9_.]+)-(lead|builder|verifier|auditor)\b")
+    line = lambda m: hand.sub(lambda h: f"@{owner or h.group(1)}/{prefix or h.group(2)}-{h.group(3)}", m.group(1))
+    shared = re.sub(r"(?m)^(- Seats: .*)$", line, shared)
+    open(src, "w", encoding="utf-8").write(shared)
+mfile = os.path.join(here, "model")
+if "--model" in sys.argv[1:]:  # the seats' model: one setting, written into the four mandates below
+    i = sys.argv.index("--model")
+    model = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+    if check or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\[\]-]*", model):
+        print("STATUS fail --model needs a model id (no --check)"); sys.exit(1)
+    open(mfile, "w", encoding="utf-8").write(model + "\n")
+try:
+    model = open(mfile, encoding="utf-8").read().split()[0]
+except (OSError, IndexError):
+    model = None  # no model file: the Model lines stay as they are
+mark, stale = "## Band rules", []
+for seat in ("lead", "builder", "verifier", "auditor"):
+    path = os.path.join(here, "..", "mandates", seat + ".md")
+    text = open(path, encoding="utf-8").read()
+    head, found, _ = text.partition(mark)
+    if not found:
+        print(f"STATUS fail {seat}.md has no '{mark}' block"); sys.exit(1)
+    if model:
+        head, k = re.subn(r"(?m)^Model:[ \t]*\S*[ \t]*$", f"Model: {model}", head, count=1)
+        if not k:
+            print(f"STATUS fail {seat}.md has no 'Model:' line"); sys.exit(1)
+    if head + shared != text:
+        stale.append(seat)
+        if not check:
+            open(path, "w", encoding="utf-8").write(head + shared)
+if check and stale:
+    print("STATUS fail out of sync: " + " ".join(stale)); sys.exit(1)
+print("STATUS ok" + (" synced " + " ".join(stale) if stale else " in sync") + (f" (model {model})" if model else ""))

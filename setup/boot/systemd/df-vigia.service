@@ -1,0 +1,30 @@
+# /etc/systemd/system/df-vigia.service
+# The watch loop for the whole run: every 60 s `bandup ROOM --backoff` (Docker, daemon, seats with an
+# unsettled message and no live process). Install: see RESILIENCE.md section 1.
+[Unit]
+Description=Dark factory: watch loop (vigia) for the run room
+Wants=network-online.target df-bandup.service
+After=network-online.target docker.service df-bandup.service
+# Never give up restarting it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/dark-factory/df.env
+# Skipped (not failed, no restart loop) while the run room is not set in df.env, or after the operator cut
+# (touch $HOME/df/WATCH_STOPPED before `systemctl stop df-vigia`, so the cron fallback does not restart it).
+ExecCondition=/bin/sh -c 'test -n "$DF_ROOM" && test ! -e "$HOME/df/WATCH_STOPPED"'
+ExecStart=/usr/local/sbin/df-vigia.sh
+Restart=always
+RestartSec=15
+# vigia -> bandup may start jamd (and so the seats) as its children. Restarting or stopping the watch must
+# kill only vigia itself, never the daemon or a seat in a turn.
+KillMode=process
+# vigia stops cleanly on SIGTERM and logs "watch stopped".
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

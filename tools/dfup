@@ -1,0 +1,7 @@
+#!/bin/bash
+# dfup   Start the docker daemon if it is not running (the cloud VM can restart and lose processes).
+docker info >/dev/null 2>&1 && { echo "STATUS ok docker running"; exit 0; }
+[ -f /etc/docker/daemon.json ] || echo '{"registry-mirrors":["https://mirror.gcr.io"]}' > /etc/docker/daemon.json
+nohup dockerd > /tmp/dockerd.log 2>&1 &
+for i in $(seq 1 30); do docker info >/dev/null 2>&1 && { echo "STATUS ok docker started"; exit 0; }; sleep 1; done
+echo "STATUS fail docker did not start; see /tmp/dockerd.log"; exit 1

@@ -1,0 +1,241 @@
+#!/bin/bash
+# dfpreflight SEAT [REPO]   Check this seat's environment before any work; prints one line per check.
+# Fails when a tool is missing, docker does not answer, the hooks are not installed, the package or
+# the track is not there, the check command cannot start, or the disk has less than 20 GB free
+# (DF_MIN_FREE_GB changes the limit). The check command is DF_CHECK_CMD (run from the package folder);
+# without it, the package's harness (PACKAGE/.venv/bin/python). DF_CHECK_ENV_FILE, if set, must be mode 600.
+# Also, never a failure (OK or WARN lines): the effective CPUs (the cgroup's CPU quota and the CPUs this process may
+# use, not only the ones the machine shows), the check image (DF_CHECK_IMAGE) built, the browser of the interface
+# tool, a stale machine lock (held past DF_LOCK_STALE_MIN, 60, minutes, or tickets of dead processes) and the seats'
+# account folder (CLAUDE_CONFIG_DIR, else DF_SEATS_HOME or ~/.claude-seats), and the simulator switch (on, or off with
+# DF_SIMULATOR_USE=off: worlds not applicable). What it saw goes to <git dir>/df/env.json.
+# dfpreflight --light [REPO]: the same machine checks only (CPUs, docker, image, browser, lock, free disk), compared
+# with env.json: a "WARN env changed: WHAT was A, now B" line per difference (the specification tool runs it at each
+# STAGE). STATUS ok light, or STATUS ok light changed. DF_CGROUP_ROOT: the cgroup folder (tests).
+# One failure in both modes (R-28): no browser for the interface tool from stage 2 on (the stage is DF_PREFLIGHT_STAGE,
+# else the open stage): FAILED line, STATUS fail (light: STATUS fail light: browser, exit 1).
+case "$1" in -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import _dfkit as K; K.guard('dfpreflight')" "$HERE" || exit 3   # every DF_* setting is the operator's (§11.56(a))
+machine(){ # machine MODE REPO SEAT: the machine checks in python; MODE full|light
+python3 - "$@" "$HERE" <<'PY'
+import json, os, re, shutil, subprocess, sys, time
+mode, repo, seat, here = sys.argv[1:5]
+sys.path.insert(0, here)
+try:
+    import _dflib as L
+except Exception:  # noqa: BLE001
+    L = None
+lines, env = [], {}
+def say(x): lines.append(x)
+def cgroup_cpus():
+    """(quota CPUs or None, source) from cgroup v2 cpu.max or v1 cfs quota/period."""
+    root = os.environ.get("DF_CGROUP_ROOT", "/sys/fs/cgroup")
+    try:
+        rel = ""
+        for l in open("/proc/self/cgroup"):
+            p = l.strip().split(":", 2)
+            if len(p) == 3 and p[0] == "0":
+                rel = p[2]
+    except OSError:
+        rel = ""
+    cands = [os.path.join(root, rel.lstrip("/"), "cpu.max"), os.path.join(root, "cpu.max")] if not os.environ.get("DF_CGROUP_ROOT") else [os.path.join(root, "cpu.max")]
+    for f in cands:
+        try:
+            q, per = open(f).read().split()[:2]
+            return (None if q == "max" else float(q) / float(per)), f
+        except (OSError, ValueError):
+            continue
+    try:
+        q = float(open(os.path.join(root, "cpu", "cpu.cfs_quota_us")).read())
+        per = float(open(os.path.join(root, "cpu", "cpu.cfs_period_us")).read())
+        return (None if q <= 0 else q / per), "cpu.cfs_quota_us"
+    except (OSError, ValueError):
+        return None, "no cgroup quota found"
+try:
+    visible = os.cpu_count() or 0
+    try:
+        allowed = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed = visible
+    quota, src = cgroup_cpus()
+    eff = min(x for x in (visible, allowed, quota) if x) if any((visible, allowed, quota)) else None
+    eff = round(eff, 2) if eff else eff
+    eff = int(eff) if eff and eff == int(eff) else eff   # 1, not 1.0: the record reads as the line does
+    env["cpus_effective"], env["cpus_visible"] = eff, visible
+    say(("WARN" if eff is not None and eff < visible else "OK") + f" effective CPUs {eff:g} (machine shows {visible}, this process may use {allowed}, "
+        f"cgroup quota {'none' if quota is None else f'{quota:g}'})" + (": plan the load on the effective ones" if eff is not None and eff < visible else ""))
+except Exception as e:  # noqa: BLE001
+    say(f"WARN effective CPUs not read ({type(e).__name__})")
+# the run's switch for the simulator (MODELO_V12 §11.33): recorded and shown; off, the worlds steps of ready and case
+# are "not applicable", by configuration, never "not measured"
+sim = "off" if os.environ.get("DF_SIMULATOR_USE", "").strip().lower() == "off" else "on"
+env["simulator"] = sim
+say(f"OK simulator {sim}" + (" (DF_SIMULATOR_USE=off): the generated worlds are not applicable in ready and case; they decide with the rest" if sim == "off" else ""))
+try:
+    ok = subprocess.run(["docker", "info"], capture_output=True, timeout=30).returncode == 0
+except (OSError, subprocess.TimeoutExpired):
+    ok = False
+env["docker"] = "answers" if ok else "no answer"
+img = os.environ.get("DF_CHECK_IMAGE", "").strip()
+if img:
+    try:
+        built = subprocess.run(["docker", "image", "inspect", img], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        built = False
+    env["image"] = "built" if built else "missing"
+    say(("OK" if built else "WARN") + f" check image {img} " + ("built" if built else "not built: build it before the run (the check would build it on the clock)"))
+else:
+    env["image"] = "not named"
+    say("OK check image not named (DF_CHECK_IMAGE): not checked")
+try:
+    import importlib.machinery, importlib.util
+    ld = importlib.machinery.SourceFileLoader("_dfui", os.path.join(here, "dfui"))
+    U = importlib.util.module_from_spec(importlib.util.spec_from_loader("_dfui", ld)); ld.exec_module(U)
+    nenv = U.node_env()
+    p = subprocess.run(["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"],
+                       capture_output=True, text=True, env=nenv, timeout=30)
+    exe = p.stdout.strip()
+    br = p.returncode == 0 and exe and os.path.exists(exe)
+    env["browser"] = "ready" if br else "missing"
+    why = "node with playwright and its chromium"
+except Exception as e:  # noqa: BLE001
+    env["browser"] = "missing"; exe = ""; why = f"not found ({type(e).__name__})"
+try:   # the stage: DF_PREFLIGHT_STAGE (the specification tool names the stage it opens), else the open stage
+    stage = int(os.environ.get("DF_PREFLIGHT_STAGE") or ((L.open_stage(repo) if L and os.path.isdir(repo) else 0) or 0))
+except (ValueError, TypeError):
+    stage = 0
+failed = []
+if env["browser"] == "ready":
+    say("OK browser for the interface tool: " + exe)
+elif stage >= 2:   # R-28: from stage 2 on, every readiness run checks the page in the browser; without it no pass
+    failed.append("browser")
+    say(f"FAILED no browser for the interface tool ({why}) in stage {stage}: from stage 2 on the readiness tool checks the page in it, and without it nothing passes")
+else:
+    say(f"WARN no browser for the interface tool ({why}): from stage 2 on it is a failure")
+try:
+    lock = os.environ.get("DF_LOCK") or "/tmp/df-lock.lock"
+    holder = open(lock + ".holder").read().strip() if os.path.exists(lock + ".holder") else ""
+    stale = []
+    m = re.search(r" since (\d\d):(\d\d):(\d\d) pid (\d+)", holder)
+    if m:
+        pid = int(m.group(4))
+        alive = os.path.exists(f"/proc/{pid}")
+        t = time.gmtime(); since = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        age = ((t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) - since) % 86400
+        lim = float(os.environ.get("DF_LOCK_STALE_MIN", "") or 60) * 60
+        if alive and age > lim:
+            stale.append(f"held by pid {pid} for {age // 60} min: {holder[:100]}")
+    qd = lock + ".q"
+    dead = 0
+    for f in os.listdir(qd) if os.path.isdir(qd) else []:
+        try:
+            pid = int(json.load(open(os.path.join(qd, f))).get("pid") or 0)
+            dead += 0 if os.path.exists(f"/proc/{pid}") else 1
+        except (OSError, ValueError, AttributeError):
+            pass
+    if dead:
+        stale.append(f"{dead} ticket(s) of dead processes (dflock --status cleans them)")
+    env["lock"] = "stale" if stale else "ok"
+    say(("WARN stale machine lock: " + "; ".join(stale)) if stale else "OK machine lock not stale")
+except Exception as e:  # noqa: BLE001
+    say(f"WARN machine lock not read ({type(e).__name__})")
+try:
+    st = os.statvfs(repo if os.path.isdir(repo) else ".")
+    env["free_gb"] = int(st.f_bavail * st.f_frsize / 2 ** 30)
+except OSError:
+    pass
+if mode == "full":
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("DF_SEATS_HOME") or os.path.expanduser("~/.claude-seats")
+    has = os.path.isdir(cfg) and bool(os.listdir(cfg))
+    env["config_dir"] = cfg if has else None
+    say(("OK" if has else "WARN") + f" seats' account folder {cfg} " + ("present (which account pays: the operator's checklist)" if has else
+        "missing or empty: the seats would run on another login (operator: CLAUDE_CONFIG_DIR)"))
+path = L.env_file_path(repo) if L and os.path.isdir(repo) else None
+if mode == "full":
+    if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        env.update(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), seat=seat)
+        json.dump(env, open(path, "w"))
+        say(f"OK environment recorded in {path}")
+else:
+    old = None
+    try:
+        old = json.load(open(path)) if path else None
+    except (OSError, ValueError):
+        old = None
+    changed = []
+    if old is None:
+        if path:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            env.update(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), seat=seat or "light")
+            json.dump(env, open(path, "w"))
+        say("OK no earlier environment record: this one is kept")
+    else:
+        for k in ("cpus_effective", "docker", "image", "browser", "lock", "simulator"):
+            if k in env and k in old and env[k] != old[k]:
+                changed.append(f"{k.replace('_', ' ')} was {old[k]}, now {env[k]}")
+        if "free_gb" in env and int(os.environ.get("DF_MIN_FREE_GB", "") or 20) > env["free_gb"]:
+            changed.append(f"free disk {env['free_gb']} GB, below {os.environ.get('DF_MIN_FREE_GB', '') or 20}")
+        for c in changed:
+            say(f"WARN env changed: {c}")
+    print(("STATUS fail light: " + ", ".join(failed)) if failed else (f"STATUS ok light" + (" changed" if changed else "")))
+for x in lines:
+    print(x)
+sys.exit(4 if failed else 0)
+PY
+}
+if [ "$1" = "--light" ]; then machine light "${2:-${DF_REPO:-.}}" "${DF_SEAT:-}"; [ $? = 4 ] && exit 1; exit 0; fi
+SEAT=${1:-$DF_SEAT}; REPO=${2:-${DF_REPO:-.}}; FAIL=0
+MINGB=${DF_MIN_FREE_GB:-20}
+chk(){ if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "FAILED $1"; FAIL=1; fi; }
+chk "seat name is one of lead builder verifier auditor" "echo $SEAT | grep -Eqx 'lead|builder|verifier|auditor'"
+MISSING=""
+for t in dfcommit dfstage dfmsg dflock dfserve dfcheck dfspec dfdefine dfgate dfwatch dfload dfreplay dfmutate dfencode dfquality dfui dfreport dfratchet dfcycle dflimit ready case dfdetach dfimprove dfwalk; do
+  command -v $t >/dev/null 2>&1 || MISSING="$MISSING $t"
+done
+if [ -z "$MISSING" ]; then echo "OK 25 tools on PATH"; else echo "FAILED tools on PATH, missing:$MISSING"; FAIL=1; fi
+chk "docker answers" "docker info"
+chk "product repo is a git repository" "git -C '$REPO' rev-parse --show-toplevel"
+chk "factory hooks installed" "grep -q _hook.py \"\$(git -C '$REPO' rev-parse --absolute-git-dir)/hooks/pre-commit\""
+chk "no memory, global instructions or skills" "memgate"
+chk "package and track are set" "test -n \"\$DF_PACKAGE\" -a -n \"\$DF_TRACK\" -a -d \"\$DF_PACKAGE\""
+chk "track exists in the package" "test -d \"\$DF_PACKAGE/challenges/\$DF_TRACK\""
+if [ -z "${DF_CHECK_CMD:-}" ]; then
+  chk "official check runner present" "test -x \"\$DF_PACKAGE/.venv/bin/python\""
+else
+  # The configured command: its program (a path from the package folder or a name on PATH) and, for an
+  # interpreter, the script it is given must exist. Nothing is run: the check itself belongs to the seats.
+  CC=$(cd "${DF_PACKAGE:-.}" 2>/dev/null && python3 - <<'PY' 2>&1
+import os, shlex, shutil, sys
+try:
+    t = shlex.split(os.environ["DF_CHECK_CMD"])
+except ValueError as e:
+    print(f"FAILED check command cannot be read: {e}"); sys.exit(1)
+if not t:
+    print("FAILED check command is empty"); sys.exit(1)
+prog = t[0]
+found = (os.path.isfile(prog) and os.access(prog, os.X_OK)) if "/" in prog else shutil.which(prog)
+if not found:
+    print(f"FAILED check command starts: {prog} is not an executable file or a program on PATH"); sys.exit(1)
+if len(t) > 1 and not t[1].startswith("-") and "{" not in t[1] and os.path.basename(prog).startswith(("python", "sh", "bash", "node")) and not os.path.exists(t[1]):
+    print(f"FAILED check command starts: {t[1]} not found in the package folder"); sys.exit(1)
+print(f"OK check command starts: {' '.join(t)[:120]}")
+PY
+)
+  echo "$CC"; case "$CC" in OK*) ;; *) FAIL=1;; esac
+fi
+if [ -n "${DF_CHECK_ENV_FILE:-}" ]; then
+  chk "check key file is private (mode 600)" "test -f \"\$DF_CHECK_ENV_FILE\" && test -z \"\$(find \"\$DF_CHECK_ENV_FILE\" -perm /077)\""
+fi
+chk "python3 present" "command -v python3"
+# Free space where the product repository lives (docker images and clean clones need room).
+FREEDIR=$REPO; [ -d "$FREEDIR" ] || FREEDIR=.
+FREE=$(df -Pk "$FREEDIR" 2>/dev/null | awk 'NR==2{printf "%d", $4/1048576}')
+if [ -z "$FREE" ]; then echo "WARN free space could not be measured"
+elif [ "$FREE" -ge "$MINGB" ] 2>/dev/null; then echo "OK free space ${FREE} GB (minimum ${MINGB})"
+else echo "FAILED free space ${FREE} GB, below the minimum of ${MINGB} GB"; FAIL=1; fi
+machine full "$REPO" "$SEAT" 2>/dev/null; MRC=$?
+if [ $MRC = 4 ]; then FAIL=1; elif [ $MRC != 0 ]; then echo "WARN machine checks not evaluated"; fi
+if [ $FAIL = 0 ]; then echo "STATUS ok seat $SEAT"; else echo "STATUS fail seat $SEAT"; fi
+exit $FAIL

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""seatcheck REPO [--seats-home DIR] [--since ISO] [--until ISO] [--contains TEXT] [--seat SEAT]...
+Operator gate: did each seat load the mandate and run the model that the repository declares?
+
+For each seat (lead, builder, verifier, auditor) it takes the seat's latest session under
+SEATS_HOME/projects (default DF_SEATS_HOME or ~/.claude-seats), reads the system prompt that the
+session really got and the model of its answers, and compares them with REPO/mandates/SEAT.md:
+the mandate text must be inside the prompt (spaces aside) and the model must equal the `Model:` line.
+
+  --since / --until   only sessions last written inside this window (ISO-8601, UTC if no zone)
+  --contains TEXT     only sessions whose system prompt contains TEXT (for example the room id)
+  --seat SEAT         check only these seats (repeatable)
+Run it after a test message in a throwaway room, and again at delivery (the output goes in FACTORY.md).
+It prints no session content: only seat, session id, model names and the first mandate line not loaded.
+Exit code 0 when every seat matches, 1 when one differs or has no session, 2 on a usage error."""
+import argparse, datetime, glob, json, os, re, sys
+
+SEATS = ["lead", "builder", "verifier", "auditor"]
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def epoch(v):
+    s = v.strip()
+    d = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
+def seat_of(name):
+    """Seat a session belongs to, from its agent name ('builder', 'df-builder', 'owner/df-builder')."""
+    n = str(name or "").strip().lower().split("/")[-1]
+    for s in SEATS:
+        if n == s or n.endswith("-" + s) or n.endswith("_" + s):
+            return s
+    return None
+
+
+def session_name(path):
+    """Agent name recorded at the top of a session file, or None."""
+    try:
+        with open(path, errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > 60:
+                    break
+                if '"agentName"' in line or '"customTitle"' in line:
+                    try:
+                        o = json.loads(line)
+                    except ValueError:
+                        continue
+                    v = o.get("agentName") or o.get("customTitle")
+                    if v:
+                        return v
+    except OSError:
+        return None
+    return None
+
+
+def read_session(path):
+    """(system prompt text or None, model of the last answer or None, set of models, last timestamp)."""
+    prompt, last_model, models, last_ts = None, None, set(), None
+    with open(path, errors="replace") as f:
+        for line in f:
+            snap = '"prompt_snapshot"' in line
+            if not snap and '"assistant"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            a = o.get("attachment") if isinstance(o.get("attachment"), dict) else {}
+            if a.get("type") == "prompt_snapshot":
+                sp = a.get("systemPrompt")
+                if isinstance(sp, list):
+                    prompt = "\n".join(x if isinstance(x, str) else json.dumps(x) for x in sp)
+                elif isinstance(sp, str):
+                    prompt = sp
+            if o.get("type") == "assistant":
+                m = (o.get("message") or {}).get("model")
+                if m and not m.startswith("<"):
+                    models.add(m)
+                    last_model = m
+                last_ts = o.get("timestamp") or last_ts
+    return prompt, last_model, models, last_ts
+
+
+def declared_model(text):
+    m = re.search(r"^\s*(?:[-*]\s*)?Model:\s*(\S+)", text, re.M)
+    return m.group(1) if m else None
+
+
+def main():
+    if any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("repo")
+    ap.add_argument("--seats-home", default=os.environ.get("DF_SEATS_HOME") or os.path.expanduser("~/.claude-seats"))
+    ap.add_argument("--since")
+    ap.add_argument("--until")
+    ap.add_argument("--contains")
+    ap.add_argument("--seat", action="append")
+    a = ap.parse_args()
+    seats = a.seat or SEATS
+    if any(s not in SEATS for s in seats):
+        print("STATUS fail unknown seat; use " + " ".join(SEATS))
+        return 2
+    try:
+        t0 = epoch(a.since) if a.since else None
+        t1 = epoch(a.until) if a.until else None
+    except ValueError:
+        print("STATUS fail --since and --until take an ISO-8601 date and time")
+        return 2
+    mdir = os.path.join(a.repo, "mandates")
+    if not os.path.isdir(mdir):
+        print(f"STATUS fail no mandates folder in {a.repo}")
+        return 2
+    files = glob.glob(os.path.join(a.seats_home, "projects", "*", "*.jsonl"))
+    by_seat = {s: [] for s in SEATS}
+    for f in files:
+        try:
+            mt = os.path.getmtime(f)
+        except OSError:
+            continue
+        if (t0 is not None and mt < t0) or (t1 is not None and mt > t1):
+            continue
+        s = seat_of(session_name(f))
+        if s:
+            by_seat[s].append((mt, f))
+    rows, bad = [], 0
+    for seat in seats:
+        mpath = os.path.join(mdir, seat + ".md")
+        try:
+            mandate = open(mpath).read()
+        except OSError:
+            rows.append(f"SEAT {seat} FAIL mandate file missing in the repository")
+            bad += 1
+            continue
+        want = declared_model(mandate)
+        chosen, newer = None, []  # newer: later sessions of the seat that recorded no system prompt
+        for mt, f in sorted(by_seat[seat], reverse=True):
+            try:
+                prompt, model, models, last_ts = read_session(f)
+            except OSError:
+                continue
+            if prompt is None:
+                newer.append((f, model, models, last_ts))
+                continue
+            if a.contains and a.contains not in prompt:
+                continue
+            chosen = (f, prompt, model, models, last_ts)
+            break
+        if not chosen:
+            rows.append(f"SEAT {seat} FAIL no session with a system prompt found ({len(by_seat[seat])} session file(s) for this seat)")
+            bad += 1
+            continue
+        f, prompt, model, models, last_ts = chosen
+        sid = os.path.basename(f)[:8]
+        note = ""
+        if newer:
+            # Never answer for the seat's latest session with an older one in silence: the model is
+            # taken from the latest session that answered, and the row says where the mandate was read.
+            note = f"; {len(newer)} later session(s) without a recorded prompt, mandate read in an earlier one"
+            for nf, nmodel, nmodels, nts in newer:
+                if nmodel:
+                    model, models, last_ts = nmodel, set(nmodels), nts or last_ts
+                    note += f", model read in session {os.path.basename(nf)[:8]}"
+                    break
+        np = norm(prompt)
+        same_text = norm(mandate) in np
+        detail = ""
+        if not same_text:
+            lines = [l for l in mandate.splitlines() if l.strip()]
+            missing = [(i, l) for i, l in enumerate(lines, 1) if norm(l) not in np]
+            if missing:
+                detail = f" ({len(missing)} of {len(lines)} lines not loaded; first, line {missing[0][0]}: {norm(missing[0][1])[:70]!r})"
+            else:
+                detail = " (every line is loaded but not as one block, or in another order)"
+        if model is None:
+            mtxt, same_model = "model unknown (no answer yet)", False
+        else:
+            same_model = (model == want)
+            mtxt = f"model same ({model})" if same_model else (
+                f"model differs (ran {model}, mandate declares {want})" if want else f"mandate declares no model (ran {model})")
+            if len(models) > 1:
+                mtxt += f" [session used {len(models)} models: {', '.join(sorted(models))}]"
+                same_model = False
+        okrow = same_text and same_model
+        bad += 0 if okrow else 1
+        rows.append(f"SEAT {seat} {'OK' if okrow else 'FAIL'} mandate {'same' if same_text else 'differs'}{detail}; {mtxt}; session {sid} last {last_ts or '?'}{note}")
+    print("STATUS ok 4 seats match" if not bad and len(seats) == 4 else ("STATUS ok" if not bad else f"STATUS fail {bad} seat(s) differ"))
+    for r in rows:
+        print(r)
+    print(f"SOURCE {a.seats_home}/projects, {len(files)} session file(s)")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001
+        print(f"STATUS error seatcheck could not finish: {type(e).__name__}: {e}")
+        sys.exit(3)

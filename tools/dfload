@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""dfload --url BASE --prefill FILE.jsonl --burst FILE.jsonl [--burst FILE.jsonl ...]
+          [--setup FILE.jsonl] [--inflight 50] [--rounds 5] [--limit 1.0] [--sweep N1,N2,N3]
+          [--prefill-inflight 8] [--csv FILE]
+Load at the declared maximum: open work first, then bursts.
+  --setup     requests sent first (not counted), and again before each burst and each sweep size.
+  --prefill   requests that open work and leave it open; every 2xx counts as one open item.
+              Required: a measure taken without open work does not represent the maximum load.
+  --burst     one write type per file; INFLIGHT simultaneous requests, ROUNDS times, lines used in turn.
+  --sweep     prefill truncated to each size; superlinear yes when p99 grows faster than the size.
+Line format: {"method","path","headers"?,"body"?,"unique_header"?}. In strings, {n} is the request
+number; the header named by unique_header gets a new value per request. One request per line, for example
+  {"method": "POST", "path": "/things", "body": {"name": "thing {n}"}}
+  {"method": "PUT", "path": "/things/{n}", "headers": {"Content-Type": "text/plain"}, "body": "raw text {n}"}
+The prefill file needs at least as many lines as the largest --sweep size.
+Runs under dflock (re-executes itself unless DF_LOCK_HELD=1)."""
+import argparse, concurrent.futures as cf, json, os, sys, uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import out, die, load_jsonl, fill, call, is2xx, under_lock
+import _dfkit as _KIT; _KIT.guard("dfload")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+COUNTER = [0]
+
+
+def prepare(line):
+    COUNTER[0] += 1
+    req = fill(line, {"n": COUNTER[0]})
+    extra = {}
+    if req.get("unique_header"):
+        extra[req["unique_header"]] = uuid.uuid4().hex
+    return req, extra
+
+
+def send_all(base, lines, inflight, timeout):
+    jobs = [prepare(l) for l in lines]
+    with cf.ThreadPoolExecutor(max(1, inflight)) as ex:
+        return list(ex.map(lambda j: call(base, j[0], timeout, j[1]), jobs))
+
+
+def setup(a, rows):
+    for req, extra in (prepare(l) for l in rows):
+        s, text, _, _ = call(a.url, req, a.timeout, extra)
+        if not is2xx(s):
+            die(f"setup request {req.get('method', 'GET')} {req['path']} answered {s}: {text[:200]}")
+
+
+def prefill(a, rows):
+    res = send_all(a.url, rows, a.prefill_inflight, a.timeout)
+    return sum(1 for s, *_ in res if is2xx(s)), res
+
+
+def burst(a, lines):
+    res = []
+    with cf.ThreadPoolExecutor(a.inflight) as ex:
+        for r in range(a.rounds):
+            jobs = [prepare(lines[(r * a.inflight + i) % len(lines)]) for i in range(a.inflight)]
+            futs = [ex.submit(call, a.url, req, a.timeout, extra) for req, extra in jobs]
+            res += [f.result() for f in futs]
+    lat = sorted(x[3] for x in res)
+    codes = {}
+    for s, *_ in res:
+        codes[str(s)] = codes.get(str(s), 0) + 1
+    pick = lambda q: lat[min(len(lat) - 1, int(q * len(lat)))]
+    return {"max": lat[-1], "p99": pick(.99), "p50": pick(.5), "n": len(lat),
+            "over": sum(1 for x in lat if x > a.limit), "codes": codes, "raw": res}
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--url"); p.add_argument("--prefill"); p.add_argument("--setup")
+    p.add_argument("--burst", action="append", default=[])
+    p.add_argument("--inflight", type=int, default=50); p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--limit", type=float, default=1.0); p.add_argument("--sweep")
+    p.add_argument("--prefill-inflight", type=int, default=8); p.add_argument("--csv")
+    a = p.parse_args()
+    if a.help:
+        print(__doc__); sys.exit(2)
+    if not a.url:
+        die("--url missing")
+    if not a.prefill:
+        die("--prefill missing: without open work the measure does not represent the maximum load")
+    if not a.burst:
+        die("--burst missing: nothing to measure")
+    under_lock(__file__)
+    a.timeout = max(30.0, a.limit * 10)
+    pre = load_jsonl(a.prefill)
+    setup_rows = load_jsonl(a.setup) if a.setup else []
+    bursts = [(os.path.splitext(os.path.basename(b))[0], load_jsonl(b)) for b in a.burst]
+    for name, lines in bursts:
+        if not lines:
+            die(f"burst {name} has no requests")
+    results, bursts_out, failed, notes, csv = [], [], [], [], []
+
+    def report_burst(name, r, label=""):
+        bursts_out.append(f"{name}{label} inflight {a.inflight}x{a.rounds} max {r['max']:.3f}s p99 {r['p99']:.3f}s "
+                          f"p50 {r['p50']:.3f}s over_limit {r['over']}/{r['n']} limit {a.limit}s "
+                          f"codes {json.dumps(r['codes'], sort_keys=True)}")
+        if r["over"]:
+            failed.append(f"burst {name}{label}: {r['over']} of {r['n']} responses over {a.limit}s (max {r['max']:.3f}s)")
+        bad = r["n"] - sum(v for k, v in r["codes"].items() if k.isdigit() and 200 <= int(k) < 300)
+        if bad:
+            notes.append(f"burst {name}{label}: {bad} of {r['n']} responses not 2xx")
+        csv.extend((name + label, x[3], x[0]) for x in r["raw"])
+
+    if a.sweep:
+        try:
+            sizes = [int(x) for x in a.sweep.split(",")]
+        except ValueError:
+            die(f"--sweep {a.sweep}: sizes are integers separated by commas")
+        if len(sizes) < 2 or min(sizes) < 1 or sizes != sorted(sizes):
+            die("--sweep needs two or more increasing sizes above 0")
+        if not setup_rows:
+            die("--sweep without --setup: the sizes would accumulate on one another")
+        if max(sizes) > len(pre):
+            die(f"--sweep size {max(sizes)} exceeds the {len(pre)} prefill requests")
+        p99 = {}
+        for size in sizes:
+            for name, lines in bursts:
+                setup(a, setup_rows)
+                opened, _ = prefill(a, pre[:size])
+                results.append(f"open items before burst: {opened} (sweep size {size}, burst {name})")
+                r = burst(a, lines)
+                report_burst(name, r, f" size {size}")
+                p99.setdefault(name, []).append((size, opened, r["p99"]))
+        for name, pts in p99.items():
+            (s0, o0, t0), (s1, o1, t1) = pts[0], pts[-1]
+            grow_in = (o1 or s1) / max(1, o0 or s0)
+            grow_t = max(t1, 0.01) / max(t0, 0.01)  # below 10 ms the ratio is noise
+            sup = grow_t > grow_in
+            results.append(f"superlinear {'yes' if sup else 'no'} burst {name}: p99 x{grow_t:.1f} for input x{grow_in:.1f} "
+                           + " ".join(f"[{s}:{t:.3f}s]" for s, _, t in pts))
+            if sup:
+                failed.append(f"burst {name}: p99 grows faster than the input (x{grow_t:.1f} for x{grow_in:.1f})")
+    else:
+        for i, (name, lines) in enumerate(bursts):
+            if setup_rows:
+                setup(a, setup_rows)
+            if setup_rows or i == 0:
+                opened, res = prefill(a, pre)
+                results.append(f"open items before burst: {opened}" + (f" (burst {name})" if len(bursts) > 1 else ""))
+                if opened == 0:
+                    codes = sorted({str(x[0]) for x in res})
+                    die("prefill opened no items: the measure would not represent the maximum load",
+                        result=f"open items before burst: 0 (prefill answered {','.join(codes)})")
+            report_burst(name, burst(a, lines))
+    artifacts = None
+    if a.csv:
+        with open(a.csv, "w") as f:
+            f.write("burst,seconds,code\n" + "".join(f"{n},{x:.4f},{c}\n" for n, x, c in csv))
+        artifacts = a.csv
+    out("fail" if failed else "ok", result=results, burst=bursts_out, note=notes or None,
+        failed=failed or None, artifacts=artifacts)
+    sys.exit(1 if failed else 0)
+
+
+main()

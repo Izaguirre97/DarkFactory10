@@ -1,0 +1,17 @@
+# ~/.config/systemd/user/df-boot.service  -- desktop PC with Docker Desktop, run user (not root).
+# df.env must say DF_SKIP_DOCKER=1 and HOME=/home/<user>.
+[Unit]
+Description=Dark factory: room daemon and seats after login (bandup, Docker Desktop)
+Wants=docker-desktop.service
+After=docker-desktop.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/dark-factory/df.env
+ExecStart=%h/.local/bin/df-boot.sh --env %h/.config/dark-factory/df.env
+RemainAfterExit=yes
+KillMode=process
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=default.target

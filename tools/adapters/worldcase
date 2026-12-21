@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""worldcase URL CASE   (quality case command for a package that ships a seeded stage simulator)
+worldcase --profiles N   prints "PROFILES name ..." (or "PROFILES none") of stage N's simulator, for the tools that
+                         generate worlds (readiness and case tools); the same switches and checks as a case
+
+Plays one seeded case of the package's own simulator against the service at URL, audits what the service
+reports, and prints as its last stdout line the JSON the quality tool (dfquality) reads:
+
+    {"value": LOSS, "valid": true|false, "max_latency_s": S, "bound": B, ...}
+
+Direction: min (a lower value is better). Use it as the quality tool's command:
+
+    dfquality --direction min --clamp --cmd 'worldcase {url} {case}' --cases DIR ...
+
+CASE is a JSON file:  {"stage": N, "seed": S, "profile": "NAME", "size": {...} | "largest"}
+  stage    required; the simulator module of that stage is loaded (DF_WORLD_MODULE, default world_{n})
+  seed     required, an integer
+  profile  optional; must be one of the module's PROFILES (refused when the module has none)
+  size     optional; keyword arguments of make_quarter (an object), or "largest" for the module's
+           largest(profile) sizes
+
+Simulator API used (nothing else of the package is read): make_quarter(seed, **size[, profile=]),
+Http(url) (with .slowest and .close()), World(case, http, stage).play() -> result with .loss,
+audit(world), WorldError. A module attribute bound(case) -> number, when it exists, gives "bound";
+otherwise "bound" is DF_WORLD_BOUND (default 0: no loss at all), or left out when DF_WORLD_BOUND=none.
+
+valid is false when the service broke a rule, answered late or misreported (WorldError), when it could not
+be reached, or when anything else stopped the play; "value" is then the loss counted until the stop (not
+comparable) and "reason" says why. The exit code is 0 whenever a JSON line was printed.
+
+Where the simulator lives (never copied: imported from the package in place):
+  DF_WORLD_DIR      folder holding the modules; default DF_PACKAGE/challenges/DF_TRACK/test
+  DF_WORLD_MODULE   module name pattern, {n} for the stage (default world_{n})
+  DF_WORLD_PYTHON   interpreter with the simulator's dependencies; default DF_PACKAGE/.venv/bin/python
+                    when the running one cannot import them
+  DF_WORLD_LIMIT    seconds: the answer-time limit handed to Http as its second argument, in place of the
+                    simulator's own (for fast readings with several cases played at once on a busy machine;
+                    the line then carries "limit": S and is no evidence of the stated limit)
+
+No lookahead: when DF_REPO is set (a seat), stage N is played only if the specification tool says it is open
+(dfspec N --open-check: every earlier stage is closed); otherwise the last line is ERROR and the exit code 3. When the
+specification tool answers STATUS error or exit 3, is missing, or does not answer within 60 s, the last line is
+"STATUS error stage order could not be checked: CAUSE", the exit code 3, and nothing is played (it fails closed).
+Without DF_REPO (the operator) there is no such check.
+The run's switch: with DF_SIMULATOR_USE=off (set by the operator before seatenv and mkjob) nothing is played:
+the last line is ERROR and the exit code 3.
+Errors in the case file or the setup: last line "ERROR ...", exit code 2. With --help: this text."""
+import importlib, json, os, shutil, subprocess, sys, time
+
+
+def error(msg, code=2):
+    print(f"ERROR {msg}")
+    sys.exit(code)
+
+
+def world_dir():
+    d = os.environ.get("DF_WORLD_DIR", "")
+    if d:
+        return d
+    pkg, track = os.environ.get("DF_PACKAGE", ""), os.environ.get("DF_TRACK", "")
+    if not pkg or not track:
+        error("set DF_WORLD_DIR, or DF_PACKAGE and DF_TRACK, to find the simulator")
+    return os.path.join(pkg, "challenges", track, "test")
+
+
+def reexec_with_package_python(missing):
+    """The simulator needs a library this interpreter lacks: run again under the package's interpreter."""
+    py = os.environ.get("DF_WORLD_PYTHON") or (os.path.join(os.environ["DF_PACKAGE"], ".venv", "bin", "python")
+                                               if os.environ.get("DF_PACKAGE") else "")
+    if os.environ.get("_WORLDCASE_REEXEC") or not py or not os.access(py, os.X_OK):
+        error(f"the simulator needs {missing}, missing here; set DF_WORLD_PYTHON to an interpreter that has it")
+    os.environ["_WORLDCASE_REEXEC"] = "1"
+    os.execv(py, [py, os.path.realpath(__file__)] + sys.argv[1:])
+
+
+OPEN_CHECK_S = 60   # MODELO_V12 §11.57 i: the answer time of dfspec --open-check
+
+
+def stage_open(n):
+    """(True, '') when stage n may be played: no DF_REPO, or `dfspec n --open-check` says it is open (MODELO_V12
+    §11.57 a, R-39: a visible argument, never an order through the environment; the specification tool's own
+    environment is this one, unchanged). (False, why) when it says the stage is not open. (None, cause) when the order
+    could not be checked: the specification tool answered STATUS error or exit 3 (its guard, its configuration), or
+    something else than ok/fail, or it cannot be found, or it does not answer within OPEN_CHECK_S seconds (§11.57 i:
+    fail closed; --open-check runs no preflight, so 60 s are plenty); the caller then plays nothing."""
+    repo = os.environ.get("DF_REPO", "")
+    if not repo or n <= 1:
+        return True, ""
+    spec = shutil.which("dfspec") or os.path.join(repo, "tools", "dfspec")
+    if not os.path.isfile(spec):
+        return None, "the specification tool (dfspec) is not on PATH nor in the repository's tools"
+    try:
+        p = subprocess.run([spec, str(n), "--open-check", "--repo", repo], capture_output=True, text=True,
+                           timeout=OPEN_CHECK_S)
+    except subprocess.TimeoutExpired:
+        return None, f"dfspec {n} --open-check did not answer within {OPEN_CHECK_S} s"
+    except OSError as e:
+        return None, f"dfspec {n} --open-check did not run ({type(e).__name__}: {e})"
+    lines = [l.strip() for l in (p.stdout + "\n" + p.stderr).splitlines() if l.strip()]
+    status = next((l for l in lines if l.startswith("STATUS")), "")
+    if p.returncode == 0 and status == "STATUS ok":
+        return True, ""
+    failed = next((l for l in lines if l.startswith("FAILED")), "").removeprefix("FAILED").strip()
+    if p.returncode == 1 and status == "STATUS fail" and failed:
+        return False, failed
+    cause = status.removeprefix("STATUS").strip() or failed or (lines[-1] if lines else "") or "no answer"
+    return None, f"dfspec {n} --open-check exit {p.returncode}: {cause}"
+
+
+def load_module(n):
+    """The simulator module of stage n, once the stage is open; exits with ERROR otherwise."""
+    ok, why = stage_open(n)
+    if ok is None:   # §11.57 a, i: the real cause, never "not open"; nothing is played (fail closed)
+        print(f"STATUS error stage order could not be checked: {why}; stage {n}'s simulator is not played")
+        sys.exit(3)
+    if not ok:
+        error(f"stage {n} is not open yet, its simulator is not played ({why})", 3)
+    d = world_dir()
+    if not os.path.isdir(d):
+        error(f"no simulator folder {d}")
+    sys.path.insert(0, d)
+    sys.dont_write_bytecode = True  # leave the package folder as it was (no __pycache__)
+    name = os.environ.get("DF_WORLD_MODULE", "world_{n}").replace("{n}", str(n))
+    try:
+        mod = importlib.import_module(name)
+    except ModuleNotFoundError as e:
+        if e.name == name:
+            error(f"no simulator module {name} in {d}")
+        reexec_with_package_python(e.name)
+    for attr in ("make_quarter", "Http", "World", "audit", "WorldError"):
+        if not hasattr(mod, attr):
+            error(f"simulator module {name} has no {attr}")
+    return mod
+
+
+def read_case(path):
+    try:
+        case = json.load(open(path))
+    except (OSError, ValueError) as e:
+        error(f"cannot read the case {path}: {e}")
+    if not isinstance(case, dict):
+        error("a case is a JSON object {stage, seed[, profile][, size]}")
+    unknown = sorted(set(case) - {"stage", "seed", "profile", "size", "note"})
+    if unknown:
+        error("unknown case field " + ", ".join(unknown))
+    for k in ("stage", "seed"):
+        if not isinstance(case.get(k), int) or isinstance(case.get(k), bool):
+            error(f"case field {k} must be an integer")
+    if case["stage"] < 1:
+        error("case field stage must be 1 or more")
+    if "profile" in case and not isinstance(case["profile"], str):
+        error("case field profile must be a name")
+    size = case.get("size", {})
+    if size != "largest" and not isinstance(size, dict):
+        error('case field size must be an object of make_quarter arguments or "largest"')
+    return case
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if args else 2)
+    if len(args) != 2:
+        error("usage: worldcase URL CASE")
+    if os.environ.get("DF_SIMULATOR_USE", "").strip().lower() == "off":   # the run's one switch (see --help)
+        error("the package's simulator is not used in this run (DF_SIMULATOR_USE=off): measure with cases and a model "
+              "of your own, built from the specification", 3)
+    if args[0] == "--profiles":
+        if not args[1].isdigit() or int(args[1]) < 1:
+            error("usage: worldcase --profiles N")
+        n = int(args[1])
+        mod = load_module(n)
+        print("PROFILES " + (" ".join(getattr(mod, "PROFILES", None) or []) or "none"))
+        sys.exit(0)
+    url, case_path = args
+    case = read_case(case_path)
+    n = case["stage"]
+    mod = load_module(n)
+    kw = {}
+    profiles = getattr(mod, "PROFILES", None)
+    if "profile" in case:
+        if not profiles:
+            error(f"stage {n}'s simulator takes no profile")
+        if case["profile"] not in profiles:
+            error(f"profile {case['profile']} is not one of stage {n}'s: {', '.join(profiles)}")
+        kw["profile"] = case["profile"]
+    size = case.get("size", {})
+    if size == "largest":
+        if not hasattr(mod, "largest"):
+            error(f"stage {n}'s simulator has no largest()")
+        size = mod.largest(case.get("profile"))
+    try:
+        quarter = mod.make_quarter(case["seed"], **size, **kw)
+    except (TypeError, ValueError) as e:
+        error(f"the simulator refuses the case: {e}")
+    bound = None
+    if callable(getattr(mod, "bound", None)):
+        bound = mod.bound(quarter)
+    else:
+        b = os.environ.get("DF_WORLD_BOUND", "0").strip()
+        if b.lower() != "none":
+            try:
+                bound = float(b) if "." in b else int(b)
+            except ValueError:
+                error(f"DF_WORLD_BOUND must be a number or none, not {b}")
+    started = time.monotonic()
+    relaxed = os.environ.get("DF_WORLD_LIMIT", "").strip()
+    if relaxed:
+        try:
+            relaxed = float(relaxed)
+            if not relaxed > 0:
+                raise ValueError
+        except ValueError:
+            error(f"DF_WORLD_LIMIT must be a number of seconds above 0, not {relaxed}")
+    http = mod.Http(url, relaxed) if relaxed else mod.Http(url)
+    played, valid, reason = None, True, None
+    try:
+        played = mod.World(quarter, http, n)
+        played.play()
+        mod.audit(played)
+    except Exception as e:  # noqa: BLE001  whatever the service does, the case is invalid and the rest still counts
+        valid = False
+        kind = "broke a rule" if isinstance(e, mod.WorldError) else "stopped"
+        reason = " ".join(f"{kind}: {type(e).__name__}: {e}".split())[:300]
+    finally:
+        try:
+            http.close()
+        except Exception:  # noqa: BLE001
+            pass
+    result = getattr(played, "result", None) if played is not None else None
+    loss = getattr(result, "loss", None)
+    out = {"value": loss if isinstance(loss, (int, float)) else 0, "valid": valid,
+           "max_latency_s": round(float(getattr(http, "slowest", 0.0) or 0.0), 4)}
+    if bound is not None:
+        out["bound"] = bound
+    if reason:
+        out["reason"] = reason
+    out.update(stage=n, seed=case["seed"], calls=getattr(http, "calls", None),
+               seconds=round(time.monotonic() - started, 1), mode=os.environ.get("DF_QUALITY_MODE", ""))
+    if "profile" in kw:
+        out["profile"] = kw["profile"]
+    if relaxed:
+        out["limit"] = relaxed
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

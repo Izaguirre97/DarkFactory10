@@ -1,0 +1,32 @@
+#!/bin/bash
+# install-hooks REPO : pre-commit and commit-msg hooks of the factory.
+# Every commit must come through dfcommit (it sets DF_SEAT and the seat identity SEAT@factory.local, which a seat's own
+# shell cannot set); ownership, closed stages
+# and work-message headers are checked again here so no path around the tool exists.
+# The pre-commit hook also holds "define before code": a builder commit in stage-N/ (outside tests/)
+# needs "Defined: stage N" in plan/stage-N.md, except the unchanged copy of the previous stage.
+# It also holds the stage folder after a READY of the builder: no builder commit in stage-N/ until that READY has its
+# verdict or a later READY replaces it (MODELO_V12 §11.55(b)); dfcommit refuses the same.
+# A refusal is exit code 10 of _hook.py. Any other failure of the hook itself (missing file, crash)
+# lets the commit pass with a WARN: the hook never stops a run because of its own fault.
+set -e
+REPO=${1:?usage: install-hooks REPO}
+TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+H=$(git -C "$REPO" rev-parse --absolute-git-dir)/hooks
+mkdir -p "$H"
+cat > "$H/pre-commit" <<HOOK
+#!/bin/bash
+python3 "$TOOLS/_hook.py" pre-commit; rc=\$?
+[ \$rc = 10 ] && exit 1
+[ \$rc != 0 ] && echo "WARN pre-commit hook could not run (rc=\$rc); commit allowed" >&2
+exit 0
+HOOK
+cat > "$H/commit-msg" <<HOOK
+#!/bin/bash
+python3 "$TOOLS/_hook.py" commit-msg "\$1"; rc=\$?
+[ \$rc = 10 ] && exit 1
+[ \$rc != 0 ] && echo "WARN commit-msg hook could not run (rc=\$rc); commit allowed" >&2
+exit 0
+HOOK
+chmod +x "$H/pre-commit" "$H/commit-msg"
+echo "STATUS ok"; echo "HOOKS $H"

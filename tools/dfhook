@@ -1,0 +1,1080 @@
+#!/usr/bin/env python3
+"""dfhook header|holdout|denied|commit|open   Claude Code hooks of the seats (written by seatenv into each seat's settings).
+
+    header   PreToolUse on every room-send tool (jam_send, jam_reply_to_message, any jam tool that sends or replies
+             except jam_no_reply), every seat: the first line of the message must be the header the message tool
+             (dfmsg) writes, from the right sender, and the second line the literal seat handles the kind goes to.
+    holdout  PreToolUse on Read|Grep|Glob|Bash, builder only: no read or listing of a path the factory reserves to
+             the verifier or the auditor (verification/, audit/, stage-N/tests/ of an open stage), except what is
+             shared: the statement list, the evaluation note, the files of VERDICT and AUDIT commits, the tests of a
+             closed stage, and a path inside such a folder that another seat handed over (named in a shared document
+             or in a message that reached the seat).
+    denied   PreToolUse on Bash (and on Write, Edit, MultiEdit, NotebookEdit for the receipts folder), every seat: no shell command that reaches a denied folder (DFHOOK_DENY, written by
+             seatenv: the package's challenges and the folders of DF_DENY_READ) through a variable, a relative path,
+             "~", a glob or a link; the permission rules deny the same folders as written. What cannot be resolved
+             (a command substitution, an unknown variable) passes. Also refused: a command that reaches the
+             receipts folder (<git dir>/df: only the tools write it), and one that sets DF_LOCK_HELD, DF_LOCK_CLASS...
+             or DF_LOCK_HOLDER_PID, or calls dflock with a --class other than 3 (the tools set the class).
+    open     SessionStart (startup, resume, ...), every seat: the seat's open work, from git and the receipts only
+             (`dfwatch --open SEAT` on DF_REPO), given as additional context at its start or relaunch (MODELO_V12 R-09,
+             §11.4-5): the one thing a relaunched seat receives. Nothing from the room, nothing written by a person.
+    commit   PostToolUse on Bash|Edit|Write, builder only: a reminder (additional context, never a refusal) when a
+             stage is open, stage or plan files are uncommitted, the builder is not waiting for a verdict, and its
+             last own commit is ten minutes old or more; at most once every ten minutes.
+
+Hook contract (Claude Code hooks reference): stdin is one JSON object (tool_name, tool_input, cwd, session_id,
+transcript_path, ...). A refusal is exit 0 with {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+"permissionDecision": "deny", "permissionDecisionReason": REASON}}; the call does not run and the seat reads REASON.
+A reminder is exit 0 with {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": TEXT}}.
+Passing is exit 0 and no output.
+FAILS OPEN: any internal error, unreadable input or missing environment passes (exit 0, nothing printed). The hook
+never exits 2 and prints at most one JSON object, so a fault of its own cannot stop a run.
+Environment: DF_SEAT, DF_REPO (from seatenv); DFHOOK_STATE, the folder of its small state files (default: the
+repository's git folder, df/hook); DF_NOW replaces the clock (tests); DFHOOK_OFF=1 turns every check off;
+DFHOOK_DEBUG=FILE appends internal errors to FILE (never to the output).
+The decisions are pure functions; the grammar and the ownership table come from _dflib, as dfmsg and dfcommit use them."""
+import fnmatch
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _dflib as L
+    from _dflib import HEADER, KINDS as _KINDS, SEATS, owner_ok
+except Exception:  # noqa: BLE001  without the shared grammar every check passes (fail open)
+    L = HEADER = owner_ok = None
+    _KINDS, SEATS = (), ("lead", "builder", "verifier", "auditor")
+
+# ----------------------------------------------------------------------------- room messages
+# Loose shapes, only to name the fault precisely; the valid form is HEADER of _dflib (what dfmsg prints).
+LOOSE = re.compile(r"^(?P<kind>[A-Z][A-Z_-]*(?: [A-Z][A-Z_-]*)?) stage (?P<stage>\S+)(?P<tail>.*)$")
+MENTION_TOKEN = re.compile(r"@\[\[[0-9a-f-]{36}\]\]")  # the platform's own mention, put in front of a reply
+HANDLE = re.compile(r"@[\w.\-]+/(?P<name>[\w.\-]+)")
+KINDS = {  # sender(s), the seats the second line names (as dfmsg prints it), revision form
+    "STAGE": (("lead",), ("builder", "verifier", "auditor"), "full_or_none"),
+    "READY": (("builder",), ("verifier", "auditor", "lead"), "full"),
+    "VERDICT": (("verifier",), ("builder", "lead", "auditor"), "full"),
+    "AUDIT": (("auditor",), ("verifier", "builder", "lead"), "full"),
+    "NOTE": (SEATS, (), "full_or_none"),
+    "REPORT": (("lead",), ("builder", "verifier", "auditor"), "full_or_none"),
+}
+MESSAGE_KEYS = ("body", "text", "message", "content")
+# A room-send tool: a tool of a jam server (mcp__jam__..., or mcp__plugin_X_jam__... from a plugin) that sends or
+# replies. jam_no_reply sends nothing and is never checked. seatenv's matcher is the same expression.
+SEND_TOOL = re.compile(r"^mcp__(?:.+_)?jam__(?!jam_no_reply$)\w*(?:send|reply)\w*$")
+SEND_MATCHER = SEND_TOOL.pattern
+
+
+def is_send_tool(name):
+    return isinstance(name, str) and bool(SEND_TOOL.match(name))
+
+
+# ----------------------------------------------------------------------------- holdout
+# Reserved to other seats: the folders owner_ok (the factory's ownership table) gives to the verifier or the auditor.
+# HOLD_PATH finds such paths in a shell command; is_guarded decides with owner_ok itself.
+RESERVED_TO = ("verifier", "auditor")
+HOLD_PATH = re.compile(r"(?<![\w.-])(?P<p>(?:(?:verification|audit)/|stage-[0-9]+/tests(?=/|[^\w.-]|$))"
+                       r"[^\s\"'`|;&()<>,\\]*)")
+BARE_DIR = re.compile(r"^(?P<pre>.*/)?(?P<p>verification|audit)/?$")
+TESTS = re.compile(r"^stage-(?P<n>[0-9]+)/tests(?:/|$)")
+FOLDER_NAME = re.compile(r"^(?:verification|audit|audit/stage-[0-9]+|stage-[0-9]+/tests)/?$")
+SHARED_GLOBS = (re.compile(r"^verification/statements-[0-9][^/]*\.md$"),
+                re.compile(r"^audit/stage-[0-9][^/]*/evaluation\.md$"))
+NOT_READ_COMMANDS = {"rm", "rmdir", "mkdir", "echo", "printf", "cd", "pushd"}
+PATHLIKE = re.compile(r"^[\w./*?\[\]{}@+,:~-]+$")
+READERS = {"ls", "find", "tree", "du", "grep", "egrep", "fgrep", "rg", "ag", "cat", "head", "tail", "less", "more", "sed",
+           "awk", "cut", "sort", "uniq", "wc", "diff", "cmp", "file", "stat", "jq", "python", "python3", "node", "bash",
+           "sh", "cp", "tar", "zip", "md5sum", "sha256sum", "xxd", "od", "strings", "nl", "tac", "open", "vim", "nano"}
+LISTERS = {"ls", "find", "tree", "du", "grep", "egrep", "rg", "ag"}  # read their cwd when given no path
+NOT_READ_GIT = {"add", "reset", "rm", "commit"}  # git subcommands that name a path without showing it
+MESSAGE_COMMANDS = {"dfcommit", "dfmsg"}  # their arguments are a message and paths to commit, not reads
+NOT_READ_PREFIXES = ("--exclude=", "--exclude ", "-x ", ":(exclude)", ":!", "-m ", "--message ", "--message=")
+FILE_WRITERS = {"cat", "tee"}
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*\\?(['\"]?)([A-Za-z_][A-Za-z_0-9]*)\1")
+
+
+# ============================================================================= pure decisions
+def message_text(tool_input):
+    if not isinstance(tool_input, dict):
+        return None
+    for k in MESSAGE_KEYS:
+        if isinstance(tool_input.get(k), str):
+            return tool_input[k]
+    return None
+
+
+def check_header(text, seat, is_reply=False, handles=None):
+    """Problems of a room message as (code, explanation); an empty list means valid. HANDLES is {handle: seat}
+    from the mandates (the literal handles); without it a handle counts by its name's seat suffix."""
+    if text is None or HEADER is None:
+        return []  # no message field we know, or no grammar: not ours to judge (fail open)
+    first = text.split("\n")[0].strip()
+    m = HEADER.match(first)
+    if not m:
+        later = next((l.strip() for l in text.split("\n")[1:6] if HEADER.match(MENTION_TOKEN.sub("", l).strip())), None)
+        lm = LOOSE.match(first)
+        if lm and lm["kind"] in KINDS:
+            return [("HDR-FORM", f"the first line '{first[:80]}' is not exactly a header: nothing may follow "
+                                 f"'{lm['kind']} stage N rev FULLHASH|none{' PASS|BLOCK' if lm['kind'] == 'VERDICT' else ''}'"
+                                 f"; move the rest to the next lines")]
+        if lm:
+            return [("HDR-KIND", f"'{lm['kind']}' is not a message kind; kinds: {', '.join(KINDS)}")]
+        if later or HEADER.match(MENTION_TOKEN.sub("", first).strip()):
+            return [("HDR-POSITION", "the header must be the very first line, with the @handles on the line after it")]
+        return [("HDR-MISSING", f"the first line '{first[:80]}' is not a header")]
+    kind, rev, outcome = m.group(1), m.group(3), m.group(5)
+    out = []
+    senders, to, revform = KINDS[kind]
+    if rev is None and kind != "NOTE":
+        out.append(("HDR-FORM", f"{kind} carries 'rev FULLHASH' or 'rev none'"))
+    elif revform == "full" and rev == "none":
+        out.append(("HDR-FORM", f"{kind} carries the full 40-character revision, not none"))
+    if (kind == "VERDICT") != bool(outcome):
+        out.append(("HDR-FORM", "only VERDICT ends with PASS or BLOCK, and VERDICT always does"))
+    if seat in SEATS and seat not in senders:
+        out.append(("SENDER", f"{kind} is sent by the {'/'.join(senders)}, not by the {seat}"))
+    found = [h.group(0).rstrip(".-") for h in HANDLE.finditer(text)]
+    if handles:  # the literal seat handles of the run: a mistyped handle mentions nobody
+        named = {handles[h] for h in found if h in handles}
+        bad = [h for h in found if h not in handles and seat_of_handle(h.split("/")[-1])]
+        if bad:
+            out.append(("MENTION", f"{', '.join(bad[:3])} is not a seat handle of this run; seats: {' '.join(sorted(handles))}"))
+    else:
+        named = {seat_of_handle(h["name"]) for h in HANDLE.finditer(text)} - {None}
+    if to and not MENTION_TOKEN.search(text):
+        miss = [s for s in to if s not in named]
+        if miss and not is_reply:  # a reply: the platform mentions the replied-to author, whom we cannot see
+            out.append(("MENTION", f"{kind} goes to {', '.join(to)}; missing handle(s) for {', '.join(miss)} on the second line"))
+    if is_reply and not named and not MENTION_TOKEN.search(text):
+        out.append(("HDR-POSITION", "a reply with no @handle gets the replied-to seat's mention put in front of "
+                                    "the header; put the @handle(s) on the second line"))
+    return out
+
+
+def seat_of_handle(name):
+    for s in SEATS:
+        if name == s or name.endswith("-" + s) or name.endswith("/" + s):
+            return s
+    return None
+
+
+def header_reason(problems):
+    lines = [f"Room message refused by the header hook ({', '.join(sorted({c for c, _ in problems}))}); nothing was sent:"]
+    lines += [f"- {e}" for _, e in problems]
+    lines.append("Form: first line alone 'KIND stage N rev FULLHASH|none' (VERDICT adds PASS|BLOCK; a NOTE may leave out "
+                 "the rev), second line the @handles, prose after. Kinds: " + ", ".join(KINDS) + ". "
+                 "`dfmsg KIND N` prints the first line and the handles. A reply is a message too; with nothing to add, "
+                 "use jam_no_reply. Fix the text and send it again.")
+    return "\n".join(lines)
+
+
+def strip_file_heredocs(cmd):
+    """Drop the bodies of here-documents that only write a file (cat > f <<EOF): content, not a read."""
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(line):
+            words = [w for w in re.split(r"[;&|(]", line[:m.start()])[-1].split() if "=" not in w]
+            drop = bool(words) and os.path.basename(words[0]) in FILE_WRITERS and "|" not in line[m.end():]
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                if not drop:
+                    out.append(lines[i])
+                i += 1
+            if i < len(lines):
+                out.append(lines[i])
+                i += 1
+    return "\n".join(out)
+
+
+def _norm(p):
+    return os.path.normpath(p)
+
+
+def rel_to_repo(path, base, repo):
+    """Path relative to the repository root if PATH (relative to BASE) lies inside it, else None."""
+    if not repo:
+        return None
+    full = _norm(path if path.startswith("/") else os.path.join(base or repo, path))
+    repo = _norm(repo)
+    if full == repo:
+        return ""
+    if full.startswith(repo + "/"):
+        return full[len(repo) + 1:]
+    return None
+
+
+def is_guarded(rel):
+    """A repository path the factory reserves to the verifier or the auditor (their folders, whole or in part)."""
+    if not rel or owner_ok is None or rel.startswith("../"):
+        return False
+    return any(owner_ok(s, rel) for s in RESERVED_TO)
+
+
+def is_shared(rel, shared):
+    """shared = {"files": set of repo paths (VERDICT/AUDIT commit files), "closed": set of closed stages,
+                 "named": set of repo paths another seat handed over in a message}"""
+    rel = rel.rstrip("/")
+    if any(g.match(rel) for g in SHARED_GLOBS):
+        return True
+    mt = TESTS.match(rel + "/") if re.match(r"^stage-[0-9]+/tests$", rel) else TESTS.match(rel)
+    if mt and int(mt["n"]) in shared.get("closed", ()):
+        return True
+    if rel in shared.get("files", ()):
+        return True
+    return any(rel == q.rstrip("/") or rel.startswith(q.rstrip("/") + "/") for q in shared.get("named", ())
+               if not FOLDER_NAME.match(q))  # naming a whole folder (ownership) hands nothing over
+
+
+def _strip_all_heredocs(text):
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(line):
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                out.append("")  # keep line count, drop content
+                i += 1
+    return "\n".join(out)
+
+
+def _cd_events(text):
+    """(position, group stack, directory) of each `cd DIR` at a command start, outside quotes; a group is a ( ) or
+    $( ) subshell, whose cd does not outlive it. Here-document bodies are ignored."""
+    t = _strip_all_heredocs(text)
+    ev, stack, gid, q, i, n = [], [], 0, None, 0, len(t)
+    start = True
+    while i < n:
+        c = t[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+            i += 1
+            continue
+        if c in "'\"":
+            q, start = c, False
+        elif c == "\\":
+            i += 1
+        elif c == "(":
+            gid += 1
+            stack.append(gid)
+            start = True
+        elif c == ")":
+            if stack:
+                stack.pop()
+            start = False
+        elif c in ";&|\n{":
+            start = True
+        elif c in " \t":
+            pass
+        else:
+            if start:
+                m = re.match(r"cd(?:\s+(\"[^\"]*\"|'[^']*'|[^\s;&|)]+))?(?=[\s;&|)]|$)", t[i:])
+                if m:
+                    ev.append((i, tuple(stack), (m.group(1) or "~").strip("'\"")))
+            start = False
+        i += 1
+    return ev, stack
+
+
+def _simple_commands(text):
+    """[(words, position)] of each simple command, quotes removed (shlex); a quoted word keeps its spaces, so code
+    passed to an interpreter never looks like a path. Unparseable text gives [] (fail open)."""
+    import shlex
+    try:
+        lx = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+        lx.whitespace_split = True
+        lx.commenters = "#"
+        toks = list(lx)
+    except ValueError:
+        return []
+    out, cur, pos = [], [], 0
+    for t in toks:
+        if t and set(t) <= set(";&|()"):
+            if cur:
+                out.append((cur, pos))
+            cur = []
+            continue
+        if t and set(t) <= set("<>"):
+            cur.append(t)  # a redirection: the next word is its target
+            continue
+        if not cur:
+            i = text.find(t, pos)
+            pos = i if i >= 0 else pos
+        cur.append(t)
+    if cur:
+        out.append((cur, pos))
+    # drop redirection targets
+    clean = []
+    for words, p in out:
+        w2, skip = [], False
+        for w in words:
+            if skip:
+                skip = False
+                continue
+            if set(w) <= set("<>"):
+                skip = True
+                continue
+            w2.append(w)
+        clean.append((w2, p))
+    return clean
+
+
+def _stack_at(text, pos):
+    t = _strip_all_heredocs(text[:pos])
+    stack, gid, q, i = [], 0, None, 0
+    while i < len(t):
+        c = t[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            i += 1
+        elif c == "(":
+            gid += 1
+            stack.append(gid)
+        elif c == ")" and stack:
+            stack.pop()
+        i += 1
+    return tuple(stack)
+
+
+def _apply_cd(d, arg):
+    if "$" in arg or "`" in arg or arg.startswith("~") or arg == "-":
+        return None  # unknown
+    if arg.startswith("/"):
+        return _norm(arg)
+    return _norm(os.path.join(d, arg)) if d else None
+
+
+def _all_shared(rel, shared):
+    """A guarded folder whose files are all shared (a hand-over folder, say) hides nothing: listing it is not a read
+    of anything held out. shared["tree"](rel) gives the repository files under REL (None if unknown)."""
+    tree = shared.get("tree")
+    if not callable(tree):
+        return False
+    files = tree(rel)
+    return files is not None and all(is_shared(f, shared) for f in files)
+
+
+def _effective_cwd(text, upto, cwd):
+    """Directory a word at UPTO runs in: the session cwd plus the cd's of the enclosing groups before it."""
+    ev, _ = _cd_events(text)
+    here = _stack_at(text, upto)
+    d = cwd
+    for pos, st, arg in ev:
+        if pos < upto and here[:len(st)] == st:
+            d = _apply_cd(d, arg)
+            if d is None:
+                return None
+    return d
+
+
+def cwd_after(text, cwd):
+    """The session cwd after the command (top-level cd's only), or the old one if unknown."""
+    ev, _ = _cd_events(text)
+    d = cwd
+    for pos, st, arg in ev:
+        if not st:
+            d = _apply_cd(d, arg)
+            if d is None:
+                return cwd
+    return d
+
+
+def _not_a_read(text, start):
+    before = text[:start].rstrip("'\"")
+    if any(before.endswith(p) for p in NOT_READ_PREFIXES):
+        return True
+    line = before.split("\n")[-1]
+    if re.search(r"(^|\s)#", line) and line.count("'") % 2 == 0 and line.count('"') % 2 == 0:
+        return True  # a comment
+    words = [w for w in re.split(r"[;&|(\n]", before)[-1].split() if "=" not in w]
+    if words and os.path.basename(words[0]) in NOT_READ_COMMANDS | MESSAGE_COMMANDS:
+        return True
+    if len(words) >= 2 and os.path.basename(words[0]) == "git":
+        sub = next((w for w in words[1:] if not w.startswith("-")), "")
+        if sub in NOT_READ_GIT:
+            return True
+    return False
+
+
+def _token_prefix(text, start):
+    """The part of the shell word before START (e.g. '/abs/repo/' or 'product/')."""
+    i = start
+    while i > 0 and not re.match(r"[\s\"'`|;&()<>,=]", text[i - 1]):
+        i -= 1
+    return text[i:start]
+
+
+WRAPPERS = {"time", "nohup", "command", "exec", "sudo", "timeout", "nice", "ionice", "stdbuf", "env", "dflock", "setsid", "chronic"}
+WRAPPER_VALUE = {"timeout": {"-s", "--signal", "-k", "--kill-after"}, "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n"},
+                 "env": {"-u", "--unset", "-C", "--chdir"}, "stdbuf": {"-i", "-o", "-e"}, "dflock": {"--label", "--max"}}
+RUNNERS = {"pytest", "py.test", "nose2", "nosetests", "tox"}
+RUNNER_VALUE = {"-k", "-m", "-p", "-o", "-c", "-W", "-n", "--rootdir", "--deselect", "--ignore", "--ignore-glob", "--confcutdir",
+                "--junitxml", "--basetemp", "--maxfail", "--tb", "--durations", "--color", "-t", "--top-level-directory", "--pattern"}
+
+
+def _unwrap(words):
+    """The command a wrapper runs (timeout 500 dflock --label x -- python3 ... -> python3 ...): leading assignments,
+    then each known wrapper with its own options, are dropped. Unknown shapes are returned as they are."""
+    words = list(words)
+    for _ in range(8):
+        while words and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0]):
+            words = words[1:]
+        if not words:
+            return words
+        c = os.path.basename(words[0])
+        if c not in WRAPPERS:
+            return words
+        rest, takes = words[1:], WRAPPER_VALUE.get(c, set())
+        if c == "dflock" and "--" in rest:
+            words = rest[rest.index("--") + 1:]
+            continue
+        while rest and (rest[0].startswith("-") or (c == "env" and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", rest[0]))):
+            rest = rest[2:] if rest[0] in takes else rest[1:]
+        if c == "timeout" and rest:
+            rest = rest[1:]   # the duration
+        words = rest
+    return words
+
+
+def _runner_targets(words):
+    """Where a test run starts reading from: the folders, files or modules it names, "." for a discovery with no
+    start; None when the command is not a test run."""
+    c, args = os.path.basename(words[0]), list(words[1:])
+    kind = None
+    if re.match(r"^python[\d.]*$", c) or c == "coverage":
+        if c == "coverage" and args[:1] == ["run"]:
+            args = args[1:]
+        if "-m" not in args:
+            return None
+        i = args.index("-m")
+        mod, args = (args[i + 1] if i + 1 < len(args) else ""), args[i + 2:]
+        kind = "unittest" if mod == "unittest" else "runner" if mod in RUNNERS | {"nose"} else None
+    elif c in RUNNERS:
+        kind = "runner"
+    if kind is None:
+        return None
+    start, plain, skip = None, [], False
+    for i, w in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if w in ("-s", "--start-directory") and kind == "unittest":
+            start = args[i + 1] if i + 1 < len(args) else None
+            skip = True
+        elif w.startswith("--start-directory="):
+            start = w.split("=", 1)[1]
+        elif w in RUNNER_VALUE:
+            skip = True
+        elif not w.startswith("-"):
+            plain.append(w)
+    if kind == "unittest":
+        if plain[:1] == ["discover"]:
+            return [start or (plain[1] if len(plain) > 1 else ".")]
+        if not plain:
+            return ["."]
+        return [w if ("/" in w or w.endswith(".py")) else w.replace(".", "/") for w in plain if PATHLIKE.match(w)]
+    return [w.split("::")[0] for w in plain if PATHLIKE.match(w.split("::")[0])] or ["."]
+
+
+def _test_folders(rel, repo):
+    """The reserved test folders a test run started at REL reaches: REL itself when it lies in one, the tests folder
+    of a stage folder, every stage's tests folder from the repository root."""
+    if rel == "" or rel == ".":
+        try:
+            return sorted(f"{d}/tests" for d in os.listdir(repo) if re.match(r"^stage-[0-9]+$", d) and os.path.isdir(os.path.join(repo, d, "tests")))
+        except OSError:
+            return []
+    if re.match(r"^stage-[0-9]+$", rel):
+        return [rel + "/tests"]
+    return [rel] if TESTS.match(rel) or TESTS.match(rel + "/") else []
+
+
+def holdout_hits(tool_name, tool_input, cwd, repo, shared):
+    """Guarded repository paths this call reads that are not shared: list of (rel_path, context)."""
+    if not repo or not isinstance(tool_input, dict):
+        return []
+    hits = []
+    if tool_name == "Read" or tool_name == "NotebookRead":
+        p = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if isinstance(p, str):
+            rel = rel_to_repo(p, cwd, repo)
+            if is_guarded(rel) and not is_shared(rel, shared) and not _all_shared(rel, shared):
+                hits.append((rel, p))
+        return hits
+    if tool_name in ("Grep", "Glob"):
+        base = tool_input.get("path") if isinstance(tool_input.get("path"), str) else cwd
+        cands = [base] if tool_name == "Grep" else []
+        pat = tool_input.get("pattern") if tool_name == "Glob" else tool_input.get("glob")
+        if isinstance(pat, str) and pat:
+            stem = re.split(r"[*?\[{]", pat)[0]
+            cands.append(os.path.join(base or "", stem) if not stem.startswith("/") else stem)
+        for c in cands:
+            if not isinstance(c, str):
+                continue
+            rel = rel_to_repo(c.rstrip("/") or "/", cwd, repo)
+            if is_guarded(rel) and not is_shared(rel, shared) and not _all_shared(rel, shared):
+                hits.append((rel, c))
+                break
+        return hits
+    if tool_name not in ("Bash", "bash"):
+        return hits
+    cmd = tool_input.get("command")
+    if not isinstance(cmd, str):
+        return hits
+    text = strip_file_heredocs(cmd)
+    try:  # a path written through a variable the command sets, or the seat's environment gives, is that path
+        text = expand_vars(text, {k: os.environ[k] for k in ("HOME", "DF_REPO", "TMPDIR") if os.environ.get(k)})
+    except Exception:  # noqa: BLE001
+        pass
+    seen = set()
+    for mm in HOLD_PATH.finditer(text):
+        raw = mm["p"].split("::")[0].rstrip(".,:;")
+        if _not_a_read(text, mm.start()):
+            continue
+        pre = _token_prefix(text, mm.start())
+        base = _effective_cwd(text, mm.start(), cwd)
+        if pre.startswith("~") or "$" in pre:
+            continue  # cannot resolve: fail open
+        if pre:
+            rel = rel_to_repo(pre + raw, base or repo, repo) if (pre.startswith("/") or base) else None
+        else:
+            rel = rel_to_repo(raw, base or repo, repo)  # unknown cwd: assume the repository root
+        if rel is None:
+            continue
+        if re.search(r"[*?\[]", rel) and any(fnmatch.fnmatchcase(f, rel) for f in shared.get("files", ())):
+            continue  # a glob that names shared files (ls verification/verdict-4*)
+        rel = re.split(r"[*?\[{]", rel)[0].rstrip("/") or rel
+        if not is_guarded(rel) or is_shared(rel, shared) or _all_shared(rel, shared):
+            continue
+        if rel not in seen:
+            seen.add(rel)
+            hits.append((rel, " ".join(text[max(0, mm.start() - 40):mm.end() + 20].split())))
+    # words of each simple command: a whole guarded folder named as an argument (ls verification), and relative
+    # paths of a command that runs inside a guarded folder (cd audit/stage-2 && ls oracle)
+    for seg, start in _simple_commands(_strip_all_heredocs(text)):
+        words = _unwrap(list(seg))
+        if not words:
+            continue
+        cmdw = os.path.basename(words[0])
+        if cmdw in NOT_READ_COMMANDS or cmdw in ("git", "dfcommit", "dfstage", "dfgate", "dfcheck", "dfmsg", "kill", "sleep"):
+            continue
+        nonopt = [w for w in words[1:] if not w.startswith("-") and not re.match(r"^\d*[<>]", w)]
+        if cmdw in ("grep", "egrep", "fgrep", "rg", "ag") and not any(w in ("-e", "-f") or w.startswith(("--regexp", "--file")) for w in words[1:]):
+            nonopt = nonopt[1:]   # the pattern, whatever it looks like; the words after it are what is read
+        pos = [w for w in nonopt if PATHLIKE.match(w)]
+        base = _effective_cwd(text, start, cwd)
+        if base is None:
+            continue
+        # a test run reads every test folder under the folder it starts from (a discovery from the stage folder)
+        for w in _runner_targets(words) or []:
+            rel = rel_to_repo(w, base, repo)
+            if rel is None:
+                continue
+            for cand in _test_folders(rel.rstrip("/"), repo):
+                if cand in seen or not is_guarded(cand) or is_shared(cand, shared) or _all_shared(cand, shared):
+                    continue
+                seen.add(cand)
+                hits.append((cand, " ".join(seg)[:100]))
+        in_guard = is_guarded(rel_to_repo(base, base, repo)) and cmdw in READERS
+        targets = list(pos)
+        if in_guard and not pos and cmdw in LISTERS:
+            targets = ["."]
+        for w in targets:
+            bm = BARE_DIR.match(w)
+            if not (bm or in_guard or cmdw in READERS):
+                continue
+            rel = rel_to_repo(w, base, repo)
+            if rel is None:
+                continue
+            full = rel
+            rel = re.split(r"[*?\[{]", rel)[0].rstrip("/") or rel
+            if not is_guarded(rel) or rel in seen or is_shared(rel, shared) or _all_shared(rel, shared):
+                continue
+            if re.search(r"[*?\[]", full) and any(fnmatch.fnmatchcase(f, full) for f in shared.get("files", ())):
+                continue
+            seen.add(rel)
+            hits.append((rel + ("/" if rel in ("verification", "audit") else ""), " ".join(seg)[:100]))
+    return hits
+
+
+def named_in(text):
+    """Guarded paths a text names inside a folder (a whole folder named hands nothing over)."""
+    return {q for q in (mm["p"].split("::")[0].rstrip(".,:;") for mm in HOLD_PATH.finditer(text or ""))
+            if not FOLDER_NAME.match(q)}
+
+
+def is_doc(rel):
+    """Shared documents whose text can hand a path over: statement lists, evaluation notes, VERDICT/AUDIT .md files."""
+    return rel.endswith(".md")
+
+
+def holdout_reason(hits):
+    paths = ", ".join(h[0] for h in hits[:4])
+    return (f"Refused by the holdout hook: {paths} is held out from the builder; nothing was read. The builder never "
+            "opens or lists verification/, audit/ or stage-N/tests/ of an open stage. Shared with you: "
+            "verification/statements-N.md, audit/stage-N/evaluation.md, the files of VERDICT and AUDIT commits, the tests "
+            "of a closed stage, and a path inside such a folder that another seat's message or shared document names. "
+            "A test run that starts at a folder holding such tests (a discovery from the stage folder or the repository) "
+            "reads them too: start it at your own test folder. Use those, or ask in a NOTE.")
+
+
+# ----------------------------------------------------------------------------- denied folders (every seat)
+# The seat's permission rules deny a shell command that names a denied folder (the package's challenges, the folders
+# of DF_DENY_READ) as written. This hook denies the same folders as the command reaches them: through a variable set
+# in the command or in the seat's environment, a relative path from the directory the command runs in, "~", a glob,
+# a link. What it cannot resolve (a command substitution, a variable it does not know) passes: fail open.
+VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}|\$([A-Za-z_][A-Za-z_0-9]*)")
+ASSIGN = re.compile(r"(?:^|(?<=[\s;&|(]))(?:(?:export|local|readonly|declare(?:\s+-\w+)*)\s+)?([A-Za-z_][A-Za-z_0-9]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+
+
+def expand_vars(text, table):
+    """TEXT with $NAME and ${NAME} replaced where the value is known: from TABLE (the seat's environment) and from the
+    assignments of the command itself, in order. An unknown name is left as it is."""
+    table = dict(table)
+    sub = lambda t: VAR.sub(lambda m: table.get(m.group(1) or m.group(2), m.group(0)), t)
+    out, pos = [], 0
+    for m in ASSIGN.finditer(text):
+        out.append(sub(text[pos:m.end()]))
+        pos = m.end()
+        table[m.group(1)] = sub(m.group(2).strip("\"'"))
+    out.append(sub(text[pos:]))
+    return "".join(out)
+
+
+def denied_roots(env=None):
+    env = os.environ if env is None else env
+    return [os.path.realpath(x) for x in (env.get("DFHOOK_DENY") or "").split(":") if x.startswith("/")]
+
+
+def denied_hits(cmd, cwd, roots, env=None):
+    """Denied folders a shell command reaches: [(root, word)]. ROOTS are real absolute paths."""
+    import glob
+    if not roots or not isinstance(cmd, str):
+        return []
+    env = os.environ if env is None else env
+    table = {k: env[k] for k in ("HOME", "DF_PACKAGE", "DF_REPO", "DF_TRACK", "DF_MATERIAL_DIR", "TMPDIR", "USER") if env.get(k)}
+    table["PWD"] = cwd or ""
+    text = expand_vars(strip_file_heredocs(cmd), table)
+    home = table.get("HOME", "")
+    inside = lambda p, root: p == root or p.startswith(root.rstrip("/") + "/")
+    hits, seen = [], set()
+    for seg, start in _simple_commands(_strip_all_heredocs(text)):
+        base = _effective_cwd(text, start, cwd)
+        for w in seg:
+            m = re.match(r"^(?:[A-Za-z_][A-Za-z_0-9]*|--?[\w-]+)=(.*)$", w)
+            w = m.group(1) if m else w
+            if w.startswith("~/") or w == "~":
+                w = home + w[1:] if home else w
+            if not w or "$" in w or "`" in w or len(w) > 4096 or "\n" in w:
+                continue
+            if not w.startswith("/"):
+                if base is None or not (w.startswith(".") or "/" in w or os.path.lexists(os.path.join(base, w))):
+                    continue
+                w = os.path.join(base, w)
+            cands = [w]
+            if re.search(r"[*?\[]", w):
+                try:
+                    cands = glob.glob(w)[:200] or [re.split(r"[*?\[]", w)[0]]
+                except Exception:  # noqa: BLE001
+                    cands = [re.split(r"[*?\[]", w)[0]]
+            for c in cands:
+                for full in {_norm(c), os.path.realpath(c)}:
+                    root = next((r for r in roots if inside(full, r)), None)
+                    if root and root not in seen:
+                        seen.add(root)
+                        hits.append((root, " ".join(seg)[:100]))
+    return hits
+
+
+# The class of a take of the machine lock is set by the factory's tools, never by a seat, and a seat does not skip
+# the lock (MODELO_V12 A3, D5): a shell command of a seat that names DF_LOCK_HELD, DF_LOCK_CLASS..., DF_LOCK_HOLDER_PID,
+# or that calls dflock with a --class other than 3, is refused, however it is wrapped (bash -c, a variable, a script
+# written in the same command). dflock itself ignores the class a seat asks for and the DF_LOCK_HELD it writes.
+LOCK_VARS = re.compile(r"\bDF_LOCK_(?:HELD|CLASS\w*|HOLDER_PID)\b")
+LOCK_CLASS = re.compile(r"dflock\b[^\n;&|]*?--class(?:\s+|=)[\"']?([^\s\"']*)")
+# The operator's configuration (MODELO_V12 §11.44): a seat's command that sets a name the tools take from the operator's
+# file (DF_LOCK=..., DF_READY_SERVE=..., export DF_WORLD_SEEDS=...), names the lock witness (--witness, the key file
+# .dfwitness, DF_WITNESS_INSIDE) or the operator's file is refused. The tools refuse such a setting too (STATUS error).
+WITNESS = re.compile(r"--witness\b|\.dfwitness\b|\bDF_WITNESS_\w+|\boperator\.env\b|\b_dfkit\b")
+SETS_VAR = re.compile(r"(?:^|[\s;&|(`'\"]|\bexport\s+|\benv\s+)(DF_[A-Z0-9_]+)=")
+
+
+def guarded_set(cmd):
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import _dfkit as K
+        conf = K.read_operator()
+    except Exception:  # noqa: BLE001
+        K, conf = None, {}
+    for m in SETS_VAR.finditer(cmd):
+        name = m.group(1)
+        if K is not None and K.guarded(name, conf):
+            return name
+    return None
+
+
+def lock_forgery(cmd):
+    """The reason to refuse a seat's shell command that chooses its lock class or skips the lock, else None."""
+    if not isinstance(cmd, str):
+        return None
+    if LOCK_VARS.search(cmd):
+        return ("Refused by the deny hook: a seat does not set DF_LOCK_HELD, DF_LOCK_CLASS or DF_LOCK_HOLDER_PID. The "
+                "machine lock is taken by the factory's tools, which set its class; run the tool for the job. Nothing was run.")
+    if WITNESS.search(cmd):
+        return ("Refused by the deny hook: the lock witness and the operator's configuration are the tools' own "
+                "(MODELO_V12 §11.44, §11.45); a seat does not name them. Nothing was run.")
+    name = guarded_set(cmd)
+    if name:
+        return (f"Refused by the deny hook: {name} is set by the operator (tools/operator.env), never by a seat: what the "
+                "tools measure and how they take the machine lock are the operator's (MODELO_V12 §11.44). Run the tool "
+                "without it. Nothing was run.")
+    for m in LOCK_CLASS.finditer(cmd):
+        if m.group(1) != "3":
+            return (f"Refused by the deny hook: dflock --class {m.group(1)[:8]} from a seat. A seat's own take is class 3 (at "
+                    "most a minute); the class of a judgement, a readiness or a limit run is set by the tool that runs "
+                    "it (ready, case, dflimit, dfmsg). Nothing was run.")
+    return None
+
+
+WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+
+
+def receipts_dir(repo):
+    """The real path of the receipts folder (<git dir>/df) of repo, or None."""
+    d = _git(repo, "rev-parse", "--absolute-git-dir").strip()
+    return os.path.realpath(os.path.join(d, "df")) if d else None
+
+
+def denied_reason(hits):
+    return (f"Refused by the deny hook: this command reaches {', '.join(h[0] for h in hits[:3])}, a folder no seat of this run "
+            "reads or runs from, however the path is written (a variable, a relative path, a link). Nothing was run. The "
+            "specification, the supplied checks and the stage material reach you through the job's tools only.")
+
+
+QUIET = 600  # ten minutes, the mandate's progress-commit interval
+
+
+def commit_reminder(now, last_commit, dirty, waiting, stage_open, last_reminder, quiet=QUIET, stage=None):
+    """Text of the reminder, or None. All times are epoch seconds."""
+    if not stage_open or waiting or not dirty or last_commit is None:
+        return None
+    age = now - last_commit
+    if age < quiet or (last_reminder is not None and 0 <= now - last_reminder < quiet):
+        return None
+    n = stage if stage else "N"
+    return (f"Builder state: the last builder commit is {int(age // 60)} min old and {dirty} path(s) of the stage "
+            f"folder or plan are uncommitted. The mandate asks for a progress commit every ten minutes while building "
+            f"(dfcommit builder -m 'NOTE stage {n} progress: ...' -- PATHS).")
+
+
+# ============================================================================= live providers (I/O)
+def _git(repo, *args, timeout=5):
+    import subprocess
+    p = subprocess.run(["git", "-C", repo, "-c", "core.quotepath=off", *args], capture_output=True, text=True,
+                       errors="replace", timeout=timeout)
+    return p.stdout if p.returncode == 0 else ""
+
+
+def live_shared(repo, transcript_path, cache_key):
+    files = set()
+    log = _git(repo, "log", "--format=%x00%ae%x09%s", "--name-only", "-E", "--grep=^(VERDICT|AUDIT) stage ")
+    for block in log.split("\x00")[1:]:
+        head, _, rest = block.partition("\n")
+        ae, _, subj = head.partition("\t")
+        kind = subj.split(" ")[0]
+        if (kind, ae) in (("VERDICT", "verifier@factory.local"), ("AUDIT", "auditor@factory.local")):
+            files.update(l.strip() for l in rest.splitlines() if l.strip())
+    closed = set(L.closed_stages(repo, "WORKTREE"))
+    def tree(rel, cap=5000):
+        base, out = os.path.join(repo, rel), []
+        if os.path.isfile(base):
+            return [rel]
+        for root, dirs, fs in os.walk(base):
+            out += [os.path.relpath(os.path.join(root, f), repo) for f in fs]
+            if len(out) > cap:
+                return None
+        return out
+    named = transcript_named(transcript_path, cache_key)
+    docs = {f for f in files if is_doc(f)}
+    for d in ("verification", "audit"):
+        for root, _, fs in os.walk(os.path.join(repo, d)):
+            docs.update(r for r in (os.path.relpath(os.path.join(root, f), repo) for f in fs)
+                        if any(g.match(r) for g in SHARED_GLOBS))
+    for rel in sorted(docs)[:400]:
+        try:
+            with open(os.path.join(repo, rel), encoding="utf-8", errors="replace") as f:
+                named |= named_in(f.read(200000))
+        except OSError:
+            pass
+    return {"files": files, "closed": closed, "named": named, "tree": tree}
+
+
+def transcript_named(path, key):
+    """Guarded paths named inside the folder in messages that reached this seat (user-role entries that are not
+    tool results: room deliveries). Incremental: remembers the offset already read. Needs a live seat to confirm
+    how a room delivery is stored in the transcript."""
+    if not path or not os.path.isfile(path):
+        return set()
+    try:
+        with open(key) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {"off": 0, "named": []}
+    named = set(st["named"])
+    with open(path, "rb") as f:
+        f.seek(st["off"])
+        data = f.read()
+    end = data.rfind(b"\n") + 1
+    for line in data[:end].splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") not in ("user", "attachment", "queue-operation"):
+            continue  # assistant text and tool calls are the seat's own words
+        for t in _strings(e, skip=("toolUseResult",)):
+            for mm in HOLD_PATH.finditer(t):
+                named.add(mm["p"].split("::")[0].rstrip(".,:;"))
+    try:
+        with open(key + ".tmp", "w") as f:
+            json.dump({"off": st["off"] + end, "named": sorted(named)}, f)
+        os.replace(key + ".tmp", key)
+    except OSError:
+        pass
+    return named
+
+
+def _strings(o, skip=()):
+    """Every string inside a transcript entry, leaving out tool results (their output is not a hand-over)."""
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, list):
+        for x in o:
+            yield from _strings(x, skip)
+    elif isinstance(o, dict):
+        if o.get("type") == "tool_result":
+            return
+        for k, v in o.items():
+            if k not in skip:
+                yield from _strings(v, skip)
+
+
+def live_handles(repo):
+    """{handle: seat} from the 'Seats:' line of mandates/lead.md, read as dfmsg reads it (HEAD, else the working
+    tree); {} unless it names the four seats."""
+    text = _git(repo, "show", "HEAD:mandates/lead.md")
+    if not text:
+        try:
+            with open(os.path.join(repo, "mandates", "lead.md"), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return {}
+    line = next((l for l in text.splitlines() if l.lstrip("- ").startswith("Seats:")), "")
+    out = {}
+    for h in re.findall(r"@[\w.\-]+/[\w.\-]+", line):
+        h = h.rstrip(".-")
+        s = seat_of_handle(h.split("/")[-1])
+        if s:
+            out[h] = s
+    return out if len(set(out.values())) == 4 else {}
+
+
+def live_commit_state(repo):
+    """(last builder commit or the verdict that ended its wait, uncommitted stage/plan paths, waiting for a
+    verdict, a stage is open, the open stage)."""
+    last = _git(repo, "log", "-1", "--author=builder@factory.local", "--format=%ct%x09%s").strip()
+    last_t, last_s = (int(last.split("\t")[0]), last.split("\t", 1)[1]) if last else (None, "")
+    n = L.open_stage(repo)
+    reported = bool(_git(repo, "log", "-1", "--format=%h", "-E", "--grep=^REPORT stage ").strip())
+    stage_open = n is not None and not reported
+    waiting = False
+    m = re.match(r"^READY stage (\d+)$", last_s)
+    if m:  # after READY the builder waits; its work starts again at the verdict
+        v = _git(repo, "log", "-1", "--author=verifier@factory.local", "--format=%ct", "-E",
+                 f"--grep=^VERDICT stage {m[1]} ").strip()
+        waiting = not v or int(v) < last_t
+        if not waiting:
+            last_t = int(v)
+    st = _git(repo, "status", "--porcelain", "--untracked-files=all", "--", "plan", ":(glob)stage-*/**")
+    dirty = sum(1 for l in st.splitlines() if l[3:] and not re.match(r"^stage-\d+/tests(/|$)", l[3:].strip('"')))
+    return last_t, dirty, waiting, stage_open, n
+
+
+# ============================================================================= entry
+def state_dir(repo):
+    """Where the hook keeps its state. Claude Code runs hooks with TMPDIR=/tmp whatever the settings' env says, so
+    seatenv sets DFHOOK_STATE (the seat's own tmp folder); without it, the repository's git folder (df/hook)."""
+    d = os.environ.get("DFHOOK_STATE")
+    if not d:
+        g = os.path.join(repo, ".git") if repo else ""
+        d = os.path.join(g, "df", "hook") if os.path.isdir(g) else None
+    if not d:
+        import tempfile
+        d = tempfile.gettempdir()
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def state_path(name, ev, repo=None):
+    """A per-seat, per-session state file."""
+    sid = re.sub(r"\W", "_", str(ev.get("session_id") or "nosession"))[:64]
+    return os.path.join(state_dir(repo), f"dfhook-{os.environ.get('DF_SEAT', 'seat')}-{sid}-{name}")
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.flush()
+
+
+def deny(reason):
+    emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                 "permissionDecisionReason": reason}})
+
+
+def repo_of(cwd):
+    r = os.environ.get("DF_REPO")
+    if r and os.path.isdir(r):
+        return os.path.realpath(r)
+    t = _git(cwd or ".", "rev-parse", "--show-toplevel").strip()
+    return t or None
+
+
+def open_hook(ev):
+    """SessionStart: the seat's open work (dfwatch --open) as additional context. Fails open: no seat, no repository or a
+    fault of the watch tool prints nothing."""
+    seat, repo = os.environ.get("DF_SEAT", ""), os.environ.get("DF_REPO", "")
+    if seat not in SEATS or not repo:
+        return
+    import subprocess
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dfwatch")
+    try:   # H10: a watch tool that hangs or cannot start prints nothing (fail open)
+        p = subprocess.run([sys.executable, tool, "--open", seat, "--repo", repo], capture_output=True, text=True, timeout=25,
+                           stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError):
+        return
+    text = p.stdout.strip()
+    if p.returncode != 0 or not text.startswith("STATUS ok"):
+        return
+    src = ev.get("source") if isinstance(ev, dict) else None
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
+                      f"Your open work as the {seat} at this start ({src or 'start'}), from git and the receipts "
+                      f"(dfwatch --open; run it again when in doubt):\n{text}"}}))
+
+
+def main(argv):
+    mode = argv[1] if len(argv) > 1 else ""
+    if os.environ.get("DFHOOK_OFF") == "1" or L is None:
+        return
+    if mode in ("-h", "--help"):
+        sys.stdout.write(__doc__ + "\n")
+        return
+    raw = sys.stdin.read()
+    if mode == "open":   # H10: fails open on an event it cannot read
+        try:
+            ev = json.loads(raw or "null")
+        except ValueError:
+            ev = None
+        open_hook(ev)
+        return
+    ev = json.loads(raw or "null")
+    if not isinstance(ev, dict) or not ev.get("tool_name"):
+        return  # not a tool event we understand
+    seat = os.environ.get("DF_SEAT", "")
+    tool, ti, cwd = ev.get("tool_name", ""), ev.get("tool_input") or {}, ev.get("cwd") or os.getcwd()
+    if mode == "header":
+        if not is_send_tool(tool):
+            return
+        repo = repo_of(cwd)
+        problems = check_header(message_text(ti), seat, is_reply="reply" in tool.rsplit("__", 1)[-1],
+                                handles=live_handles(repo) if repo else None)
+        if not problems and repo:   # a READY carries the prose the readiness tool generated (dfmsg READY prints it)
+            lack = L.ready_prose_missing(repo, message_text(ti) or "")
+            if lack:
+                problems = [("READY-PROSE", "a READY carries the lines the readiness receipt generates, as dfmsg READY prints "
+                                            "them; missing: " + " | ".join(x[:80] for x in lack[:5]))]
+        if problems:
+            deny(header_reason(problems))
+    elif mode == "holdout":
+        if seat != "builder":
+            return
+        repo = repo_of(cwd)
+        if not repo:
+            return
+        shared = live_shared(repo, ev.get("transcript_path"), state_path("named.json", ev, repo))
+        hits = holdout_hits(tool, ti, cwd, repo, shared)
+        if hits:
+            deny(holdout_reason(hits))
+    elif mode == "denied":
+        if tool in WRITE_TOOLS:   # the receipts folder through a file tool, however the path is written (a link)
+            repo = repo_of(cwd)
+            rdir = receipts_dir(repo) if repo else None
+            target = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
+            if rdir and isinstance(target, str) and target:
+                full = os.path.realpath(target if os.path.isabs(target) else os.path.join(cwd, target))
+                if full == rdir or full.startswith(rdir + os.sep):
+                    deny(f"Refused by the deny hook: {target} is in {rdir}, the folder of the tools' receipts. Only the "
+                         "factory's tools write it; a seat runs the tool and the tool records its own receipt. Nothing was written.")
+            return
+        if tool not in ("Bash", "bash"):
+            return
+        forged = lock_forgery(ti.get("command"))
+        if forged:
+            deny(forged)
+            return
+        hits = denied_hits(ti.get("command"), cwd, denied_roots())
+        if hits:
+            deny(denied_reason(hits))
+            return
+        repo = repo_of(cwd)
+        rdir = receipts_dir(repo) if repo else None
+        if rdir and denied_hits(ti.get("command"), cwd, [rdir]):
+            deny(f"Refused by the deny hook: this command reaches {rdir}, the folder of the tools' receipts. Only the "
+                 "factory's tools write and read it; a seat runs the tool (ready, case, dfcheck, ...) and the tool "
+                 "records its own receipt. Nothing was run.")
+    elif mode == "commit":
+        if seat != "builder":
+            return
+        repo = repo_of(cwd)
+        if not repo:
+            return
+        stamp = state_path("commit-reminder", ev, repo)
+        try:
+            with open(stamp) as f:
+                last_rem = float(f.read().strip())
+        except (OSError, ValueError):
+            last_rem = None
+        last_t, dirty, waiting, stage_open, n = live_commit_state(repo)
+        now = L.now()
+        text = commit_reminder(now, last_t, dirty, waiting, stage_open, last_rem, stage=n)
+        if text:
+            with open(stamp, "w") as f:
+                f.write(str(now))
+            emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}})
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except BaseException as e:  # noqa: BLE001  fail open: no output, exit 0
+        if os.environ.get("DFHOOK_DEBUG"):  # a file of the operator's choice; never stdout or stderr
+            try:
+                import traceback
+                with open(os.environ["DFHOOK_DEBUG"], "a") as f:
+                    f.write(f"{time.time():.0f} {sys.argv[1:]} {type(e).__name__}: {e}\n{traceback.format_exc()}\n")
+            except Exception:  # noqa: BLE001
+                pass
+    sys.exit(0)

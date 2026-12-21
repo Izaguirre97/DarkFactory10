@@ -1,0 +1,18 @@
+{
+  "repo": "/root/run/product",
+  "repo_remote": "https://github.com/OWNER/REPO",
+  "package": "/root/package",
+  "track": "TRACK",
+  "stages": 3,
+  "workdir": "/root/run",
+  "machine": "one shared machine: 4 CPU, 16 GiB; heavy or timed work only under the machine lock",
+  "product": "an HTTP service in a container",
+  "run_ends": "2026-12-21T11:00:00Z",
+  "handles": {
+    "lead": "@OWNER/df-lead",
+    "builder": "@OWNER/df-builder",
+    "verifier": "@OWNER/df-verifier",
+    "auditor": "@OWNER/df-auditor"
+  },
+  "notes": []
+}

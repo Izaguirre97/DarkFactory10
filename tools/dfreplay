@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""dfreplay CASES.json --url BASE --key-header NAME [--reuse-status N] [--reuse-match TEXT]
+Stored responses under a retry key. Rule checked: a key already used returns the first response
+again, or a reuse rejection; it never executes another request.
+CASES.json is a list (or {"cases": [...]}) of
+  {"name", "setup"?: [req], "first": req, "between"?: [req], "changed": req}
+"changed" is a request that would now succeed on its own. Per case, with one new key K:
+setup, first (K), between, changed (K), first again (K).
+Result per case: stored-kept, or NOT STORED when changed is not answered with the first response
+or a reuse rejection, or when first again differs from the first response.
+A reuse rejection is a response with --reuse-status (409 when not given) whose body contains --reuse-match (if given).
+Requests: {"method","path","headers"?,"body"?,"unique_header"?}; setup and between requests
+must succeed (2xx)."""
+import argparse, json, os, sys, uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import out, die, load_json, call, is2xx, short, under_lock
+
+
+def send(base, req, extra=None):
+    hdr = dict(extra or {})
+    if req.get("unique_header"):
+        hdr[req["unique_header"]] = uuid.uuid4().hex
+    return call(base, req, 30.0, hdr)
+
+
+def same(a, b):
+    """Same status and same body (JSON compared as values)."""
+    if a[0] != b[0]:
+        return False
+    if a[2] is not None or b[2] is not None:
+        return a[2] == b[2]
+    return a[1] == b[1]
+
+
+def show(r):
+    return f"{r[0]} {short(r[1], 120)}"
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("cases", nargs="?"); p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--url"); p.add_argument("--key-header")
+    p.add_argument("--reuse-status", type=int, default=409); p.add_argument("--reuse-match")
+    a = p.parse_args()
+    if a.help or not a.cases:
+        print(__doc__); sys.exit(2)
+    under_lock(__file__)   # a piece of the verifier's judgement: class 1 for the verifier, 3 for another seat (MODELO_V12 §11.32, §11.49)
+    if not a.url or not a.key_header:
+        die("--url and --key-header are required")
+    cases = load_json(a.cases, "cases")
+    cases = cases.get("cases") if isinstance(cases, dict) else cases
+    if not isinstance(cases, list) or not cases:
+        die("no cases")
+    results, failed, setup_err = [], [], []
+    for i, c in enumerate(cases):
+        name = c.get("name") or f"case{i + 1}"
+        if "first" not in c or "changed" not in c:
+            setup_err.append(f"{name}: first and changed are required"); continue
+        broken = None
+        for req in c.get("setup", []):
+            r = send(a.url, req)
+            if not is2xx(r[0]):
+                broken = f"{name}: setup {req.get('method', 'GET')} {req['path']} answered {show(r)}"; break
+        if broken:
+            setup_err.append(broken); continue
+        key = {a.key_header: "k" + uuid.uuid4().hex}
+        r1 = send(a.url, c["first"], key)
+        if not isinstance(r1[0], int):
+            setup_err.append(f"{name}: first got no response ({r1[0]})"); continue
+        for req in c.get("between", []):
+            r = send(a.url, req)
+            if not is2xx(r[0]):
+                broken = f"{name}: between {req.get('method', 'GET')} {req['path']} answered {show(r)}"; break
+        if broken:
+            setup_err.append(broken); continue
+        r2 = send(a.url, c["changed"], key)
+        r3 = send(a.url, c["first"], key)
+        reuse = r2[0] == a.reuse_status and (a.reuse_match is None or a.reuse_match in r2[1])
+        problems = []
+        if not (reuse or same(r1, r2)):
+            what = "executed" if is2xx(r2[0]) else "evaluated"
+            problems.append(f"changed request {what} under the used key: {show(r2)}")
+        if not same(r1, r3):
+            problems.append(f"first request again answered {show(r3)}")
+        line = f"{name}: first {r1[0]}, changed {r2[0]}, first again {r3[0]}"
+        if problems:
+            results.append(f"{line}: NOT STORED")
+            failed.append(f"{name}: NOT STORED (first answered {show(r1)}); " + "; ".join(problems))
+        else:
+            results.append(f"{line}: stored-kept")
+    if setup_err:
+        failed += [f"case not run: {e}" for e in setup_err]
+    out("fail" if failed else "ok", result=results, failed=failed or None)
+    sys.exit(1 if failed else 0)
+
+
+main()

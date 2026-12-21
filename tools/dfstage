@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""dfstage new N | same REV_A REV_B N | best N | blocks N | restore N REV | view REV | measure N [--rev REV] [--start]
+(run inside the product repo)
+
+new      copy stage-(N-1) as committed in HEAD to stage-N, without links or submodules (tests included)
+same     compare stage-N outside its tests folder between two revisions: same | differs
+best     among the revisions with a recorded verdict whose claimed stage reaches N, the one with the
+         fewest "finding:" lines (a PASS counts 0; on a tie the most recent), or none; and BLOCKS counted k/4;
+         while every limit run of the stage fails, a LIMIT line: the revision with the fewest limit failures and
+         the "Limit exception:" line the lead may record for it in the Readings section of STATUS.md, and from when
+         v12 (MODELO_V12 R-12, C7): a revision whose limit run says over (its own receipt or that of a revision with
+         the same stage-N/) is never the best: an EXCLUDED line names it; when every claiming revision is over, the
+         one with the fewest limit failures (then the fewest findings, the most recent) and the line
+         "DEGRADED no revision within the limit" with the Closed line to record ("... degraded no revision within the
+         limit"); with no revision that claims the stage, a NOVERDICT line (ANALISIS_RUN5 R-53): the newest revision
+         whose readiness run got past its check, and the Closed line that past Stage ends closes the stage with it
+         ("... degraded no verdict"; gate 5 checks it); at the cap of counted BLOCKs with no revision that claims the
+         stage and no such revision either, a REPORT line (R-07); and the
+         closing reserve (R-14): DF_CLOSE_RESERVE_MIN, 40, minutes before Stage ends (Run ends for the last stage)
+blocks   only "BLOCKS counted k/4": the judged revisions of stage N whose newest verdict is a BLOCK, up to the first
+         PASS (C8: every BLOCK spends a round; a "counts:" line is ignored)
+restore  make stage-N (outside tests) identical to REV and commit it as builder (a READY awaiting its verdict does not
+         hold it: MODELO_V12 §11.55, the lead asks for the restore)
+view     a read-only checkout of REV in its own folder, for judging a fixed revision
+measure  the full measures of stage N (MODELO_V12 R-14): the anchor (the first PASS) and the candidate (REV, default the
+         revision of the Closed line, else the last PASS), each "done VALUE", "running", "not measured" or "not started".
+         The tools start them, never a seat's judgement: the message tool at the PASS (the anchor, in the background;
+         when its limit receipt comes later, the lead's watch starts it before the closing reserve, gate 5 as fallback),
+         the close gate for the candidate. --start starts the one of REV (or the anchor) when it is not done or
+         running: a measurement that was cut is asked for again by whoever waits for it. Each runs detached from the
+         seat's session (dfdetach), under the machine lock in class 1, as the quality tool on a copy of stage-N/ of the
+         revision with the auditor's arguments of audit/stage-N/full.txt ("args: ...", as quick.txt: data only);
+         receipt <git dir>/df/full/<product tree>.json. Without full.txt the receipt says not measured. Each reading
+         keeps its score per seed (case) and the machine's load in the receipt's readings (MODELO_V12 §11.57 h): the
+         paired rule of the close (gate 5) asks for a second reading of the anchor, or for 4 per side."""
+import argparse, os, re, shutil, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _dflib as L
+from _dflib import out, die, git, toplevel
+
+ap = argparse.ArgumentParser(usage=__doc__)
+ap.add_argument("cmd", choices=["new", "same", "best", "blocks", "restore", "view", "measure", "_measure"])
+ap.add_argument("args", nargs="+")
+ap.add_argument("--repo", default=".")
+ap.add_argument("--rev")
+ap.add_argument("--start", action="store_true")
+a = ap.parse_args()
+repo = toplevel(a.repo)
+
+def tree(rev, n):
+    lines = git(repo, "ls-tree", "-r", rev, "--", f"stage-{n}").splitlines()
+    return {l.split("\t", 1)[1]: l.split()[2] for l in lines
+            if not l.split("\t", 1)[1].startswith(f"stage-{n}/tests/")}
+
+if a.cmd == "new":
+    n = int(a.args[0]); dst = os.path.join(repo, f"stage-{n}")
+    # Source: stage-(N-1) as committed in HEAD (never the working tree, which may hold another seat's edits).
+    rows = [l.split("\t", 1) for l in git(repo, "ls-tree", "-r", "HEAD", "--", f"stage-{n-1}", check=False).splitlines() if "\t" in l] if n >= 2 else []
+    if n == 1 and not os.path.exists(dst):  # the first stage starts from nothing
+        os.makedirs(dst); out("ok", created=f"stage-1/ (empty: there is no earlier stage)"); sys.exit(0)
+    if not rows:
+        die(f"stage-{n-1}/ does not exist in HEAD")
+    if os.path.exists(dst):
+        die(f"stage-{n}/ already exists")
+    copied = 0
+    for meta, path in rows:
+        mode, kind, blob = meta.split()[:3]
+        if kind != "blob" or mode == "120000":   # no links, no submodules
+            continue
+        target = os.path.join(dst, os.path.relpath(path, f"stage-{n-1}"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        data = subprocess.run(["git", "-C", repo, "cat-file", "blob", blob], capture_output=True)
+        if data.returncode:
+            shutil.rmtree(dst, ignore_errors=True)
+            die(f"cannot read {path} from HEAD")
+        with open(target, "wb") as f:
+            f.write(data.stdout)
+        os.chmod(target, 0o755 if mode == "100755" else 0o644)
+        copied += 1
+    out("ok", created=f"stage-{n}/", files=f"{copied} from HEAD:stage-{n-1}/",
+        next=f"commit it with dfcommit builder (and the verifier commits stage-{n}/tests/)")
+elif a.cmd == "same":
+    ra, rb, n = a.args[0], a.args[1], int(a.args[2])
+    ta, tb = tree(ra, n), tree(rb, n)
+    diff = sorted(k for k in set(ta) | set(tb) if ta.get(k) != tb.get(k))
+    if diff:
+        out("ok", result="differs", files=diff[:20])
+    else:
+        out("ok", result="same")
+elif a.cmd in ("best", "blocks"):
+    n = int(a.args[0])
+    # The verdict commit's subject names stage and revision; its verdict file holds the claimed stage line.
+    vs = L.verdicts(repo, n)
+    blocks = f"counted {L.counted_blocks(repo, n, vs=vs)}/{L.MAX_BLOCKS}"
+    if a.cmd == "blocks":
+        out("ok", blocks=blocks)
+    else:
+        bc = L.best_close(repo, n, vs=vs)   # a revision over a stated limit is never the close (R-12, C7)
+        best = bc["best"]
+        # The two lines of earlier versions (STATUS, REV) stay last: seats read the tail.
+        print(f"BLOCKS {blocks}")
+        if best:
+            print(f"VERDICT {best['result']} findings {L.verdict_score(best)} commit {best['commit'][:12]}")
+        for v, text in bc["excluded"][:6]:
+            print(f"EXCLUDED rev {v['rev'][:12]} {v['result']}: limit run {L.short(text, 80)}")
+        if bc["degraded"] and best:
+            k, _t = L.limit_failures(repo, best["rev"])
+            print(f"DEGRADED {L.CLOSE_MARK}: every revision that claims stage {n} is over a stated limit; the fewest "
+                  f"limit failures ({k if k is not None else '?'}) at {best['rev'][:12]}; the Closed line says it: "
+                  f"Closed: stage {n} at rev {best['rev']} degraded {L.CLOSE_MARK}")
+        nv = None
+        if not best:   # R-53 (ANALISIS_RUN5 F2): no verdict claims the stage; past Stage ends the clock closes here
+            nv = L.no_verdict_close(repo, n)
+            if nv:
+                print(f"NOVERDICT rev {nv['rev'][:12]}: no revision has a verdict that claims stage {n}; the newest checked "
+                      f"revision (its readiness run stopped at {nv['stopped'] or 'nothing'}"
+                      + ("" if nv["within"] else "; not within a stated limit") + f"). Past Stage ends the close is: "
+                      f"Closed: stage {n} at rev {nv['rev']} degraded {L.NV_MARK}")
+        if not best and not nv and L.counted_blocks(repo, n, vs=vs) >= L.MAX_BLOCKS:   # the cap with nothing to close on (R-07)
+            print(f"REPORT stage {n}: blocks {blocks} and no revision claims the stage: no close; the lead sends a REPORT "
+                  f"that names what blocks (dfmsg REPORT {n})")
+        try:
+            rs, what = L.close_reserve(repo, n)
+            if rs is not None:
+                print(f"RESERVE closing reserve from {L.iso(rs)} ({what}): only the candidate's full measure runs in it")
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # a stated limit never holds a stage open alone: what the lead may record, and from when
+            least = L.limit_least(repo, n)
+            if least and least["failures"]:
+                ex = L.limit_excepted(repo, n, least["rev"])
+                print(f"LIMIT fewest failures {least['failures']} at rev {least['rev'][:12]} ({L.short(least['text'], 80)}); "
+                      + (ex["text"] if ex["ok"] else ex["hint"]))
+        except Exception:  # noqa: BLE001
+            pass
+        out("ok", rev=best["rev"] if best else "none")
+elif a.cmd == "measure":
+    n = int(a.args[0])
+    vs = L.verdicts(repo, n)
+    anchor = L.anchor_verdict(repo, n, vs=vs)
+    closed = L.closed_stages(repo, "HEAD").get(n)
+    cand = git(repo, "rev-parse", a.rev).strip() if a.rev else (closed or next((v["rev"] for v in vs if v["result"] == "PASS"), None))
+    if a.start:
+        L.operator_guard("dfstage")   # the measure is the operator's: a seat's own adapter or limits is an error (§11.44)
+        rev = cand if a.rev or not anchor else anchor["rev"]
+        if not rev:
+            die(f"no revision to measure in stage {n} (no PASS yet): give --rev")
+        role = "anchor" if anchor and L.stage_tree(repo, rev, n) == L.stage_tree(repo, anchor["rev"], n) else "candidate"
+        d, st = L.start_full(repo, n, rev, role)
+        print(f"STARTED {role} {rev[:12]}: {st or 'not started'}" + (f" ({L.short(d.get('why'), 120)})" if d and d.get("why") else ""))
+    rows = []
+    for role, rev in (("anchor", anchor["rev"] if anchor else None), ("candidate", cand)):
+        if not rev:
+            print(f"MEASURE {role} none")
+            continue
+        d, st = L.full_receipt(repo, n, rev)
+        val, direction = L.full_value(d) if st == "done" else (None, None)
+        print(f"MEASURE {role} {rev[:12]} " + ({None: "not started", "done": f"done {val} (direction {direction}, {(d or {}).get('duration_s')} s)"}.get(st, st))
+              + (f": {L.short(d.get('why'), 120)}" if d and d.get("why") and st != "done" else ""))
+        rows.append(st)
+    out("ok", stage=n)
+elif a.cmd == "_measure":   # internal: the detached full measure, run under the machine lock in class 1 (dfdetach, dflock)
+    import json, tempfile, time
+    n, rev = int(a.args[0]), git(repo, "rev-parse", a.args[1]).strip()
+    tree = L.product_tree(repo, rev, n)
+    d = L.keyed_receipt(repo, "full", tree) if tree else None
+    if not d or d.get("state") != "running" or d.get("tree") != tree:
+        die("no full measure was started by the tools for this product: dfstage measure N --start")
+    if not L.lock_held():   # one class-1 take, asked with the tool's witness (MODELO_V12 §11.45, R-14)
+        L.operator_guard("dfstage")
+        L.KIT.exec_locked(1, f"closing measure s{n} {d.get('role') or 'candidate'}", int(L._env_num("DF_FULL_MAX", 3600)), "dfstage",
+                          [sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+    d.update(pid=os.getpid(), beat=time.time(), took=time.time(), lock_pid=L.lock_pid_now(), load=L.reading_load(), **L.KIT.config_fields())
+    L.write_receipt(repo, "full", tree, d)
+    tmp = tempfile.mkdtemp(prefix="full-")
+    try:
+        argv, why = L.measure_argv(repo, L.show(repo, "HEAD", L.full_path(n)) or "", L.full_path(n))
+        if argv is None:
+            d.update(result="not measured", why=why)
+        else:
+            ar = subprocess.Popen(["git", "-C", repo, "archive", rev, f"stage-{n}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            subprocess.run(["tar", "-x", "-C", tmp], stdin=ar.stdout); ar.wait()
+            js = os.path.join(tmp, "full.json")
+            full = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "dfquality")] + argv + [
+                "--folder", os.path.join(tmp, f"stage-{n}"), "--rev", rev, "--json", js]
+            # the environment start_full gave it (the operator's, KIT.tool_env), the guarded names checked above (§11.44);
+            # nothing that loads code into the tools
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "LD_"))}
+            p = subprocess.run(full, cwd=repo, capture_output=True, text=True, errors="replace",
+                               env=dict(env, DF_SEAT="auditor", DF_REPO=repo))
+            lines = (p.stdout + p.stderr).strip().splitlines()
+            try:
+                q = json.load(open(js))
+            except (OSError, ValueError):
+                q = {}
+            m = q.get("score") if isinstance(q.get("score"), (int, float)) else q.get("mean")
+            if isinstance(m, dict):
+                m = m.get("default")
+            val = float(m) if isinstance(m, (int, float)) and not isinstance(m, bool) else None
+            # MODELO_V12 §11.57 h: the score of each seed (case) of this reading, more is better, for the paired rule
+            direction = q.get("direction") or "max"
+            seeds = {}
+            for r in q.get("cases") or []:
+                if not isinstance(r, dict) or not r.get("case"):
+                    continue
+                k = os.path.basename(str(r["case"]))
+                v = r.get("score") if isinstance(q.get("score"), (int, float)) else r.get("value")
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    seeds[k] = float(v) if isinstance(q.get("score"), (int, float)) or direction != "min" else -float(v)
+            if val is not None:
+                first = d.get("value") if d.get("readings") else val   # the figure shown stays the first reading's
+                d.setdefault("readings", []).append({"value": val, "seeds": seeds, "load": d.get("load"), "at": time.time(),
+                                                     "run": d.get("run")})
+            else:
+                first = d.get("value") if d.get("readings") else None
+            d.update(result="done" if val is not None else "not measured",   # a later reading without a figure: not measured
+                     value=first if d.get("readings") else val, direction=direction,
+                     rc=p.returncode, status=next((l for l in lines if l.startswith("STATUS")), None), lines=lines[-20:],
+                     why=None if val is not None else "the quality tool gave no figure: " + L.short(lines[0] if lines else "no output", 120))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    t1 = time.time()
+    d.update(state="done", ended=t1, beat=t1, duration_s=int(t1 - float(d.get("started") or t1)))
+    L.write_receipt(repo, "full", tree, d)
+    L.record(repo, "R3", event="end", id=d.get("id"), tool="full", role=d.get("role"), stage=n, rev=rev, tree=tree,
+             duration_s=d["duration_s"], result=d.get("result"))
+    L.record(repo, "R11", kind=f"full {d.get('role')}", stage=n, rev=rev, tree=tree, result=d.get("result"),
+             value=d.get("value"), direction=d.get("direction"), duration_s=d["duration_s"], why=d.get("why"))
+    L.record(repo, "R9", event=f"MEASURE {d.get('role')} end", stage=n, rev=rev, result=d.get("result"))
+    out("ok" if d.get("result") == "done" else "fail", full=f"{d.get('role')} {rev[:12]} {d.get('result')} {d.get('value')}")
+elif a.cmd == "view":
+    rev = git(repo, "rev-parse", a.args[0]).strip()
+    d = os.path.join(os.environ.get("DF_VIEWS", "/tmp/df-views"), rev[:12])
+    if not os.path.isdir(d):
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        git(repo, "worktree", "add", "-q", "--detach", d, rev)
+        subprocess.run(["chmod", "-R", "a-w", d])
+    out("ok", view=d, rev=rev)
+elif a.cmd == "restore":
+    n, rev = int(a.args[0]), a.args[1]
+    # Nothing is removed before REV is known to hold the stage.
+    if subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"], capture_output=True).returncode:
+        die(f"revision {rev} not found; nothing changed", next=f"dfstage best {n} prints the revision to restore")
+    if not tree(rev, n):
+        die(f"stage-{n}/ does not exist at {rev[:12]}; nothing changed")
+    d = os.path.join(repo, f"stage-{n}")
+    for root, dirs, files in os.walk(d):
+        if os.path.relpath(root, d).split(os.sep)[0] == "tests":
+            continue
+        for f in files:
+            p = os.path.relpath(os.path.join(root, f), repo)
+            if not p.startswith(f"stage-{n}/tests/"):
+                os.remove(os.path.join(repo, p))
+    git(repo, "checkout", rev, "--", f"stage-{n}", f":(exclude)stage-{n}/tests")
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dfcommit")
+    p = subprocess.run([tool, "builder", "--repo", repo, "-m", f"NOTE stage {n} rev {rev}\n\nRestore stage-{n} to the last revision that claims it.", f"stage-{n}"], capture_output=True, text=True,
+                       env=dict(os.environ, DF_RESTORE_REV=rev))   # the READY hold lets the restore through (F6 (3), §11.55)
+    print(p.stdout, end="")
+    sys.exit(p.returncode)

@@ -1,0 +1,22 @@
+# /etc/systemd/system/df-bandup.service
+# One-shot at boot: Docker up (systemd's), room daemon jamd started by bandup with the seats' config,
+# the four seats listed. Install: see RESILIENCE.md section 1.
+[Unit]
+Description=Dark factory: room daemon and seats after boot (bandup)
+Wants=network-online.target docker.service
+After=network-online.target docker.service containerd.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/dark-factory/df.env
+ExecStart=/usr/local/sbin/df-boot.sh
+# jamd and the seats it starts stay in this unit's cgroup after the script exits.
+RemainAfterExit=yes
+# Stopping or re-running this unit must never kill jamd or a seat in a turn.
+KillMode=process
+TimeoutStartSec=15min
+# The run is the only job of this machine: give it the CPU before desktop extras.
+Nice=-2
+
+[Install]
+WantedBy=multi-user.target

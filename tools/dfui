@@ -1,0 +1,1099 @@
+#!/usr/bin/env python3
+"""dfui --url BASE --states FILE [--out DIR] [--widths 375,768,1280] [--json PATH] [--timeout 30] [--rev REV]
+dfui --states FILE --look
+dfui --review [FILE]
+dfui --brief [--states FILE]
+dfui --url BASE --states FILE --measures [--out DIR] [--json PATH]
+Evidence for the interface rubric: it measures and lists defects, it does not score. A READY with an interface
+needs RESULT pass for its revision (the gate tool reads the receipt): every state kind covered, the default
+widths, the closed sets and the named elements declared, no DEFECT left, and the look closed.
+The look: with the measures clean the tool opens a round (RESULT look L1-xxxx open) and prints its questions; the
+answers go under "look" in FILE, each naming the state and width where the page is weakest. Fixing and running
+again opens the next round; a round with nothing left to fix closes the look. --look checks the notes of the
+open round without a new capture.
+The review: a seat that did not build the page scores it and names its five costliest flaws (--review prints how;
+--review FILE checks the file). With a review-<n>.json committed in the repository, the builder's RESULT pass also
+needs, under "review" in FILE, an answer per flaw: {"of": the review's file name, "flaw": "F1", "do": "fixed" |
+"declined", "now": what is seen there now}.
+The brief: who uses the page and what for, written before interface code (--brief prints how; --brief --states
+FILE checks it without a page). It sits under "brief" in FILE; a run walks each of its jobs at every width and a
+job whose answer does not show is a DEFECT (job).
+FILE is a JSON object {"states": [...], "closed": [...], "named": [...], "accept": [...], "brief": {...}, "look": [...], "review": [...]}.
+  closed  the elements whose text the specification restricts to a fixed set of values, each
+          {"selector": CSS, "values": [TEXT, ...]}; [] when the specification has none. A text outside its set,
+          in any state, is a DEFECT: a later stage never adds a value to an earlier stage's set.
+  named   the elements the specification names for the page, each {"selector": CSS}; [] when it names none, and then
+          "named_source": the words of the specification that describe the page, as written there. Each
+          is there and shown in every state: one that is not, in any state, is a DEFECT (absent): a page never
+          takes away more than the specification does. Where the specification itself takes one away, add
+          "except": [STATE, ...] and "source": its words that do, as written there.
+  accept  a DEFECT that is none: {"kind": KIND, "match": TEXT_IN_ITS_LINE, "why": a sentence}; printed as ACCEPTED.
+  sid     on a state, the id of the statement of stage 2 it shows ("S-2.3", or a list): every statement of the
+          statement list of stage 2 (verification/statements-2.md in the repository) under an area of the interface
+          needs a state citing it, or it is MISSING (R-37).
+  files   the files of the page (paths or folders of the stage folder): the walk gate compares only them (R-35).
+A state is {"name", "covers"?: [KIND, ...], "sid"?, "path"?, "setup"?: [{"method","path","body"?,"headers"?}],
+  covers  what the state shows, from: empty (no data), one (a single item), many (more items than fit one
+          screen), longest (the longest names and values the specification allows), largest (the largest numbers
+          the specification allows or the data can reach, in every figure at once), waiting (an answer not
+          yet in), failure (a request refused or failed). Every kind needs at least one state.
+"actions"?: [{"click": SEL} | {"fill": {"selector": SEL, "value": TEXT}} | {"select": {"selector": SEL, "value": TEXT}} | {"wait": MS|SEL}
+  | {"route": {"pattern": GLOB, "abort": true | "delay": MS | "status": N, "body": TEXT_OR_JSON}} | {"reload": true}]}.
+A route changes, from then on, what the page gets for the requests that match GLOB (for example "**/items*"):
+refuse them, hold them MS, or answer them with a status and body; delay combines with the other two. It reaches
+the states a page only shows while waiting or after a failure; follow it with reload or a click to see them.
+Per state and width (setup requests are sent before each page load, actions run before capture):
+  DIR/<state>-<width>.png full-page screenshot, horizontal overflow, interactive targets under
+  44x44 px, text contrast under 4.5:1, focusable elements without a visible focus (first 15 tabs),
+  console errors, failed requests, count of inline style attributes; and: text cut by its box or running past the
+  edge of a box around it (clipped),
+  a short word or a number split over two lines (broken), repeated rows whose same part starts at different
+  distances from the row's edge (uneven), a text outside its closed set (closed), a field for a secret that
+  shows what is typed (secret), a waiting state with every control enabled and nothing marked busy (busy),
+  five or more digits in a row, or one number written two ways (digits; a text a contract fixes can be
+  grouped by styling its digits, the text unchanged), the same figure twice in one small block (repeat), a named
+  element not shown (absent).
+  Across the states of one width: a control that changes its horizontal place (moves).
+  DIR/sheet-<width>-<k>.png: the first screen of every state side by side, to look at them all.
+Output: STATUS line, one line per state x width, details (10 per kind), RESULT, one DEFECT line per defect
+(width, kind, what, the states showing it), JSON in DIR/report.json.
+Console errors, failed requests and inline styles are evidence, not defects.
+Exit 0 when it ran (defects are evidence), 2 when a page or a setup request failed.
+--measures  the deterministic checks alone (MODELO_V12 R-28): the captures and every DEFECT and MISSING line above, and
+  no judgement: no look round is opened or read, no review is asked, the look ledger and the receipt are not written.
+  RESULT measures clean, or RESULT defects D (...), missing M. The readiness tool runs it in the stages from 2 on.
+Browser: Node Playwright (Chromium), driven from here.
+Receipt: when DF_REPO (or the current folder) is a git repository, one JSON line {"rev","result","at"} in
+<git dir>/df/ui/<REV>.json; --rev names the revision the pages come from (default: HEAD). Beside it, the lines it
+detected: <git dir>/df/ui/<REV>.defects.json (a BLOCK of the interface cites one of them, R-36)."""
+import argparse, json, os, re, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import _plain, call, is2xx, load_json, short, spec_text
+import _dfkit as _KIT; _KIT.guard("dfui")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+
+KINDS = ["overflow", "small", "contrast", "focus", "console", "failed", "inline"]
+
+PROBE = r"""
+const { chromium } = require('playwright');
+const job = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: job.width, height: 800 } });
+  const r = { console: [], failed: [], unknown: [] };
+  page.on('console', m => { if (m.type() === 'error') r.console.push(m.text()); });
+  page.on('pageerror', e => r.console.push(String(e.message || e)));
+  page.on('requestfailed', q => r.failed.push(`${q.method()} ${q.url()} ${q.failure() ? q.failure().errorText : ''}`));
+  const reqs = []; page.on('request', q => { if (reqs.length < 400) reqs.push(q.method() + ' ' + q.url()); });
+  page.on('response', s => { if (s.status() >= 400) r.failed.push(`${s.request().method()} ${s.url()} ${s.status()}`); });
+  try {
+    const resp = await page.goto(job.url, { waitUntil: 'load', timeout: job.timeout });
+    if (!resp || resp.status() >= 400) throw new Error(`answered ${resp ? resp.status() : 'nothing'}`);
+    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+    for (const a of job.actions) {
+      if (!a || typeof a !== 'object') { r.unknown.push(JSON.stringify(a).slice(0, 80)); continue; }
+      if ('click' in a) await page.click(a.click, { timeout: job.timeout });
+      else if ('fill' in a) { const f = Array.isArray(a.fill) ? { selector: a.fill[0], value: a.fill[1] } : a.fill;
+        await page.fill(f.selector, String(f.value), { timeout: job.timeout }); }
+      else if ('select' in a) { const f = Array.isArray(a.select) ? { selector: a.select[0], value: a.select[1] } : a.select;
+        await page.selectOption(f.selector, String(f.value), { timeout: job.timeout }); }
+      else if ('wait' in a) { if (typeof a.wait === 'number') await page.waitForTimeout(a.wait);
+        else await page.waitForSelector(a.wait, { timeout: job.timeout }); }
+      else if ('route' in a) { const q = a.route || {};
+        if (typeof q.pattern !== 'string' || !q.pattern) throw new Error('route needs a pattern');
+        await page.route(q.pattern, async route => { try {
+          // unref: a request still held when the capture ends must not keep this process alive
+          if (Number(q.delay) > 0) await new Promise(done => { const t = setTimeout(done, Number(q.delay)); t.unref(); });
+          if (q.abort) await route.abort(['aborted', 'accessdenied', 'addressunreachable', 'blockedbyclient', 'connectionaborted', 'connectionclosed', 'connectionfailed', 'connectionrefused', 'connectionreset', 'internetdisconnected', 'namenotresolved', 'timedout'].includes(q.abort) ? q.abort : 'failed');
+          else if ('status' in q || 'body' in q) await route.fulfill({ status: Number.isInteger(Number(q.status)) && Number(q.status) >= 100 ? Number(q.status) : 200,
+            contentType: q.content_type || (typeof q.body === 'string' ? 'text/plain' : 'application/json'),
+            body: typeof q.body === 'string' ? q.body : JSON.stringify(q.body === undefined ? null : q.body) });
+          else await route.continue(); } catch (e) { /* the page went away while the request was held */
+            const m = String(e.message || e).split('\n')[0];
+            if (!/closed|detached|navigat/i.test(m) && r.unknown.length < 5) r.unknown.push(`route ${q.pattern}: ${m}`.slice(0, 120));
+            await route.continue().catch(() => {}); } }); }
+      else if ('reload' in a) { await page.reload({ waitUntil: 'load', timeout: job.timeout }); }
+      else r.unknown.push(JSON.stringify(a).slice(0, 80));
+    }
+  } catch (e) { process.stdout.write(JSON.stringify({ error: String(e.message || e).split('\n')[0] })); await browser.close(); return; }
+  if (job.expect) { const t0 = Date.now();
+    try { await page.waitForFunction(sel => [...document.querySelectorAll(sel)].some(e => { const b = e.getBoundingClientRect();
+        return b.width > 0 && b.height > 0 && getComputedStyle(e).visibility !== 'hidden' && (e.innerText || '').trim().length > 0; }),
+        job.expect, { timeout: 3000 }); r.answer = { ok: true, ms: Date.now() - t0 }; }
+    catch (e) { r.answer = { ok: false, ms: Date.now() - t0 }; } }
+  await page.screenshot({ path: job.shot, fullPage: true });
+  Object.assign(r, await page.evaluate(job => {
+    const desc = e => { let s = e.tagName.toLowerCase() + (e.id ? '#' + e.id : '');
+      const t = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+      return t ? `${s} "${t}"` : s; };
+    const rgba = c => { const m = c.match(/[\d.]+/g) || [0, 0, 0, 0]; return m.map(Number).concat([1]).slice(0, 4); };
+    const lum = ([r, g, b]) => { const f = v => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+    const de = document.documentElement;
+    const out = { overflow: de.scrollWidth > de.clientWidth ? [`scrollWidth ${de.scrollWidth} > clientWidth ${de.clientWidth}`] : [],
+      small: [], contrast: [], inline: [...document.querySelectorAll('[style]')].filter(e => (e.getAttribute('style') || '').trim()).length,
+      clipped: [], broken: [], uneven: [], closed: [], secret: [], busy: [], digits: [], repeat: [], absent: [], controls: {}, matched: [] };
+    const shown = e => { const b = e.getBoundingClientRect(), s = getComputedStyle(e);
+      return b.width > 0 && b.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const sig = e => e.tagName.toLowerCase() + (e.classList.length ? '.' + e.classList[0] : '');
+    const ownText = e => [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+    // closed sets: every element the selector matches shows one of its values
+    job.closed.forEach((c, i) => { let n = 0;
+      try { for (const e of document.querySelectorAll(c.selector)) { n++;
+        for (const text of new Set([(e.textContent || '').trim(), shown(e) ? (e.innerText || '').trim() : (e.textContent || '').trim()]))
+          if (!c.values.includes(text) && out.closed.length < 40)
+            out.closed.push(`${c.selector} shows "${text.slice(0, 40)}", not one of ${c.values.join(' | ').slice(0, 80)}`); } }
+      catch (err) { out.closed.push(`${c.selector} is not a selector`); }
+      if (n) out.matched.push(i); });
+    // named elements: each is in the page and shown
+    for (const sel of job.named || []) {
+      try { const all = [...document.querySelectorAll(sel)];
+        if (!all.some(shown)) out.absent.push(`named ${sel} is ${all.length ? 'in the page and not shown' : 'not in the page'}`); }
+      catch (err) { out.absent.push(`named ${sel} is not a selector`); } }
+    out.ids = [...new Set([...document.querySelectorAll('[data-testid]')].map(e => e.getAttribute('data-testid')))].slice(0, 400);
+    // controls: where each named control sits (compared across the states of a width)
+    for (const e of document.querySelectorAll('a,button,input,select,textarea,[role=button]')) {
+      const k = e.getAttribute('data-testid') || e.id; if (!k || !shown(e)) continue;
+      out.controls[k] = Math.round(e.getBoundingClientRect().left); }
+    // clipped: text wider than a box that hides what does not fit
+    const texts = [];
+    for (const e of document.body ? document.body.querySelectorAll('*') : []) {
+      if (!ownText(e) || !shown(e)) continue; texts.push(e);
+      const s = getComputedStyle(e);
+      if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth > 0 && ['hidden', 'clip'].includes(s.overflowX) && out.clipped.length < 40)
+        out.clipped.push(`${desc(e)} shows ${e.clientWidth} of ${e.scrollWidth} px`);
+      else if (out.clipped.length < 40) { // text that runs past the edge of a box around it (cut or covered there)
+        const tr = document.createRange(); tr.selectNodeContents(e); const q = tr.getBoundingClientRect();
+        if (q.width > 1 && q.height > 1) for (let a = e.parentElement, i = 0; a && a !== document.body && i < 4; a = a.parentElement, i++) {
+          const as = getComputedStyle(a); if (['auto', 'scroll'].includes(as.overflowX)) break;
+          const ab = a.getBoundingClientRect(), boxed = parseFloat(as.borderRightWidth) > 0 || rgba(as.backgroundColor)[3] > 0 || ['hidden', 'clip'].includes(as.overflowX);
+          if (boxed && q.right > ab.right + 1) { out.clipped.push(`${desc(e)} runs ${Math.round(q.right - ab.right)} px past the edge of ${sig(a)}`); break; } } } }
+    // broken: a word of up to 24 characters laid out on more than one line
+    const range = document.createRange(); let words = 0;
+    for (const e of texts) for (const n of e.childNodes) {
+      if (n.nodeType !== 3 || words > 4000) continue;
+      for (const m of n.textContent.matchAll(/\S+/g)) { words++;
+        if (m[0].length < 2 || (m[0].length > 24 && !/^[\d.,'\u00a0\u202f]+$/.test(m[0]))) continue;
+        range.setStart(n, m.index); range.setEnd(n, m.index + m[0].length);
+        const tops = new Set([...range.getClientRects()].filter(q => q.width > 0).map(q => Math.round(q.top)));
+        if (tops.size > 1 && out.broken.length < 40) out.broken.push(`"${m[0]}" is split over ${tops.size} lines in ${sig(e)}`); } }
+    // uneven: in a run of like rows, the same part starts at different distances from the row's edge
+    for (const p of document.body ? document.body.querySelectorAll('*') : []) {
+      const groups = {}; for (const c of p.children) if (shown(c)) (groups[sig(c)] = groups[sig(c)] || []).push(c);
+      for (const [g, rows] of Object.entries(groups)) { if (rows.length < 3) continue;
+        const at = {};
+        for (const row of rows.slice(0, 60)) { const rb = row.getBoundingClientRect(), seen = new Set();
+          const walk = (e, path, depth) => { for (const c of e.children) { const k = path + '>' + sig(c);
+            if (shown(c) && !seen.has(k) && (ownText(c) || /^(A|BUTTON|INPUT|SELECT)$/.test(c.tagName))) { seen.add(k);
+              const b = c.getBoundingClientRect(); (at[k] = at[k] || []).push([Math.round(b.left - rb.left), Math.round(rb.right - b.right)]); }
+            if (depth < 4) walk(c, k, depth + 1); } };
+          walk(row, '', 0); }
+        for (const [k, v] of Object.entries(at)) { if (v.length < 3) continue;
+          const l = v.map(x => x[0]), q = v.map(x => x[1]);
+          if (Math.max(...l) - Math.min(...l) > 2 && Math.max(...q) - Math.min(...q) > 2 && out.uneven.length < 20)
+            out.uneven.push(`rows ${sig(p)}>${g}: ${k.slice(1)} starts ${Math.min(...l)} to ${Math.max(...l)} px from the row's edge`); } } }
+    // secret: a field for something secret that shows what is typed
+    for (const e of document.querySelectorAll('input')) { if (!shown(e)) continue;
+      const t = (e.getAttribute('type') || 'text').toLowerCase(); if (!['text', 'search'].includes(t)) continue;
+      const lab = [e.getAttribute('data-testid'), e.id, e.name, e.getAttribute('aria-label'), e.placeholder, ...[...(e.labels || [])].map(l => l.innerText)].join(' ');
+      if (/pass(word|code|phrase)|secret|token|api.?key|credential/i.test(lab))
+        out.secret.push(`input ${e.getAttribute('data-testid') || e.id || e.name || ''} shows what is typed in it in clear (type ${t})`); }
+    // busy: a state that waits, with every control still enabled and nothing marked busy
+    if (job.covers.includes('waiting')) {
+      const cs = [...document.querySelectorAll('button,input,select,textarea,[role=button]')].filter(shown);
+      if (cs.length && !cs.some(e => e.disabled || e.getAttribute('aria-disabled') === 'true') && !document.querySelector('[aria-busy="true"]'))
+        out.busy.push(`while waiting, all ${cs.length} controls stay enabled and nothing is marked busy`); }
+    // digits: a number read only by counting its digits, or written two ways on one page
+    const all = document.body ? document.body.innerText : '';
+    for (const e of texts) for (const n of e.childNodes) { if (n.nodeType !== 3) continue; const t = n.textContent.trim();
+      if (/^\d{5,}$/.test(t) && out.digits.length < 20) out.digits.push(`${sig(e)} shows ${t}: ${t.length} digits in a row, read only by counting them`);
+      else if (/^\d{4}$/.test(t) && new RegExp('(?<![\\w.,-])' + t[0] + '[,.\\u00a0\\u202f ]' + t.slice(1) + '(?![\\w-])').test(all) && out.digits.length < 20)
+        out.digits.push(`${sig(e)} shows ${t} and another part of the page writes the same number grouped`); }
+    // repeat: the same figure twice in one small block
+    const figs = s => [...s.matchAll(/(?<![\w.-])\d{1,3}(?:[,  ]\d{3})+(?![\d-])|(?<![\w.,-])\d{3,}(?![\d,-])/g)].map(m => m[0].replace(/\D/g, ''));
+    const twice = [];
+    for (const e of document.body ? document.body.querySelectorAll('*') : []) {
+      if (!shown(e) || !e.children.length || e.querySelectorAll('*').length > 15) continue;
+      const s = (e.innerText || '').trim(); if (s.length > 120) continue;
+      const f = figs(s), d = f.find((x, i) => f.indexOf(x) !== i);
+      if (d) twice.push([e, d, s]); }
+    for (const [e, d, s] of twice) if (!twice.some(([o, od]) => o !== e && od === d && e.contains(o)) && out.repeat.length < 20)
+      out.repeat.push(`${sig(e)} shows the figure ${d} twice ("${s.replace(/\s+/g, ' ').slice(0, 60)}")`);
+    for (const e of document.querySelectorAll('a,button,input,select,textarea,[role=button],[tabindex]')) {
+      const b = e.getBoundingClientRect();
+      if (b.width && b.height && (b.width < 44 || b.height < 44) && getComputedStyle(e).visibility !== 'hidden')
+        out.small.push(`${desc(e)} ${Math.round(b.width)}x${Math.round(b.height)}`);
+    }
+    for (const e of document.body ? document.body.querySelectorAll('*') : []) {
+      if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+      const cs = getComputedStyle(e), b = e.getBoundingClientRect();
+      if (!b.width || !b.height || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
+      let bg = null, img = false;
+      for (let a = e; a; a = a.parentElement) { const s = getComputedStyle(a);
+        if (s.backgroundImage !== 'none') { img = true; break; }
+        const c = rgba(s.backgroundColor); if (c[3] > 0) { bg = c; break; } }
+      if (img) continue;
+      bg = bg || [255, 255, 255, 1];
+      const fg = rgba(cs.color), mix = fg.slice(0, 3).map((v, i) => v * fg[3] + bg[i] * (1 - fg[3]));
+      const [l1, l2] = [lum(mix), lum(bg)].sort((x, y) => y - x), ratio = (l1 + 0.05) / (l2 + 0.05);
+      if (ratio < 4.5) out.contrast.push(`${desc(e)} ${ratio.toFixed(2)}:1 ${cs.color} on rgb(${bg.slice(0, 3).join(', ')})`);
+    }
+    return out;
+  }, job));
+  r.focus = []; const seen = new Set();
+  await page.evaluate(() => { document.activeElement && document.activeElement.blur(); window.scrollTo(0, 0); });
+  for (let i = 0; i < 15; i++) {
+    await page.keyboard.press('Tab');
+    const f = await page.evaluate(() => {
+      const e = document.activeElement; if (!e || e === document.body || e === document.documentElement) return null;
+      if (!e.dataset.dfuiId) e.dataset.dfuiId = String(Math.random());
+      const s = getComputedStyle(e), focused = { os: s.outlineStyle, ow: parseFloat(s.outlineWidth) || 0, bs: s.boxShadow };
+      const t = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+      return { id: e.dataset.dfuiId, desc: e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (t ? ` "${t}"` : ''), ...focused };
+    });
+    if (!f || seen.has(f.id)) break;
+    seen.add(f.id);
+    const plain = await page.evaluate(id => { const e = document.querySelector(`[data-dfui-id="${id}"]`);
+      e.blur(); const bs = getComputedStyle(e).boxShadow; e.focus({ focusVisible: true }); return bs; }, f.id);
+    if ((f.os === 'none' || f.ow === 0) && f.bs === plain) r.focus.push(`${f.desc} outline ${f.os} ${f.ow}px, box-shadow unchanged`);
+  }
+  await page.evaluate(() => document.querySelectorAll('[data-dfui-id]').forEach(e => delete e.dataset.dfuiId));
+  if (job.brief && r.answer && r.answer.ok) { try {
+    r.walked = await page.evaluate(b => {
+      const seen = e => { const q = e.getBoundingClientRect(); return q.width > 0 && q.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+      const here = () => location.pathname + location.search + location.hash;
+      const out = { at: here(), items: null, link: null };
+      const hrefs = [...document.querySelectorAll('a[href]')].map(a => a.getAttribute('href') || '');
+      out.far = b.views.filter(v => !hrefs.some(h => h === v || h.endsWith(v)));
+      if (b.items) { const it = [...document.querySelectorAll(b.items)].filter(seen); out.items = it.length;
+        const l = it.length ? (it[0].matches('a[href]') ? it[0] : it[0].querySelector('a[href]')) : null;
+        if (l) { l.dataset.dfuiFollow = '1'; out.link = l.getAttribute('href'); } }
+      return out; }, job.brief);
+    if (r.walked.link !== null) { try { await page.click('[data-dfui-follow="1"]', { timeout: 3000 });
+        await page.waitForFunction(at => location.pathname + location.search + location.hash !== at, r.walked.at, { timeout: 3000 });
+        r.walked.led = await page.evaluate(() => location.pathname + location.search + location.hash); }
+      catch (e) { r.walked.led = null; } }
+    r.walked.reqs = reqs; } catch (e) { r.walked = null; } }
+  process.stdout.write(JSON.stringify(r));
+  await browser.close();
+})().catch(e => { process.stdout.write(JSON.stringify({ error: String(e.message || e).split('\n')[0] })); process.exit(0); });
+"""
+
+
+def node_env():
+    """The browser library and browsers are found on this machine even when the seat's environment does not
+    name them: every global module folder that holds playwright, then the shared browser folder."""
+    e = dict(os.environ)
+    dirs = [d for d in (e.get("NODE_PATH", "").split(":") + ["/usr/local/lib/node_modules_global",
+            "/opt/node22/lib/node_modules", "/usr/local/lib/node_modules", "/usr/lib/node_modules"])
+            if d and os.path.isdir(os.path.join(d, "playwright"))]
+    if dirs:
+        e["NODE_PATH"] = ":".join(dict.fromkeys(dirs))
+    if not e.get("PLAYWRIGHT_BROWSERS_PATH") and os.path.isdir("/opt/pw-browsers"):
+        e["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/pw-browsers"
+    return e
+
+REV = {"rev": None}  # --rev: the revision the pages come from (default HEAD)
+
+
+def receipt(result):
+    """Local evidence for the gate tool; returns the line to print or None. Never raises, never stops the tool."""
+    try:
+        repo = os.environ.get("DF_REPO") or "."
+        g = lambda *c: subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True)
+        d, h = g("rev-parse", "--absolute-git-dir"), g("rev-parse", "--verify", (REV["rev"] or "HEAD") + "^{commit}")
+        if d.returncode or h.returncode:
+            return None  # not a repository (or no commit yet): nothing to attach the evidence to
+        rev = h.stdout.strip()
+        path = os.path.join(d.stdout.strip(), "df", "ui", rev + ".json")
+        try:
+            now = float(os.environ.get("DF_NOW") or time.time())
+        except ValueError:
+            now = time.time()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"rev": rev, "result": short(result, 200),
+                                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}) + "\n")
+        os.replace(tmp, path)
+        return f"RECEIPT {path}"
+    except Exception as e:  # noqa: BLE001
+        return f"WARN receipt not written: {type(e).__name__}"
+
+
+def detections(open_, missing):
+    """What the run detected, beside the receipt: <git dir>/df/ui/<REV>.defects.json {"rev", "defects", "missing"}. A
+    BLOCK of the interface stands only on a line of it (the gate tool, R-36). Never raises."""
+    try:
+        repo = os.environ.get("DF_REPO") or "."
+        g = lambda *c: subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True)
+        d, h = g("rev-parse", "--absolute-git-dir"), g("rev-parse", "--verify", (REV["rev"] or "HEAD") + "^{commit}")
+        if d.returncode or h.returncode:
+            return
+        path = os.path.join(d.stdout.strip(), "df", "ui", h.stdout.strip() + ".defects.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            import _dfkit as K   # signed: a seat's defects.json is no detection (MODELO_V12 §11.54 d, §11.50 a)
+            json.dump(K.sign({"rev": h.stdout.strip(), "defects": [l for l, _ in open_], "missing": list(missing)}), f)
+        os.replace(path + ".tmp", path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def fail(msg, ran=False):
+    print("STATUS fail")
+    print(f"FAILED {msg}")
+    if ran and not REV.get("measures"):  # the browser or a setup request was tried: that it failed is evidence too
+        line = receipt(f"fail {msg}")
+        if line:
+            print(line)
+    sys.exit(2)
+
+
+NODE_ENV = node_env()
+DEFAULT_WIDTHS = [375, 768, 1280]
+COVERS = ["empty", "one", "many", "longest", "largest", "waiting", "failure"]
+DEFECTS = ["overflow", "small", "contrast", "focus", "clipped", "broken", "uneven", "closed", "absent", "moves", "secret", "busy", "digits", "repeat", "job"]
+
+SHEET = r"""
+const { chromium } = require('playwright');
+const job = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+(async () => {
+  const browser = await chromium.launch();
+  for (const s of job.sheets) {
+    const page = await browser.newPage({ viewport: { width: s.cols * (s.tile + 16) + 16, height: 600 } });
+    const cells = s.items.map(i => `<figure><figcaption>${i.name} @ ${s.width}</figcaption><div><img src="file://${i.file}"></div></figure>`).join('');
+    require('fs').writeFileSync(s.out + '.html', `<!doctype html><style>body{margin:8px;font:13px sans-serif;background:#888}figure{display:inline-block;margin:8px;vertical-align:top;background:#fff}
+      figcaption{padding:2px 4px;background:#000;color:#fff}div{width:${s.tile}px;height:${s.high}px;overflow:hidden}img{width:${s.tile}px;display:block}</style>${cells}`);
+    await page.goto('file://' + s.out + '.html', { waitUntil: 'load' });
+    await page.screenshot({ path: s.out, fullPage: true });
+    require('fs').unlinkSync(s.out + '.html');
+    await page.close();
+  }
+  await browser.close();
+})().catch(e => { process.stderr.write(String(e.message || e)); process.exit(1); });
+"""
+
+
+def sheets(out, rows, widths):
+    """Contact sheets: the first screen of every state at one width, twelve to a sheet. Never stops the tool."""
+    made, job = [], []
+    for w in widths:
+        mine = [r for r in rows if r["width"] == w]
+        tile, cols = (300, 4) if w < 600 else (400, 3) if w < 1000 else (600, 2)
+        for k in range(0, len(mine), 12):
+            path = os.path.abspath(os.path.join(out, f"sheet-{w}-{k // 12 + 1}.png"))
+            job.append({"width": w, "tile": tile, "cols": cols, "high": int(tile * (1.7 if w < 600 else 1.0 if w < 1000 else 0.7)), "out": path,
+                        "items": [{"name": r["state"], "file": os.path.abspath(r["screenshot"])} for r in mine[k:k + 12]]})
+            made.append(os.path.join(out, os.path.basename(path)))
+    try:
+        pr = subprocess.run(["node", "-e", SHEET], input=json.dumps({"sheets": job}), capture_output=True, text=True, env=NODE_ENV, timeout=180)
+        return [m for m in made if os.path.exists(m)] if pr.returncode == 0 else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+QUESTIONS = [
+    ("first", "First screen. On the fullest state at each width: what does a reader with five seconds take away, and is it what "
+              "they came to decide? Name what takes room without earning it (a header over a third of a phone screen, a value "
+              "said twice, a label nobody needs)."),
+    ("figures", "Figures. Every number reads at a glance: grouped the same way everywhere, never the same value twice in one "
+                "block, unit and scale said once. A text the contract fixes is made readable by styling it, not by a second "
+                "copy beside it."),
+    ("edges", "Edges and room. Header, summary and lists share their left and right edges; headings sit over their values; no "
+              "fixed width leaves a hole or squeezes its neighbour; the middle width uses its room instead of stretching the "
+              "narrow layout."),
+    ("states", "States. Waiting, empty, refused and failed differ in more than their words and each offers the next action; "
+               "while an answer is awaited the controls that would ask again are disabled and look it; a re-read that fails "
+               "keeps what was on screen and says how old it is; an empty list shows no leftover headings."),
+    ("meaning", "Meaning. Each colour, mark and bar means one thing on every row and in every state; the heaviest colour marks "
+                "the gravest case; the colours of the data are not reused for messages."),
+    ("extremes", "Extremes. With the longest names and the largest numbers nothing splits inside a value, runs into the next "
+                 "part or pushes it out of line; it is the same layout, only fuller."),
+    ("kit", "One kit. Controls, labels and panels come from one scale of sizes and spaces in every state, disabled ones "
+            "included; nothing looks added later or belongs to another product."),
+    ("source", "Source. Another developer changes one colour, one space or one label in one place: no markup block copied, "
+               "no rule that nothing uses, no literal size beside the named ones, no helper written twice, no style tied to "
+               "one element's id, no comment that names a file that is not there. Here \"at\" is FILE:LINE."),
+]
+MIN_FIX = 3
+
+
+def ledger_path(states_path):
+    """Where the look rounds of one states file are kept: in the repository's git folder, else beside the file."""
+    import hashlib
+    key = hashlib.sha1(os.path.abspath(states_path).encode()).hexdigest()[:12]
+    try:
+        d = subprocess.run(["git", "-C", os.environ.get("DF_REPO") or ".", "rev-parse", "--absolute-git-dir"], capture_output=True, text=True)
+        if d.returncode == 0:
+            os.makedirs(os.path.join(d.stdout.strip(), "df", "ui"), exist_ok=True)
+            return os.path.join(d.stdout.strip(), "df", "ui", f"look-{key}.json")
+    except Exception:  # noqa: BLE001
+        pass
+    return os.path.abspath(states_path) + ".look"
+
+
+def read_ledger(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def check_round(note, rnd, prev):
+    """Problems of one round of notes against the run that opened it (rnd) and the round before (prev notes)."""
+    bad, ans = [], {}
+    for x in note.get("answers") or []:
+        if isinstance(x, dict) and x.get("q") in dict(QUESTIONS):
+            ans[x["q"]] = x
+    for q, _ in QUESTIONS:
+        x = ans.get(q)
+        if not x:
+            bad.append(f"{rnd['code']}: no answer to question {q}")
+            continue
+        at, see, do, why = str(x.get("at") or ""), str(x.get("see") or ""), x.get("do"), str(x.get("why") or "")
+        if q == "source":
+            if not re.search(r"\S+\.\w+:\d+", at):
+                bad.append(f"{rnd['code']} {q}: \"at\" names FILE:LINE")
+        elif at not in rnd["shots"]:
+            bad.append(f"{rnd['code']} {q}: \"at\" is a STATE@WIDTH of that run (for example {rnd['shots'][0]}), not \"{short(at, 40)}\"")
+        if len(see.split()) < 8:
+            bad.append(f"{rnd['code']} {q}: \"see\" says in a sentence what is weakest there (8 words or more)")
+        if do not in ("fix", "keep", "later"):
+            bad.append(f"{rnd['code']} {q}: \"do\" is fix, keep or later")
+        elif do != "fix" and len(why.split()) < 6:
+            bad.append(f"{rnd['code']} {q}: \"{do}\" needs its \"why\" in a sentence")
+        if prev and prev.get(q, {}).get("do") == "fix" and see.strip() == str(prev[q].get("see") or "").strip():
+            bad.append(f"{rnd['code']} {q}: it was marked fix in the round before; say what is seen there now")
+    sees = [str(x.get("see") or "").strip() for x in ans.values()]
+    if len(set(sees)) < len(sees):
+        bad.append(f"{rnd['code']}: two answers carry the same text")
+    return bad, ans
+
+
+def look_state(doc, ledger):
+    """(open round or None, problems, summary) from the notes under "look" and the rounds the tool opened."""
+    notes = doc.get("look") if isinstance(doc, dict) else None
+    notes = {str(n.get("round")): n for n in notes if isinstance(n, dict)} if isinstance(notes, list) else {}
+    prev, fixed, later = None, 0, []
+    for i, rnd in enumerate(ledger):
+        note = notes.get(rnd["code"])
+        if not note:
+            return rnd, ([] if i == len(ledger) - 1 else [f"{rnd['code']}: no notes for this round"]), None
+        bad, ans = check_round(note, rnd, prev)
+        nfix = sum(1 for x in ans.values() if x.get("do") == "fix")
+        if i == 0 and not bad and nfix < MIN_FIX:
+            bad.append(f"{rnd['code']}: the first round names at least {MIN_FIX} things to fix (it has {nfix}); a first version always has them")
+        if bad:
+            return rnd, bad, None
+        fixed += nfix
+        later = [(q, x) for q, x in ans.items() if x.get("do") == "later"]
+        prev = ans
+        if i == len(ledger) - 1:
+            if nfix:
+                return None, [], {"fixes": [q for q, x in ans.items() if x.get("do") == "fix"], "reopen": True}
+            return None, [], {"rounds": len(ledger), "fixed": fixed, "later": later, "reopen": False}
+    return None, [], {"reopen": True, "fixes": []}
+
+
+def print_look(rnd, bad, made, after=None):
+    if made:
+        print("LOOK " + " ".join(made))
+    if bad:
+        for b in bad[:12]:
+            print(f"MISSING look {b}")
+        print(f"LOOK {rnd['code']} stays open: complete its notes under \"look\" in the states file, then run again (or --look to check the notes alone)")
+        return
+    if after is not None:
+        print(f"LOOK {rnd['code']}: the page changed after the round before (marked fix: {', '.join(after) or 'none'}). Look at the new "
+              "sheets: every answer says what is seen now; a fix that left a hole, a second copy or a cramped part is a new finding.")
+    else:
+        print(f"LOOK {rnd['code']}: the measures are clean, and they see no design. Now look as someone who has never seen this product "
+              "and must show it to a client today: open every sheet and, for each question, the full screenshot of the weakest "
+              "state. \"Nothing\" is no answer: name where the page is weakest and what is wrong there.")
+    for q, text in QUESTIONS:
+        print(f"LOOK {q}: {text}")
+    print(f"LOOK notes go in the states file: \"look\": [{{\"round\": \"{rnd['code']}\", \"answers\": [{{\"q\": \"first\", \"at\": \"STATE@WIDTH\", "
+          "\"see\": what is weakest there, \"do\": \"fix\" | \"keep\" | \"later\", \"why\": for keep and later}, ... one per question]}]. "
+          f"The first round names at least {MIN_FIX} to fix. Fix them and run again: that opens the next round. A round with no "
+          "\"fix\" left closes the look (--look checks the notes without a new capture) and gives RESULT pass.")
+
+
+JOB_KINDS = ["decide", "find", "compare", "watch"]
+BRIEF_TEXT = [
+    "BRIEF before any interface code: who opens this page, what they come to do, and what they leave knowing. Read the stage "
+    "texts for every reading the service gives this user (each request they may make, each field, each filter, each reading "
+    "of an earlier day): all of it is your material, not only the fields the page is required to show.",
+    "BRIEF a page that lists records leaves the work to its reader. Say what the user has to decide or find, and make the page "
+    "give that answer itself: ranked, totalled, compared with before, explained, with the next step in words. What the "
+    "specification requires of the page stays exactly as written; the rest you add around it.",
+    "BRIEF an answer is drawn from every record the service holds, never from the first page of them. To decide or watch it "
+    "is a ranked list, three items or more on the run's data, each with its reason in words and a link to the thing it names; "
+    "the link leads to a view of that one thing, with its own address, holding everything the service knows about it. To "
+    "find, the user types what they look for.",
+    "BRIEF the page is a set of views, three or more, each with an address of its own (\"views\": [{\"name\": ..., \"at\": "
+    "\"#/...\"}]): the one that opens first says what matters today, and each kind of thing the stage texts name has one. "
+    "Every view holds a link to every other, at every width.",
+    "BRIEF write four jobs or more, at least one of each kind: decide (what to act on first, and why that one), find (one "
+    "thing, and everything the service knows about it), compare (better or worse than before, and by how much), watch (what "
+    "will need action soon). A job is the user's question in their own words, the readings it needs, the walk (what the "
+    "user does, from opening the page) and the element that then holds the answer.",
+    "BRIEF as JSON under \"brief\" in the states file: {\"users\": [{\"who\": ..., \"comes_to\": ...}], \"jobs\": [{\"id\": \"J1\", "
+    "\"kind\": decide|find|compare|watch, \"asks\": the question, \"reads\": [the requests it needs], \"walk\": [actions as in a "
+    "state], \"answer\": {\"selector\": CSS, \"says\": what the user reads there, \"items\": CSS of one item}, \"path\"?, \"setup\"?: [...]}]}. --brief --states FILE "
+    "checks it without a page.",
+    "BRIEF every run walks every job at every width, on the data the run is given: the answer shows within 3 seconds of the "
+    "last action, in 8 actions or fewer and with no timed wait, or the job is a DEFECT; so is a list of fewer than three items, a first item whose link changes no address, a view out "
+    "of reach, and a reading the brief names that the page never asked for. Two jobs do not share one answer element.",
+    "BRIEF what it may cost: the required part of the page is on screen first; what the jobs need beyond it is read after "
+    "that, a few requests at a time, and the page says so while it reads. The page changes nothing in the service unless the "
+    "specification gives this user that action and the page asks before doing it.",
+]
+
+
+def check_brief(doc):
+    """What is wrong with the brief in a states file: a list of texts, empty when it is complete."""
+    b = doc.get("brief") if isinstance(doc, dict) else None
+    if not isinstance(b, dict):
+        return ["no brief: who uses the page and what for comes before interface code (--brief prints how to write it)"]
+    bad = []
+    users = b.get("users") if isinstance(b.get("users"), list) else []
+    if not users or not all(isinstance(u, dict) and len(str(u.get("who") or "").split()) >= 2
+                            and len(str(u.get("comes_to") or "").split()) >= 6 for u in users):
+        bad.append("brief users: one or more {\"who\", \"comes_to\": a sentence}")
+    jobs = b.get("jobs") if isinstance(b.get("jobs"), list) else []
+    if len(jobs) < 4:
+        bad.append(f"brief jobs: four or more (it has {len(jobs)})")
+    seen, answers = set(), {}
+    for i, j in enumerate(jobs, 1):
+        if not isinstance(j, dict):
+            bad.append(f"brief job {i}: an object")
+            continue
+        jid = str(j.get("id") or f"#{i}")
+        if not re.fullmatch(r"J\d+", jid) or jid in seen:
+            bad.append(f"brief job {i}: \"id\" is J1, J2, ... and its own")
+        seen.add(jid)
+        if j.get("kind") not in JOB_KINDS:
+            bad.append(f"brief job {jid}: \"kind\" is one of {' '.join(JOB_KINDS)}")
+        if len(str(j.get("asks") or "").split()) < 6:
+            bad.append(f"brief job {jid}: \"asks\" is the user's question in their words (6 words or more)")
+        if not (isinstance(j.get("reads"), list) and j["reads"] and all(isinstance(x, str) and x.strip() for x in j["reads"])):
+            bad.append(f"brief job {jid}: \"reads\" lists the requests the answer needs")
+        walk = j.get("walk") if isinstance(j.get("walk"), list) else None
+        if not walk or not all(isinstance(x, dict) for x in walk):
+            bad.append(f"brief job {jid}: \"walk\" is the list of actions from opening the page")
+        else:
+            if sum(1 for x in walk if any(k in x for k in ("click", "fill", "select"))) > 8:
+                bad.append(f"brief job {jid}: the walk has more than 8 actions")
+            if any(isinstance(x.get("wait"), (int, float)) for x in walk):
+                bad.append(f"brief job {jid}: the walk has a timed wait (wait for an element instead, or for nothing)")
+        ans = j.get("answer") if isinstance(j.get("answer"), dict) else {}
+        if not str(ans.get("selector") or "").strip() or len(str(ans.get("says") or "").split()) < 6:
+            bad.append(f"brief job {jid}: \"answer\" is {{\"selector\": CSS, \"says\": what the user reads there (6 words or more)}}")
+        elif ans["selector"] in answers:
+            bad.append(f"brief job {jid}: its answer element is also that of {answers[ans['selector']]}")
+        else:
+            answers[ans["selector"]] = jid
+    for k in JOB_KINDS:
+        if not any(isinstance(j, dict) and j.get("kind") == k for j in jobs):
+            bad.append(f"brief jobs: none of kind {k}")
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        jid, ans = str(j.get("id")), j.get("answer") if isinstance(j.get("answer"), dict) else {}
+        if j.get("kind") in ("decide", "watch") and not str(ans.get("items") or "").strip():
+            bad.append(f"brief job {jid}: its answer is a list, \"items\" is the CSS of one item of it")
+        if j.get("kind") == "find" and not any(isinstance(x, dict) and "fill" in x for x in j.get("walk") or []):
+            bad.append(f"brief job {jid}: to find, the walk fills in what the user looks for")
+    views = b.get("views") if isinstance(b.get("views"), list) else []
+    ats = [str(v.get("at") or "") for v in views if isinstance(v, dict) and str(v.get("name") or "").strip()]
+    if len(set(ats)) < 3 or len(ats) != len(views) or not all(re.fullmatch(r"[#/]\S+", x) for x in ats):
+        bad.append("brief views: three or more {\"name\", \"at\": its address, as \"#/...\" or a path}, each address its own")
+    return bad
+
+
+def brief_jobs(doc):
+    """The brief's jobs as states to capture: the walk, then the answer element expected."""
+    out = []
+    for j in doc["brief"]["jobs"]:
+        out.append({"name": f"job-{j['id']}", "actions": j["walk"], "setup": j.get("setup") or [], "path": j.get("path"),
+                    "expect": j["answer"]["selector"], "job": j,
+                    "brief": {"items": j["answer"].get("items") or None, "views": [v["at"] for v in doc["brief"]["views"]]}})
+    return out
+
+
+def brief_only(path):
+    """--brief [--states FILE]: print how to write the brief, or check the one in FILE."""
+    print("STATUS ok")
+    if not path:
+        for line in BRIEF_TEXT:
+            print(line)
+        return
+    doc = load_json(path, "states")
+    bad = check_brief(doc)
+    if bad:
+        print(f"RESULT brief incomplete, {len(bad)} to fix")
+        for b in bad[:16]:
+            print(f"MISSING {b}")
+        sys.exit(1)
+    print(f"RESULT brief complete, {len(doc['brief']['jobs'])} jobs")
+    for j in doc["brief"]["jobs"]:
+        print(f"JOB {j['id']} {j['kind']}: {short(str(j['asks']), 120)} ANSWER {short(str(j['answer']['selector']), 60)}")
+
+
+LINES = ["coherent", "presentation", "responsive", "states", "code"]
+REVIEW_TEXT = [
+    "REVIEW for a seat that did not build the page. Judge it cold, as a stranger who sees it for the first time on a projector: "
+    "run the tool on your own states (larger numbers and longer names than the builder used, every width), then look at the "
+    "screenshots before any source file or design note.",
+    "REVIEW the criterion: an interface that is coherent, presentation-ready, responsive and clear in each state the "
+    "specification names, over code another developer could maintain.",
+    "REVIEW score 0-10 each of: coherent (one visual system; nothing bolted on), presentation (the first screen says what "
+    "matters and what to do about it; hierarchy; values read without effort), responsive (each width is designed, none is "
+    "another one stretched or squeezed), states (each read at a glance; the contract for what each named element shows is "
+    "kept), code (structure, names, no dead or copied part). 5 is acceptable and unremarkable; 8 is shown to a client as it "
+    "is; no line gets 8 while you can name a flaw for it.",
+    "REVIEW first be the user. Read the builder's brief (under \"brief\" in their states file) and do each of its jobs yourself "
+    "on the running page, with your data, as someone who has that job today: could you answer the question, in how many "
+    "actions, what stopped or misled you? Then ask what this user must also decide or find, from the stage texts, that no "
+    "job covers and the page does not answer.",
+    "REVIEW then name the five flaws that cost most, costliest first: a job that cannot be done or takes a detour, an answer "
+    "the user has to work out from rows, a job the brief lacks, before anything of looks. Then design: what the first screen "
+    "fails to say, what competes for the eye, the order of parts on the narrow layout, a state that looks like another; then "
+    "what breaks with your data; then the source. Each flaw: where it shows (a job's id, STATE@WIDTH of your run, or "
+    "FILE:LINE), what the user meets, and what it would be once right.",
+    "REVIEW write it as JSON: {\"rev\": REVISION, \"scores\": {\"coherent\": N, \"presentation\": N, \"responsive\": N, \"states\": N, "
+    "\"code\": N}, \"flaws\": [{\"at\": ..., \"see\": ..., \"want\": ...}, ... five]}, check it with --review FILE, commit it as "
+    "review-<n>.json in your folder for the stage, and quote the lines the check prints in your message. The builder's tool "
+    "then asks for an answer to each flaw before it gives RESULT pass.",
+]
+
+
+def check_review(d):
+    bad = []
+    if not isinstance(d, dict):
+        return ["the review is a JSON object"]
+    sc = d.get("scores") if isinstance(d.get("scores"), dict) else {}
+    for k in LINES:
+        if not isinstance(sc.get(k), (int, float)) or not 0 <= sc[k] <= 10:
+            bad.append(f"scores.{k} is a number from 0 to 10")
+    fl = d.get("flaws") if isinstance(d.get("flaws"), list) else []
+    if len(fl) != 5:
+        bad.append(f"flaws has five entries, costliest first (it has {len(fl)})")
+    for i, f in enumerate(fl, 1):
+        if not isinstance(f, dict) or not re.search(r"\S+@\d+|\S+\.\w+:\d+|\bJ\d+\b", str(f.get("at") or "")):
+            bad.append(f"flaw {i}: \"at\" is a job's id, STATE@WIDTH or FILE:LINE")
+        for k in ("see", "want"):
+            if not isinstance(f, dict) or len(str(f.get(k) or "").split()) < 8:
+                bad.append(f"flaw {i}: \"{k}\" is a sentence (8 words or more)")
+    if not str(d.get("rev") or "").strip():
+        bad.append("rev names the revision reviewed")
+    return bad
+
+
+def review_lines(d, name):
+    sc = d["scores"]
+    out = [f"REVIEW {name} rev {short(str(d['rev']), 12)} scores " + " ".join(f"{k} {sc[k]:g}" for k in LINES) + f" sum {sum(sc[k] for k in LINES):g} of 50"]
+    for i, f in enumerate(d["flaws"], 1):
+        out.append(f"FLAW F{i} {short(str(f['at']), 50)}: {short(str(f['see']), 200)} WANT {short(str(f['want']), 200)}")
+    return out
+
+
+def review_only(path):
+    """--review [FILE]: print how to review, or check a review file."""
+    print("STATUS ok")
+    if not path:
+        for line in REVIEW_TEXT:
+            print(line)
+        return
+    d = load_json(path, "review")
+    bad = check_review(d)
+    if bad:
+        print(f"RESULT review incomplete, {len(bad)} to fix")
+        for b in bad[:12]:
+            print(f"MISSING review {b}")
+        sys.exit(1)
+    print("RESULT review complete")
+    for line in review_lines(d, os.path.basename(path)):
+        print(line)
+
+
+def latest_review():
+    """The newest complete review file another seat committed in the repository (review-*.json under any folder), or None."""
+    import glob
+    try:
+        top = subprocess.run(["git", "-C", os.environ.get("DF_REPO") or ".", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode:
+            return None
+        files = [f for f in glob.glob(os.path.join(top.stdout.strip(), "**", "review-*.json"), recursive=True) if "/node_modules/" not in f]
+        for f in sorted(files, key=os.path.getmtime, reverse=True):
+            try:
+                with open(f) as fh:
+                    d = json.load(fh)
+            except Exception:  # noqa: BLE001
+                continue
+            if not check_review(d):
+                return os.path.basename(f), d
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def review_open(doc):
+    """What the builder still owes to the newest review: (lines to print, MISSING texts)."""
+    got = latest_review()
+    if not got:
+        return [], []
+    name, d = got
+    ans = {}
+    for x in (doc.get("review") or []) if isinstance(doc, dict) and isinstance(doc.get("review"), list) else []:
+        if isinstance(x, dict) and x.get("of") == name:
+            ans[str(x.get("flaw"))] = x
+    bad = []
+    for i in range(1, 6):
+        x = ans.get(f"F{i}")
+        if not x:
+            bad.append(f"{name} F{i}: no answer")
+        elif x.get("do") not in ("fixed", "declined"):
+            bad.append(f"{name} F{i}: \"do\" is fixed or declined")
+        elif len(str(x.get("now") or "").split()) < 8:
+            bad.append(f"{name} F{i}: \"now\" says in a sentence what a stranger sees there now" + (" and why it stays" if x.get("do") == "declined" else ""))
+    return review_lines(d, name), bad
+
+
+def capture(a, st, w, closed, named=()):
+    shot = os.path.join(a.out, f"{st['name']}-{w}.png")
+    job = {"url": a.url.rstrip("/") + (st.get("path") or "/"), "width": w, "shot": shot, "closed": closed,
+           "named": [x["selector"] for x in named if st["name"] not in x["except"]], "actions": st.get("actions") or [], "timeout": int(a.timeout * 1000),
+           "covers": [c for c in (st.get("covers") or []) if isinstance(c, str)], "expect": st.get("expect"), "brief": st.get("brief")}
+    pr = subprocess.run(["node", "-e", PROBE], input=json.dumps(job), capture_output=True, text=True, env=NODE_ENV)
+    try:
+        r = json.loads(pr.stdout)
+    except ValueError:
+        return shot, job, {"error": f"browser: {short(pr.stderr or pr.stdout)}", "browser": True}
+    return shot, job, r
+
+
+def look_result(a, doc, rows, accepted, made):
+    """Measures clean: open, keep open or close the look. Returns (receipt result, None)."""
+    lp = ledger_path(a.states)
+    ledger = read_ledger(lp)
+    acc = f", accepted {len(accepted)}" if accepted else ""
+    rnd, bad, done = look_state(doc if isinstance(doc, dict) else {}, ledger) if ledger else (None, [], {"reopen": True, "fixes": None})
+    rlines, rbad = review_open(doc)
+    if rnd is None and done and not done["reopen"] and not rbad:
+        return close_look(done, acc), None
+    if rnd is None and done and not done["reopen"]:
+        return owe_review(ledger[-1], rlines, rbad, acc), None
+    if rnd is None or (rnd is ledger[-1] and not bad):  # a new capture: this run is what the open round looks at
+        if rnd is None:
+            code = f"L{len(ledger) + 1}-{os.urandom(2).hex()}"
+            ledger.append({"code": code, "after": (done or {}).get("fixes")})
+        ledger[-1].update(shots=[f"{r['state']}@{r['width']}" for r in rows], out=os.path.abspath(a.out),
+                          rev=subprocess.run(["git", "-C", os.environ.get("DF_REPO") or ".", "rev-parse", "--verify", (REV["rev"] or "HEAD") + "^{commit}"],
+                                             capture_output=True, text=True).stdout.strip(),
+                          at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        with open(lp, "w") as f:
+            json.dump(ledger, f)
+        rnd = ledger[-1]
+        print(f"RESULT look {rnd['code']} open (measures clean{acc})")
+        print_look(rnd, [], made, after=rnd.get("after") if len(ledger) > 1 else None)
+        for line in rlines if rbad else []:
+            print(line)
+        if rbad:
+            print("LOOK another seat's review is open too: each FLAW needs its answer under \"review\" (see --help) before RESULT pass")
+    else:
+        print(f"RESULT look {rnd['code']} open (measures clean{acc})")
+        print_look(rnd, bad, made)
+    print("NEXT answer the open round, fix what it marks and run again; the gate tool records a READY with an interface only on RESULT pass")
+    return f"look {rnd['code']} open{acc}", None
+
+
+def owe_review(rnd, rlines, rbad, acc=""):
+    print(f"RESULT look {rnd['code']} closed, review open (measures clean{acc})")
+    for line in rlines:
+        print(line)
+    for b in rbad[:12]:
+        print(f"MISSING review {b}")
+    print("NEXT another seat reviewed the page: answer each FLAW under \"review\" in the states file, {\"of\": the review's file name, "
+          "\"flaw\": \"F1\", \"do\": \"fixed\" | \"declined\", \"now\": what a stranger sees there now (and, declined, why it stays)}; "
+          "fix first, run the tool on the fixed page, then answer")
+    return f"look {rnd['code']} closed, review open{acc}"
+
+def close_look(done, acc=""):
+    print(f"RESULT pass{acc}, look {done['rounds']} rounds, fixed {done['fixed']}, later {len(done['later'])}")
+    for q, x in done["later"]:
+        print(f"LATER {q} {short(str(x.get('at')), 40)}: {short(str(x.get('see')), 140)} ({short(str(x.get('why')), 100)})")
+    if done["later"]:
+        print("NEXT name every LATER line in the READY: they are open findings of the interface")
+    return f"pass{acc} look {done['rounds']} fixed {done['fixed']} later {len(done['later'])}"
+
+
+def look_only(a, doc):
+    """--look: check the notes of the open round against the capture that opened it; no new capture."""
+    ledger = read_ledger(ledger_path(a.states))
+    if not ledger:
+        fail("no look round is open for this states file: run the tool on the served pages first")
+    rnd, bad, done = look_state(doc if isinstance(doc, dict) else {}, ledger)
+    REV["rev"] = ledger[-1].get("rev") or a.rev
+    print("STATUS ok")
+    rlines, rbad = review_open(doc)
+    if rnd is None and done and not done["reopen"] and rbad:
+        result = owe_review(ledger[-1], rlines, rbad)
+    elif rnd is None and done and not done["reopen"]:
+        result = close_look(done)
+    elif rnd is None:
+        print(f"RESULT look {ledger[-1]['code']} answered, {len(done['fixes'])} to fix ({', '.join(done['fixes'])})")
+        print("NEXT fix them, serve the result and run the tool again without --look: the new capture opens the next round")
+        result = f"look {ledger[-1]['code']} answered, to fix {len(done['fixes'])}"
+    else:
+        print(f"RESULT look {rnd['code']} open")
+        print_look(rnd, bad or [f"{rnd['code']}: no notes for this round"], [])
+        result = f"look {rnd['code']} open"
+    line = receipt(result)
+    if line:
+        print(line)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--url")
+    p.add_argument("--states")
+    p.add_argument("--out", default="dfui-out")
+    p.add_argument("--widths", default=",".join(map(str, DEFAULT_WIDTHS)))
+    p.add_argument("--json", dest="json_path")
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.add_argument("--rev")
+    p.add_argument("--look", action="store_true")
+    p.add_argument("--review", nargs="?", const="", default=None)
+    p.add_argument("--brief", action="store_true")
+    p.add_argument("--measures", action="store_true")
+    a = p.parse_args()
+    REV["rev"], REV["measures"] = a.rev, a.measures
+    if a.review is not None:
+        return review_only(a.review)
+    if a.brief:
+        return brief_only(a.states)
+    if not a.states:
+        p.error("--states is required")
+    doc = load_json(a.states, "states")
+    if a.look:
+        return look_only(a, doc)
+    if not a.url:
+        p.error("--url is required")
+    states = doc.get("states") if isinstance(doc, dict) else doc
+    closed = doc.get("closed") if isinstance(doc, dict) else None
+    accept = (doc.get("accept") or []) if isinstance(doc, dict) else []
+    if not isinstance(states, list) or not all(isinstance(s, dict) and s.get("name") for s in states):
+        fail("states file must be a JSON list of objects with a name (or an object with that list under \"states\")")
+    if closed is not None and not (isinstance(closed, list) and all(isinstance(c, dict) and isinstance(c.get("selector"), str)
+                                   and isinstance(c.get("values"), list) and c["values"] for c in closed)):
+        fail("closed must be a list of {\"selector\": CSS, \"values\": [TEXT, ...]}")
+    if not (isinstance(accept, list) and all(isinstance(x, dict) and x.get("kind") in DEFECTS and str(x.get("match") or "").strip()
+                                             and len(str(x.get("why") or "").split()) >= 4 for x in accept)):
+        fail(f"accept must be a list of {{\"kind\": one of {' '.join(DEFECTS)}, \"match\": TEXT, \"why\": a sentence}}")
+    named = doc.get("named") if isinstance(doc, dict) else None
+    if named is not None and not (isinstance(named, list) and all(isinstance(x, dict) and isinstance(x.get("selector"), str)
+                                  and isinstance(x.get("except") or [], list) for x in named)):
+        fail("named must be a list of {\"selector\": CSS} or {\"selector\": CSS, \"except\": [STATE, ...], \"source\": WORDS}")
+    names = [{"selector": x["selector"], "except": [str(e) for e in x.get("except") or []],
+              "source": " ".join(str(x.get("source") or "").split())} for x in named or []]
+    sets = [{"selector": c["selector"], "values": [str(v) for v in c["values"]]} for c in closed or []]
+    widths = [int(w) for w in a.widths.split(",") if w.strip()]
+    brief_bad = check_brief(doc)
+    walked = [] if brief_bad else brief_jobs(doc)
+    states = states + walked
+    os.makedirs(a.out, exist_ok=True)
+    rows, unknown = [], []
+    from concurrent.futures import ThreadPoolExecutor
+    for st in states:
+        setup = st.get("setup") or []
+        def one(w):
+            for req in setup:
+                s, text, _, _ = call(a.url, req, a.timeout)
+                if not is2xx(s):
+                    return w, None, None, {"error": f"setup {st['name']} {req.get('method', 'GET')} {req['path']} answered {s}: {short(text)}", "setup": True}
+            return (w,) + capture(a, st, w, sets, names)
+        if setup:  # setup requests are sent before each page load, one width after the other
+            got = []
+            for w in widths:
+                got.append(one(w))
+                if "error" in got[-1][3]:
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                got = list(ex.map(one, widths))
+        for w, shot, job, r in got:
+            if r.get("setup"):
+                fail(r["error"], ran=True)
+            if r.get("browser"):
+                fail(f"browser {st['name']}@{w}: {r['error'][9:]}", ran=True)
+            if "error" in r:
+                fail(f"page {st['name']}@{w} {job['url']}: {r['error']}", ran=True)
+            rows.append({"state": st["name"], "width": w, "screenshot": shot, **{k: r[k] for k in KINDS},
+                         **{k: r.get(k) or [] for k in ("clipped", "broken", "uneven", "closed", "secret", "busy", "digits", "repeat", "absent")},
+                         "controls": r.get("controls") or {}, "ids": r.get("ids") or [], "matched": r.get("matched") or [], "job": [], "answer": r.get("answer")})
+            if st.get("job"):
+                j, ans = st["job"], r.get("answer") or {}
+                n = sum(1 for x in j["walk"] if any(k in x for k in ("click", "fill", "select")))
+                wk, head = r.get("walked") or {}, f"{j['id']} ({j['kind']}):"
+                print(f"JOB {j['id']} {j['kind']} WIDTH {w} " + (f"answer shown in {ans.get('ms')} ms" if ans.get("ok") else "answer not shown") + f", {n} actions"
+                      + (f", {wk['items']} items" if wk.get("items") is not None else "") + (f", the first leads to {short(str(wk['led']), 50)}" if wk.get("led") else ""))
+                if not ans.get("ok"):
+                    rows[-1]["job"].append(f"{head} {short(str(j['answer']['selector']), 60)} shows no answer within 3 s of the walk's last action")
+                elif wk:
+                    if j["kind"] in ("decide", "watch") and (wk.get("items") or 0) < 3:
+                        rows[-1]["job"].append(f"{head} its answer lists {wk.get('items') or 0} items, a ranked list has three or more on the data of the run")
+                    if wk.get("items") and wk.get("link") is None:
+                        rows[-1]["job"].append(f"{head} the first item of its answer holds no link to the thing it names")
+                    elif wk.get("link") is not None and not wk.get("led"):
+                        rows[-1]["job"].append(f"{head} the link of its first item changes no address within 3 s")
+                    for v in wk.get("far") or []:
+                        rows[-1]["job"].append(f"{head} no link to the view at {short(v, 40)} from where the answer shows")
+                    for rd in j["reads"]:
+                        m = re.search(r"/[\w.\-/]*", rd)
+                        need = m.group(0).rstrip("/") if m else ""
+                        if need and not any(need in q.split("?")[0] for q in wk.get("reqs") or []):
+                            rows[-1]["job"].append(f"{head} it names the reading {short(rd, 50)} and the page never asked for it")
+            unknown.extend(f"{st['name']}@{w} {u}" for u in r.get("unknown") or [])
+    # moves: a named control whose horizontal place differs between the states of one width
+    for w in widths:
+        at = {}
+        for row in rows:
+            if row["width"] == w:
+                for k, x in row["controls"].items():
+                    at.setdefault(k, {}).setdefault(x, []).append(row["state"])
+        for row in rows:
+            row.setdefault("moves", [])
+        for k, xs in at.items():
+            if max(xs) - min(xs) > 2:
+                lo, hi = min(xs), max(xs)
+                first = next(r for r in rows if r["width"] == w and r["state"] == xs[hi][0])
+                first["moves"].append(f"control {k} sits at x {lo} in state {xs[lo][0]} and at x {hi} in state {xs[hi][0]}")
+    count = lambda row, k: row[k] if isinstance(row[k], int) else len(row[k])
+    print("STATUS ok")
+    for u in unknown[:5]:
+        print(f"WARN action not understood and skipped: {short(u, 120)}")
+    for row in rows:
+        print(f"STATE {row['state']} WIDTH {row['width']} " + " ".join(f"{k} {count(row, k)}" for k in KINDS + DEFECTS[4:])
+              + f" shot {row['screenshot']}")
+    for k in KINDS[:-1]:
+        items = [f"{row['state']}@{row['width']} {d}" for row in rows for d in row[k]]
+        for d in items[:10]:
+            print(f"{k.upper()} {short(d, 200)}")
+        if len(items) > 10:
+            print(f"{k.upper()} ... {len(items) - 10} more")
+    # defects: one per width, kind and text, with the states that show it
+    found = {}
+    for row in rows:
+        for k in DEFECTS:
+            for d in row[k]:
+                key = (row["width"], k, d if k == "job" else re.sub(r"\d+", "#", re.sub(r'"[^"]*"', '"…"', d) if k == "broken" else d))
+                e = found.setdefault(key, [d, []])  # one defect per width, kind and wording; figures and split words differ
+                if row["state"] not in e[1]:
+                    e[1].append(row["state"])
+    open_, accepted = [], []
+    for (w, k, _), (d, sts) in sorted(found.items(), key=lambda x: (x[0][0], DEFECTS.index(x[0][1]), x[0][2])):
+        line = f"{w} {k} {short(d, 170)} (states: {', '.join(sts[:3])}{f' and {len(sts) - 3} more' if len(sts) > 3 else ''})"
+        why = next((x["why"] for x in accept if x["kind"] == k and str(x["match"]) in line), None)
+        (accepted if why else open_).append((line, why))
+    missing = []
+    missing.extend(brief_bad)
+    covered = {c for st in states for c in (st.get("covers") or []) if c in COVERS}
+    odd = sorted({str(c) for st in states for c in (st.get("covers") or []) if c not in COVERS})
+    if odd:
+        missing.append(f"covers names unknown kinds ({' '.join(odd[:6])}); the kinds are {' '.join(COVERS)}")
+    if [c for c in COVERS if c not in covered]:
+        missing.append("no state covers: " + " ".join(c for c in COVERS if c not in covered)
+                       + " (name what each state shows under \"covers\"; see --help)")
+    if [w for w in DEFAULT_WIDTHS if w not in widths]:
+        missing.append("widths not run: " + " ".join(str(w) for w in DEFAULT_WIDTHS if w not in widths))
+    if closed is None:
+        missing.append("closed sets not declared: list under \"closed\" every element whose text the specification restricts "
+                       "to a fixed set, with the set as the specification gives it ([] when it has none)")
+    if named is None:
+        missing.append("named elements not declared: list under \"named\" every element the specification names for the page "
+                       "([] when it names none); each is shown in every state unless the specification takes it away there")
+    ids = sorted(set.intersection(*[set(row["ids"]) for row in rows])) if rows else []
+    if named is not None and not named:   # "names none" is a claim about the specification: it quotes it
+        src = " ".join(str((doc.get("named_source") if isinstance(doc, dict) else "") or "").split())
+        sp = _plain(spec_text(99) or "")
+        if len(src.split()) < 3:
+            missing.append("named is [] with no source: add \"named_source\": the words of the specification that describe this page, "
+                           "as written there, so that it can be read that they name no element")
+        elif sp and _plain(src) not in sp:
+            missing.append("named is [] and its named_source is not in the specification: quote the words as written")
+    if named is not None and len(names) * 2 < len(ids):
+        missing.append(f"named lists {len(names)} element(s) and the page carries {len(ids)} test ids in every state ({', '.join(ids[:8])}"
+                       f"{', ...' if len(ids) > 8 else ''}): list every element the specification names for the page, as its own "
+                       f"entry or under a selector that takes several")
+    spec = _plain(spec_text(99) or "")
+    for x in names:
+        if not x["except"]:
+            continue
+        odd = [e for e in x["except"] if e not in {st["name"] for st in states}]
+        if odd:
+            missing.append(f"named {x['selector']}: except names no state of this file ({' '.join(odd[:4])})")
+        if len(x["source"].split()) < 3:
+            missing.append(f"named {x['selector']}: its except has no source: quote the words of the specification that take the "
+                           f"element away in those states, as written there")
+        elif spec and _plain(x["source"]) not in spec:
+            missing.append(f"named {x['selector']}: the source of its except is not in the specification: quote the words as written")
+        else:
+            print(f"EXCEPT named {x['selector']} not asked in {', '.join(x['except'][:6])}: {short(x['source'], 120)}"
+                  + ("" if spec else " (source not compared: the specification cannot be read here)"))
+    try:   # R-37: every interface statement of stage 2 (verification/statements-2.md in the repository) has a state citing it
+        import _dflib as L
+        repo = os.environ.get("DF_REPO") or "."
+        for sid in L.uncovered_sids(repo, doc if isinstance(doc, dict) else {"states": states}):
+            missing.append(f"statement {sid} of the interface has no state: add the state its statement names, with \"sid\": \"{sid}\"")
+    except Exception:  # noqa: BLE001
+        pass
+    hit = {i for row in rows for i in row["matched"]}
+    for i, c in enumerate(sets):
+        if i not in hit:
+            missing.append(f"closed set {c['selector']} matched no element in any state: add a state that shows it")
+    made = sheets(a.out, rows, widths)
+    per = lambda lst: ", ".join(f"{w} px {sum(1 for l, _ in lst if l.startswith(str(w) + ' '))}" for w in widths)
+    look = None
+    if a.measures and not (open_ or missing):   # R-28: the measures alone, no look nor review (no judgement)
+        result = "measures clean" + (f", accepted {len(accepted)}" if accepted else "")
+        print(f"RESULT {result}")
+    elif open_ or missing:
+        result = f"defects {len(open_)} missing {len(missing)}"
+        print(f"RESULT defects {len(open_)} ({per(open_)}), missing {len(missing)}" + (f", accepted {len(accepted)}" if accepted else ""))
+    else:
+        result, look = look_result(a, doc, rows, accepted, made)
+    for m in missing:
+        print(f"MISSING {m}")
+    for line, _ in open_[:60]:
+        print(f"DEFECT {line}")
+    if len(open_) > 60:
+        print(f"DEFECT ... {len(open_) - 60} more")
+    for line, why in accepted[:20]:
+        print(f"ACCEPTED {line}: {short(why, 120)}")
+    if (open_ or missing) and not a.measures:
+        if made:
+            print("LOOK " + " ".join(made))
+        print("NEXT clear every DEFECT and MISSING line by its cause (a remedy that leaves a hole, a second copy or a cramped part "
+              "is the next defect; a DEFECT that is none goes under \"accept\" with its why), commit, serve that revision and run "
+              "again with --rev. With the measures clean the tool opens the look; the gate tool records a READY with an "
+              "interface only on RESULT pass")
+    jp = a.json_path or os.path.join(a.out, "report.json")
+    with open(jp, "w") as f:
+        json.dump({"url": a.url, "widths": widths, "result": result, "missing": missing, "defects": [l for l, _ in open_],
+                   "accepted": [{"defect": l, "why": y} for l, y in accepted], "sheets": made, "results": rows}, f, indent=1)
+    print(f"JSON {jp}")
+    if a.measures:   # no receipt: the gate's interface fact stays the builder's own run (RESULT pass with the look)
+        return
+    print("REVIEW a seat that did not build this page reviews it by what --review prints")
+    detections(open_, missing)
+    line = receipt(f"{result} states {len(states)} widths {len(widths)} "
+                   + " ".join(f"{k} {sum(count(row, k) for row in rows)}" for k in KINDS))
+    if line:
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

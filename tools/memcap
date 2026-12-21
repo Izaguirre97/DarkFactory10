@@ -1,0 +1,81 @@
+#!/bin/bash
+# memcap CMD [ARGS...] | memcap 'SHELL CODE'   Run a command with a per-process memory cap: any process of its tree
+# whose resident memory passes DF_MEM_CAP_GB (default 6; 0 or off: no cap) is killed alone (SIGKILL), with one line on
+# stderr naming it, its size and the cap; its parent and the rest of the command go on (the parent sees exit 137).
+# One argument is shell code (how Claude Code calls a CLAUDE_CODE_SHELL_PREFIX, which seatenv sets to this file);
+# more are a command and its arguments. The command keeps this process (exec): its exit code, stdin and signals are
+# unchanged. A watcher (python3, polling every DF_MEM_CAP_POLL seconds, default 0.5) follows the tree until the
+# command ends; DF_MEM_CAP_LOG, when set, also gets the line. The command's oom_score_adj is raised to 500, so under
+# memory pressure the kernel takes a seat's command before the machine's services. Never stops a command on a fault
+# of its own: without python3 or /proc, the command runs uncapped.
+case "${1:-}" in -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; esac
+[ $# -gt 0 ] || { echo "usage: memcap CMD [ARGS...] | memcap 'SHELL CODE'" >&2; exit 2; }
+CAP=${DF_MEM_CAP_GB:-6}
+case "$CAP" in 0|off|OFF|none) CAP=;; *[!0-9.]*|.|*.*.*) echo "memcap: DF_MEM_CAP_GB=$CAP is not a number of GB: no cap" >&2; CAP=;; esac
+if [ -n "$CAP" ] && command -v python3 >/dev/null 2>&1 && [ -r /proc/$$/stat ]; then
+  python3 -I -c '
+import os, sys, time, signal
+pid, cap, poll, log = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+if cap <= 0:
+    sys.exit()
+limit = cap * 1024 ** 3
+page = os.sysconf("SC_PAGE_SIZE")
+def kids(p):
+    try:
+        with open(f"/proc/{p}/task/{p}/children") as f:
+            return [int(x) for x in f.read().split()]
+    except OSError:
+        return []
+def rss(p):
+    try:
+        with open(f"/proc/{p}/statm") as f:
+            return int(f.read().split()[1]) * page
+    except (OSError, ValueError, IndexError):
+        return 0
+def name(p):
+    try:
+        with open(f"/proc/{p}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()[:120] or "?"
+    except OSError:
+        return "?"
+while True:
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/stat") as f:
+            if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                break
+    except (OSError, IndexError):
+        break
+    todo, seen = [pid], set()
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        size = rss(p)
+        if size > limit:
+            what = name(p)
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                continue
+            line = (f"memcap: killed pid {p} ({what}) at {size / 1024 ** 3:.1f} GB resident, over the per-process cap of "
+                    f"{cap:g} GB (DF_MEM_CAP_GB); the rest of the command goes on")
+            try:
+                sys.stderr.write(line + "\n"); sys.stderr.flush()
+            except OSError:
+                pass
+            if log:
+                try:
+                    with open(log, "a") as f:
+                        f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + line + "\n")
+                except OSError:
+                    pass
+            continue
+        todo.extend(kids(p))
+    time.sleep(poll)
+' "$$" "$CAP" "${DF_MEM_CAP_POLL:-0.5}" "${DF_MEM_CAP_LOG:-}" </dev/null >/dev/null &
+  disown 2>/dev/null
+fi
+echo 500 > /proc/$$/oom_score_adj 2>/dev/null
+if [ $# -eq 1 ]; then exec /bin/bash -c "$1"; else exec "$@"; fi

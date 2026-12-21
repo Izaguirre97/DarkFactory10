@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""DF_SEAT=auditor dfwalk --state NAME [--states FILE] [--change TEXT] [--rev REV] [--stage N]
+       DF_SEAT=auditor dfwalk --judge --state NAME [--states FILE] [--rev REV] [--stage N]
+       dfwalk --people [--stage N]          dfwalk --log [--stage N]          dfwalk --lane [--stage N]
+       DF_SEAT=auditor dfwalk --fit [--stage N]
+A blind walk of the page by a person who would use it: the observation of the interface's usefulness.
+The tool works out, from the specification text alone, who opens the page and the questions they bring to it on a
+working day (kept for the stage under the git dir; --people prints them, T1, T2, ...). Each walk serves the revision
+itself, sends the setup requests of state NAME of the interface tool's states FILE to it, opens the state's path, runs its
+actions, then takes screens of what a person reaches: the page before and after the actions, every view one click
+away, the first item of some views, a search box if there is one, and the page at phone width. The capture is cut in
+pieces, each one take of the machine lock of a minute at most (class 3); the model is called without the lock (R-06).
+A separate model that never sees code, plans or this tool's caller gets the screens and the person's questions,
+answers each one (done / partly / no), gives an adoption verdict 0-10 and lists what is missing and untrustworthy.
+The interface lane (R-22, R-38): stage 2 has it; stage 4 only once its quality lane closed by stagnation with more
+than 45 min to Stage ends - 40 min; stages 1 and 3 have none. The tool cuts it, never a seat: 15 walks, 3 dropped in a
+row, or its clock min(first PASS + 30 min, Stage ends - 40 min); a walk asked after the cut is refused (--lane prints
+the lane's state).
+The first walk of a stage is its base. Every later walk needs --change: what changed, 8 words or more, citing the id
+of a question (T1, T2, ...) that the last walk answered partly or no; without one it is refused, and nothing is kept.
+A stage folder must differ from every walk before; the interface tool's deterministic checks (dfui --measures with
+FILE, one width per take of the lock of 60 s at most, class 3) run on the candidate first, and a candidate they do not
+pass is refused (not kept); the base walk goes on with a WARN: the lane starts with the page served. A walk is KEPT when it does
+better than the best kept walk, else DROPPED. Better: the person, shown both pages side by side in a random order,
+prefers it and it wins at least as many questions as it loses (DF_WALK_KEEP=score: a higher verdict, or equal with
+more done, then more partly). The record says whether the cited question changed its answer. On KEPT the lane's
+cumulative patch (the interface's files from the base walk to this one) is written to audit/stage-N/ui/best.patch in
+the folder of DF_REPO: the auditor commits it, and at the cut the builder applies it in one READY.
+R-57 (ANALISIS_RUN5 F6): the patch is checked against the builder's head (HEAD of DF_REPO) when it is written and with
+--fit before it is handed over: when it does not apply as written but a three-way merge on the files' history does, it is
+made again against HEAD and rewritten; when not even the merge applies it, it is not handed over: the file is left empty
+(the lane's patch withdrawn, ui_patch_state) and the tool names the files in conflict. --fit prints FIT applies |
+integrated | rebased | conflict | none, writes the file when it changed, and the auditor commits it.
+--judge: the AUDIT's interface note (R-22): a fresh capture of the revision and the blind judge, never a walk of the
+lane. Readings go to <git dir>/df/walk/judge-stage-N.jsonl with the product they saw and a fingerprint of their
+screens; two equal captures of a deterministic page are two readings. The note is the mean of 2 readings (a third when
+they differ by more than 1.5): it informs, it never blocks; once it is made, --judge calls no model again.
+Every walk and reading is the auditor's (DF_SEAT=auditor) and serves stage-N of --rev itself (DF_READY_SERVE, else
+dfserve), as the readiness tool does: there is no --url. --states defaults to the states file of that revision.
+Receipt: one JSON line per walk in <git dir>/df/walk/stage-N.jsonl (the common git dir: the same from a worktree), and
+<git dir>/df/walk/<REV>.json. The gate tool reads them (§11.54(a): after the cut a READY needs no walk, only the
+interface step of ready clean and no state gone back; §11.54(b): the close of stage 2 waits for the cut and the patch
+integrated or withdrawn).
+Output: the person's report, then one line WALK n rev R: adopt A/10, done D, partly P of Q, then KEPT|DROPPED|BASE.
+When the model cannot be reached, the tool says so (STATUS error) and the gate stops asking for walks (fail-open).
+Env: DF_WALK_MODEL (default: the seats' model in mandates_src/model, else claude-opus-5-5), DF_WALK_KEEP (pair | score),
+DF_WALK_TASKS (questions, default 8), DF_WALK_NODE_PATH. Exit 0 when the walk ran, 2 when it could not."""
+import argparse, base64, hashlib, io, json, os, re, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _dflib import call, git_try, is2xx, open_stage, short
+import _dfkit as _KIT; _KIT.guard("dfwalk")   # every DF_* setting is the operator's (MODELO_V12 §11.44, §11.56(a))
+import _dflib as LIB
+try:
+    from _dflib import spec_text
+except ImportError:  # an older library: the same reading of the specification tool's files
+    def spec_text(n):
+        import glob
+        pkg, track = os.environ.get("DF_PACKAGE", ""), os.environ.get("DF_TRACK", "")
+        if not pkg or not track:
+            return None
+        base = os.path.join(pkg, "challenges", track)
+        pats = [p.strip() for p in os.environ.get("DF_SPEC_PATTERNS", "").split(":") if p.strip()] or ["spec/stage-{n}.*"]
+        parts = [open(f, encoding="utf-8", errors="replace").read() for k in range(1, int(n) + 1) for p in pats
+                 for f in sorted(glob.glob(os.path.join(base, p.replace("{n}", str(k)))))]
+        return "\n".join(parts) or None
+
+H = os.path.dirname(os.path.abspath(__file__))
+MODEL = None  # DF_WALK_MODEL, else the seats' model (mandates_src/model of the repository), else claude-opus-5-5
+
+
+def walk_model(repo):
+    m = os.environ.get("DF_WALK_MODEL")
+    try:
+        m = m or open(os.path.join(repo, "mandates_src", "model"), encoding="utf-8").read().split()[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return m or "claude-opus-5-5"
+
+PEOPLE = """Below is the specification of a service. Somewhere in it a browser page is asked for. Read it as the product manager who has to make that page worth opening every day.
+
+1. Who opens that page? Their role, what they are responsible for, and the scale of what they look after (use the sizes and rates the specification implies).
+2. The {n} questions this person brings to the page on a working day, most valuable first. Each must be:
+   - a question a person in that job really asks, in their words, not the name of a field or an element of the page;
+   - answerable from data the service holds or can work out from the reads it documents (say which reads);
+   - followed by what a complete answer shows, so that someone looking at a screen can tell whether it was answered.
+   Mix kinds: deciding what to do first, finding everything about one thing, seeing whether things get better or worse, comparing groups, seeing what is about to go wrong.
+The elements the specification requires on the page are the floor, not the product: the questions come from the person's job.
+
+Answer in English with one JSON block:
+```json
+{{"person": "one paragraph, second person ('You lead ...'), the job and the scale",
+  "tasks": [{{"id": "T1", "ask": "the question", "kind": "decide|find|trend|compare|watch", "reads": "the reads that answer it", "done_when": "what the screen must show"}}]}}
+```
+
+SPECIFICATION:
+"""
+
+JUDGE = """{person}
+
+Someone built a browser application for people in your job on top of the service your team uses. You are deciding, cold, whether your team adopts it. You know nothing about who built it.
+
+You get screenshots, each labelled with how the screen was reached. You cannot click: judge from what the screens show and from what they make reachable. Do not give credit for anything you cannot see.
+
+PART 1, your working day. Try each task as you would on a working day:
+{tasks}
+For each task: done / partly / not possible; in how many screens or steps; and what confused you or was missing.
+
+PART 2, the verdict. Would your team adopt this tomorrow as its daily tool? Give 0 to 10 (0 = a demo page nobody would open twice; 5 = usable but we would keep our spreadsheet beside it; 8 = we would adopt it as it is; 10 = better than the commercial tools we know) and the reasons. Then list what is still missing to make it a real product, most important first (at most six items), and anything that looks unprofessional or untrustworthy.
+
+Be blunt, specific and brief. End with one JSON block:
+```json
+{{"adopt": 0, "tasks": {{"T1": "done|partly|no", ...}}, "missing": ["most important first", ...], "untrustworthy": ["..."]}}
+```"""
+
+
+def out(line):
+    print(line, flush=True)
+
+
+def gitdir(repo):
+    rc, d = git_try(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return d.strip() if rc == 0 else None
+
+
+def model(content, cwd):
+    msg = json.dumps({"type": "user", "message": {"role": "user", "content": content}})
+    p = subprocess.run(["claude", "-p", "--model", MODEL, "--effort", os.environ.get("DF_WALK_EFFORT", "low"), "--input-format", "stream-json",
+                        "--output-format", "stream-json", "--verbose", "--disallowedTools", "Bash", "Write", "Edit", "Read", "Glob", "Grep",
+                        "WebFetch", "WebSearch", "Task", "Agent", "NotebookEdit"], input=msg + "\n", capture_output=True, text=True, cwd=cwd)
+    res = None
+    for line in p.stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "result":
+            res = ev
+    if not res or res.get("is_error"):
+        return None, 0
+    return res.get("result") or "", res.get("total_cost_usd") or 0
+
+
+def last_json(t):
+    m = re.findall(r"```json\s*(\{.*?\})\s*```", t or "", re.S)
+    s = m[-1] if m else (t or "")[(t or "").find("{"): (t or "").rfind("}") + 1]
+    return json.loads(s)
+
+
+def unavailable(W, n, why):
+    """The model cannot be reached from here: say so in a receipt the gate reads (fail-open) and stop."""
+    json.dump({"stage": n, "why": why, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(f"{W}/unavailable-stage-{n}.json", "w"))
+    out(f"STATUS error: {why}; the walk is recorded as unavailable for stage {n} and the gate will not ask for walks")
+    sys.exit(2)
+
+
+def people(W, n):
+    text = spec_text(n)
+    if not text:
+        sys.exit("STATUS error: the specification text cannot be read here (DF_PACKAGE, DF_TRACK)")
+    h = hashlib.sha256(text.encode()).hexdigest()[:16]
+    f = f"{W}/people-{h}.json"
+    if os.path.exists(f):
+        return json.load(open(f))
+    for _ in range(2):
+        t, c = model([{"type": "text", "text": PEOPLE.format(n=int(os.environ.get("DF_WALK_TASKS", "8"))) + text}], W)
+        try:
+            u = last_json(t)
+            assert u["person"] and len(u["tasks"]) >= 3
+            break
+        except Exception:  # noqa: BLE001
+            u = None
+    if not u:
+        unavailable(W, n, "no description of the people could be made")
+    u["cost"] = c
+    json.dump(u, open(f, "w"), indent=1)
+    return u
+
+
+def crop(path, cap):
+    from PIL import Image
+    im = Image.open(path)
+    if im.size[1] > cap:
+        im = im.crop((0, 0, im.size[0], cap))
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return base64.b64encode(b.getvalue()).decode()
+
+
+PAIR = """{person}
+
+Two versions of a browser application for people in your job were built on top of the service your team uses: version X and version Y. You decide, cold, which one your team adopts. You cannot click: judge from the screenshots, each labelled with how the screen was reached. Do not give credit for anything you cannot see.
+
+Try each task on both versions:
+{tasks}
+For each task say which version does it better (or same), in one line.
+Then: which version would your team adopt as its daily tool, and why, in three lines. End with one JSON block:
+```json
+{{"tasks": {{"T1": "X|Y|same", ...}}, "adopt": "X|Y"}}
+```"""
+
+
+def content_of(screens, prefix):
+    c = []
+    for s in screens:
+        cap = 1900 if "375" in s["label"] else 2300 if "first screen" in s["label"] else 1700
+        c += [{"type": "text", "text": f"{prefix}Screen: {s['label']}:"},
+              {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": crop(s["file"], cap)}}]
+    return c
+
+
+def side_by_side(u, W, cand, best):
+    """The candidate's screens next to the best kept walk's, in a random order: (preferred, wins, losses, text)."""
+    import random
+    order = [("X", cand), ("Y", best)] if random.random() < 0.5 else [("X", best), ("Y", cand)]
+    tasks = "\n".join(f"{t['id']}. {t['ask']}" for t in u["tasks"])
+    content = [{"type": "text", "text": PAIR.format(person=u["person"], tasks=tasks)}]
+    for letter, sc in order:
+        content += content_of(sc, f"Version {letter}, ")
+    t, c = model(content, W)
+    try:
+        r = last_json(t)
+    except Exception:  # noqa: BLE001
+        return None, 0, 0, t or "", c
+    me = [l for l, sc in order if sc is cand][0]
+    vals = [str(v).strip() for v in (r.get("tasks") or {}).values()]
+    return r.get("adopt") == me, sum(v == me for v in vals), sum(v not in (me, "same") for v in vals), t, c
+
+
+TASK = re.compile(r"\bT\d+\b")
+
+
+def answer(v):
+    v = str(v).strip().lower()
+    return "done" if v.startswith("done") else "partly" if v.startswith("partly") else "no"
+
+
+STAGE = [0]   # the stage walked: it names the takes of the lock (the ledger's count is checked against them)
+
+
+def capture(job, D):
+    """The screens of one walk, each piece one take of the machine lock of 60 s at most (R-06). [screen], or None and
+    why."""
+    env = dict(os.environ, NODE_PATH=os.environ.get("DF_WALK_NODE_PATH", os.environ.get("NODE_PATH", "/opt/node22/lib/node_modules")))
+    os.makedirs(D, exist_ok=True)
+    def piece(part, n, extra=None):
+        jf = os.path.join(D, f"job-{part}.json")
+        json.dump(dict(job, part=part, n=n, **(extra or {})), open(jf, "w"))
+        # one class-3 take of 60 s at most, asked with the tool's witness (MODELO_V12 §11.45, §11.54 e)
+        cmd = LIB.KIT.lock_argv(3, f"dfwalk s{STAGE[0]} {part}", 60, "dfwalk", inside=False) + ["node", f"{H}/_dfwalk.js", jf]
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, pass_fds=LIB.KIT.fds(cmd))
+        os.unlink(jf)
+        if p.returncode == 124:
+            return None, f"the piece {part} was cut at the end of its take (60 s): not measured"
+        rows = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+        if p.returncode != 0 and not rows:
+            return None, f"the piece {part}: {short(p.stderr.strip() or p.stdout.strip(), 200)}"
+        return rows, ""
+    got, why = piece("list", 1)
+    if got is None:
+        return None, why
+    k = int((got[0] if got else {}).get("targets") or 0)
+    screens = []
+    parts = [("before", 1, None), ("first", 2, None)] + [(f"t{i}", 10 + 2 * i, {"depth2": 1 if i < 3 else 0}) for i in range(k)] \
+        + [("search", 90, None), ("phone", 95, None)]
+    for part, n, extra in parts:
+        rows, why = piece(part, n, extra)
+        if rows is None:
+            return None, why
+        screens += rows
+    return screens, ""
+
+
+def fingerprint(screens):
+    h = hashlib.sha256()
+    for s in screens:
+        try:
+            h.update(open(s["file"], "rb").read())
+        except OSError:
+            h.update(s.get("file", "").encode())
+    return h.hexdigest()[:20]
+
+
+def measures(url, states):
+    """R-22: the interface tool's deterministic checks on the candidate, one width per take of the machine lock of 60 s
+    at most, class 3 (§11.54(e)). (clean, line, [DEFECT/MISSING lines])."""
+    import shutil, tempfile
+    widths = os.environ.get("DF_WALK_UI_WIDTHS", "375,768,1280").split(",")
+    lines, results = [], []
+    d = tempfile.mkdtemp(prefix="dfwalk-ui-")
+    try:
+        for w in [x.strip() for x in widths if x.strip()]:
+            out = os.path.join(d, f"w{w}")
+            w_ = LIB.KIT.lock_argv(3, f"dfwalk s{STAGE[0]} measures {w}", 60, "dfwalk", inside=False)   # the tool's witness (§11.45)
+            p = subprocess.run(list(w_) + [os.path.join(H, "dfui"), "--url", url, "--states", states, "--measures", "--widths", w,
+                                "--out", out, "--json", out + ".json"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               pass_fds=LIB.KIT.fds(w_))
+            if p.returncode == 124:
+                return False, f"the interface checks at width {w} were cut at the end of their take (60 s): not measured", []
+            got = p.stdout.splitlines()
+            fatal = bool(got) and got[0].startswith("STATUS fail")   # dfui's FAILED line, not its failed-request evidence
+            line = next((l for l in got if l.startswith("FAILED" if fatal else "RESULT")), short(p.stderr, 160))
+            try:
+                rep = json.load(open(out + ".json"))
+            except (OSError, ValueError):
+                return False, line or f"the interface checks at width {w} gave no report", lines
+            # one width per take: the other widths are run in their own takes, so "widths not run" is no MISSING here
+            dfs = [f"DEFECT {x}" for x in rep.get("defects") or []]
+            mss = [f"MISSING {x}" for x in rep.get("missing") or [] if not str(x).startswith("widths not run")]
+            results.append((not (dfs or mss), f"width {w}: {len(dfs)} defect(s), {len(mss)} missing"))
+            lines += [l for l in dfs + mss if l not in lines]
+    except Exception as e:  # noqa: BLE001
+        return False, f"the interface tool did not run ({type(e).__name__})", []
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    bad = [l for ok, l in results if not ok]
+    if results and not bad:
+        return True, "RESULT measures clean at " + ", ".join(l.split(":")[0] for _ok, l in results), lines
+    return False, ("; ".join(bad) if bad else "no width measured"), lines
+
+
+def write_patch(repo, n, led, rev, doc):
+    """The lane's cumulative patch: the interface files of stage n from the base walk's revision to rev."""
+    base = led[0]["rev"] if led else rev
+    files, _how = LIB.ui_files(repo, rev, n, doc)
+    files0, _h = LIB.ui_files(repo, base, n, doc)
+    paths = sorted(set(files or {}) | set(files0 or {})) or [f"stage-{n}"]
+    rc, diff = git_try(repo, "diff", "--binary", base, rev, "--", *paths)
+    rel = LIB.ui_patch_rel(n)
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(diff if rc == 0 else "")
+    return rel, base
+
+
+def fit_patch(repo, n, text):
+    """R-57: the lane's patch against the builder's head; rewrites the file when it is made again or withdrawn."""
+    rel = LIB.ui_patch_rel(n)
+    f = LIB.ui_patch_fit(repo, n, text)
+    path = os.path.join(repo, rel)
+    if f["state"] == "rebased":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").write(f["text"])
+        out(f"FIT rebased {rel}: {f['why']}; commit it (dfcommit auditor -- {rel}) before the NOTE to the builder")
+    elif f["state"] == "conflict":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").write("")
+        out(f"FIT conflict {rel}: {f['why']}. Not handed over: the file is left empty (the lane's patch withdrawn); commit it "
+            f"(dfcommit auditor -- {rel}). To bring the change back, walk again from a copy of the builder's head")
+    elif f["state"] == "fault":
+        out(f"FIT fault {rel}: {f['why']}: not checked")
+    else:
+        out(f"FIT {f['state']} {rel}: {f['why']}")
+    return f
+
+
+def judge(a, repo, W, n, rev, st):
+    """--judge: a fresh capture and the blind judge, for the AUDIT's note (R-22)."""
+    before = LIB.judge_note(repo, n, rev)
+    if before["done"]:   # the note is made: no reading is paid for again
+        out(f"JUDGE stage {n}: the note of this product is complete ({len(before['readings'])} readings); no new reading")
+        out("NOTE " + before["line"])
+        return
+    u = people(W, n)
+    J = f"{W}/judge-stage-{n}.jsonl"
+    jl = [json.loads(l) for l in open(J)] if os.path.exists(J) else []
+    D = f"{W}/judge-{n}-{len(jl):02d}"
+    for req in st.get("setup") or []:   # the judge reads the page with the state's data, as a walk does (r4)
+        s, text, _, _ = call(a.url, req, timeout=120)
+        if not is2xx(s):
+            out(f"STATUS error: setup {req.get('method', 'GET')} {req['path']} answered {s}: {short(text)}")
+            sys.exit(2)
+    job = {"url": a.url.rstrip("/") + (st.get("path") or "/"), "out": D,
+           "actions": [x for x in (st.get("actions") or []) if not x.get("route") and not x.get("reload")]}
+    screens, why = capture(job, D)
+    if not screens or len(screens) < 2:
+        out(f"STATUS error: the page could not be captured: {why}"); sys.exit(2)
+    fp = fingerprint(screens)
+    tree = LIB.product_tree(repo, rev, n) or rev
+    tasks = "\n".join(f"{t['id']}. {t['ask']}" for t in u["tasks"])
+    content = [{"type": "text", "text": JUDGE.format(person=u["person"], tasks=tasks)}] + content_of(screens, "")
+    t, c = model(content, W)
+    try:
+        adopt = int(last_json(t).get("adopt"))
+    except Exception:  # noqa: BLE001
+        if t is None:
+            unavailable(W, n, "the model gave no answer")
+        out("STATUS error: the judge gave no verdict; run it again"); sys.exit(2)
+    same = [x for x in jl if x["tree"] == tree]
+    dup = any(x["capture"] == fp for x in same)   # a deterministic page gives the same screens: still a reading (§11.54(f))
+    rec = {"tree": tree, "rev": rev, "stage": n, "adopt": adopt, "capture": fp, "dir": D, "counted": True,
+           "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cost": round(c, 3)}
+    open(J, "a").write(json.dumps(LIB.KIT.sign(rec)) + "\n")   # signed: a reading by hand is no reading (§11.54 d)
+    out(t.strip())
+    out("")
+    if dup:
+        out(f"JUDGE the same screens as an earlier reading (capture {fp}): a deterministic page; it counts as a reading of its own")
+    note = LIB.judge_note(repo, n, rev)
+    out(f"JUDGE stage {n} product {tree[:12]}: adopt {adopt}/10 (capture {fp})")
+    out("NOTE " + note["line"])
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--url"); ap.add_argument("--states"); ap.add_argument("--state"); ap.add_argument("--change", default="")
+    ap.add_argument("--rev", default="HEAD"); ap.add_argument("--stage", type=int); ap.add_argument("--people", action="store_true")
+    ap.add_argument("--log", action="store_true"); ap.add_argument("--lane", action="store_true"); ap.add_argument("--judge", action="store_true")
+    ap.add_argument("--fit", action="store_true")
+    a = ap.parse_args()
+    repo = os.environ.get("DF_REPO") or os.getcwd()
+    global MODEL
+    MODEL = walk_model(repo)
+    G = gitdir(repo)
+    if not G:
+        sys.exit("STATUS error: not in a git repository (set DF_REPO)")
+    n = a.stage or open_stage(repo)
+    if not n:
+        sys.exit("STATUS error: no open stage (give --stage N)")
+    W = f"{G}/df/walk"; os.makedirs(W, exist_ok=True)
+    L = f"{W}/stage-{n}.jsonl"
+    led, tampered = LIB.walk_ledger_checked(repo, n)   # only the tool's own lines (MODELO_V12 §11.54 d)
+    STAGE[0] = n
+    if a.people:
+        u = people(W, n)
+        out(u["person"])
+        for k in u["tasks"]:
+            out(f"{k['id']} [{k.get('kind')}] {k['ask']} — done when: {k.get('done_when', '')}")
+        return
+    if a.log:
+        for x in led:
+            out(f"WALK {x['n']} rev {x['rev'][:12]} adopt {x['adopt']} done {x['done']} partly {x['partly']} {x['result'].upper()} {short(x['change'], 120)}")
+        return
+    lane = LIB.ui_lane(repo, n)
+    if a.lane:
+        out(f"LANE stage {n} " + ("open" if lane["open"] else f"cut: {lane['cut']}" if lane["exists"] else "none")
+            + f": {lane['walks']} walk(s) of {LIB.LANE_WALKS}, {lane['drops']} dropped in a row; {lane['why']}"
+            + (f"; its clock {LIB.iso(lane['cut_at'])}" if lane.get("cut_at") else ""))
+        return
+    if a.fit:
+        if os.environ.get("DF_SEAT", "").strip().lower() != "auditor":
+            sys.exit("STATUS refused: the lane's patch is the auditor's (DF_SEAT=auditor)")
+        fit_patch(repo, n, None)
+        return
+    if a.url:
+        sys.exit("STATUS refused: dfwalk serves the revision it walks itself (--rev, HEAD by default); it takes no --url (MODELO_V12 §11.54(g))")
+    if os.environ.get("DF_SEAT", "").strip().lower() != "auditor":
+        sys.exit("STATUS refused: the walks of the interface lane and the judge's readings are the auditor's (DF_SEAT=auditor) (MODELO_V12 §11.54(g))")
+    if not a.state:
+        sys.exit("STATUS error: give --state (a state of the interface tool's states file that shows realistic data)")
+    rc, rev = git_try(repo, "rev-parse", "--verify", "-q", f"{a.rev}^{{commit}}")
+    if rc != 0 or not rev.strip():
+        sys.exit(f"STATUS error: no revision {a.rev}")
+    rev = rev.strip()
+    if not a.states:
+        rel = next((r_ for r_ in (f"stage-{n}/{LIB.ui_states_rel()}", f"stage-{LIB.UI_STAGE}/{LIB.ui_states_rel()}")
+                    if LIB.show(repo, rev, r_) is not None), None)
+        if rel is None:
+            sys.exit(f"STATUS error: no states file in stage-{n}/ of {rev[:12]} (give --states)")
+        a.states = os.path.join(W, f"states-{rev[:12]}.json")
+        open(a.states, "w").write(LIB.show(repo, rev, rel))
+    d = json.load(open(a.states))
+    states = d["states"] if isinstance(d, dict) else d
+    st = next((s for s in states if s.get("name") == a.state), None)
+    if not st:
+        sys.exit(f"STATUS error: no state {a.state} in {a.states}")
+    if not a.judge:
+        if not lane["exists"]:
+            sys.exit(f"STATUS refused: {lane['why']}")
+        if not lane["open"]:
+            sys.exit(f"STATUS refused: the interface lane of stage {n} is cut ({lane['cut']}); nothing is walked")
+    if not tampered:
+        LIB.walk_mark(repo, n)   # a walk cut by a fault of the tool is not a missing ledger (r4)
+    srv = serve(repo, rev, n)
+    a.url = srv.url
+    try:
+        walk_run(a, repo, W, n, rev, st, led, lane, d, L)
+    finally:
+        srv.stop()
+
+
+def serve(repo, rev, n):
+    """Serve stage-n of rev, extracted from git, the way the readiness tool serves it (DF_READY_SERVE, else dfserve)."""
+    import importlib.machinery, importlib.util, shutil, tempfile
+    ld = importlib.machinery.SourceFileLoader("_dfready", os.path.join(H, "ready"))
+    R = importlib.util.module_from_spec(importlib.util.spec_from_loader("_dfready", ld)); ld.exec_module(R)
+    tmp = tempfile.mkdtemp(prefix="dfwalk-p-")
+    if not R.extract(repo, rev, f"stage-{int(n)}", tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(f"STATUS error: stage-{n} is not in {rev[:12]}")
+    s = R.Served(os.path.join(tmp, f"stage-{int(n)}"), None)
+    try:
+        s.__enter__()
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(tmp, ignore_errors=True)
+        out(f"STATUS error: {rev[:12]} could not be served: {short(e, 160)}")
+        sys.exit(2)
+    def stop():
+        s.__exit__()
+        shutil.rmtree(tmp, ignore_errors=True)
+    s.stop = stop
+    return s
+
+
+def walk_run(a, repo, W, n, rev, st, led, lane, d, L):
+    if a.judge:
+        return judge(a, repo, W, n, rev, st)
+    rc2, tree = git_try(repo, "rev-parse", f"{rev}:stage-{n}")
+    tree = tree.strip() if rc2 == 0 else rev
+    cited = None
+    if led:
+        if len(a.change.split()) < 8:
+            sys.exit("STATUS refused: --change must say what changed and which question of the last walk it answers (8 words or more)")
+        prev = led[-1].get("tasks") or {}
+        open_q = [k for k, v in prev.items() if v in ("partly", "no")]
+        cited = next((x for x in TASK.findall(a.change) if x in open_q), None)
+        if cited is None:
+            sys.exit("STATUS refused: --change cites no question the last walk answered partly or no ("
+                     + (", ".join(f"{k} {prev[k]}" for k in open_q) or "it left none open") + "); name its id (T1, T2, ...): nothing is kept")
+    if any(x["tree"] == tree for x in led):
+        sys.exit(f"STATUS refused: this stage folder was already walked ({short(tree, 12)}); change the page first")
+    clean, line, lines = measures(a.url, a.states)
+    if not clean and led:
+        out(f"STATUS refused: the interface tool's checks do not pass on this candidate ({short(line, 120)}): it is not walked nor kept")
+        for x in lines[:10]:
+            out(x)
+        sys.exit(2)
+    if not clean:   # the base walk: the lane starts with the page served, clean or not (INTERFAZ §3, MODELO_V12 §11.54(g))
+        out(f"WARN the interface tool's checks do not pass on the base ({short(line, 120)}): the lane starts with the page served; "
+            "every later walk needs them clean")
+        for x in lines[:10]:
+            out(x)
+    u = people(W, n)
+    for req in st.get("setup") or []:
+        s, text, _, _ = call(a.url, req, timeout=120)
+        if not is2xx(s):
+            out(f"STATUS error: setup {req.get('method', 'GET')} {req['path']} answered {s}: {short(text)}")
+            sys.exit(2)
+    k = len(led); D = f"{W}/stage-{n}-{k:02d}"
+    job = {"url": a.url.rstrip("/") + (st.get("path") or "/"), "out": D,
+           "actions": [x for x in (st.get("actions") or []) if not x.get("route") and not x.get("reload")]}
+    screens, why = capture(job, D)
+    if not screens or len(screens) < 2:
+        out(f"STATUS error: the page could not be walked: {why}")
+        sys.exit(2)
+    tasks = "\n".join(f"{t['id']}. {t['ask']}" for t in u["tasks"])
+    content = [{"type": "text", "text": JUDGE.format(person=u["person"], tasks=tasks)}] + content_of(screens, "")
+    t, c = model(content, W)
+    try:
+        r = last_json(t)
+        adopt = int(r.get("adopt"))
+    except Exception:  # noqa: BLE001
+        if t is None:
+            unavailable(W, n, "the model gave no answer")
+        out("STATUS error: the walk gave no verdict; run it again"); sys.exit(2)
+    open(f"{D}/report.md", "w").write(t)
+    json.dump(screens, open(f"{D}/screens.json", "w"))
+    answers = {str(q): answer(v) for q, v in (r.get("tasks") or {}).items()}
+    vals = list(answers.values())
+    done, part = sum(v == "done" for v in vals), sum(v == "partly" for v in vals)
+    kept = [x for x in led if x["result"] in ("base", "kept")]
+    best = kept[-1] if kept else None  # the latest kept walk: each kept walk beat the one kept before it
+    key = (adopt, done, part)
+    ptxt, how = "", os.environ.get("DF_WALK_KEEP", "pair")
+    if best is None:
+        result = "base"
+    elif how == "pair" and os.path.exists(f"{best.get('dir', '')}/screens.json"):
+        won, wins, loss, ptxt, pc = side_by_side(u, W, screens, json.load(open(f"{best['dir']}/screens.json")))
+        c += pc
+        result = "kept" if won and wins >= loss else "dropped"
+    else:
+        result = "kept" if key > (best["adopt"], best["done"], best["partly"]) else "dropped"
+    was = (led[-1].get("tasks") or {}).get(cited) if cited else None
+    rec = {"dir": D, "n": k, "rev": rev, "tree": tree, "stage": n, "adopt": adopt, "done": done, "partly": part, "of": len(vals),
+           "result": result, "change": a.change, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cost": round(c, 3),
+           "missing": r.get("missing") or [], "tasks": answers, "cites": cited, "cited_was": was,
+           "cited_now": answers.get(cited) if cited else None, "cited_changed": (answers.get(cited) != was) if cited else None}
+    rec = LIB.walk_append(repo, n, rec)
+    json.dump(rec, open(f"{W}/{rev}.json", "w"))
+    out(t.strip())
+    if ptxt:
+        out("\n--- side by side with the best kept page (versions in a random order) ---\n" + ptxt.strip())
+    out("")
+    out(f"WALK {k} rev {rev[:12]}: adopt {adopt}/10, done {done}, partly {part} of {len(vals)} questions")
+    if cited:
+        out(f"CITED {cited}: {was} -> {answers.get(cited, 'not answered')}" + ("" if rec["cited_changed"] else " (unchanged)"))
+    if result == "dropped":
+        out(f"DROPPED: side by side, the person did not prefer it to the best kept walk (rev {best['rev'][:12]}: adopt {best['adopt']}, done {best['done']}, partly {best['partly']}). "
+            f"Put the stage folder back: git checkout {best['rev'][:12]} -- stage-{n} and commit it as a NOTE. The report above is still a fresh "
+            "observation of the page you dropped: read it before the next change.")
+    else:
+        if result == "kept":
+            rel, base = write_patch(repo, n, led, rev, d if isinstance(d, dict) else None)
+            out(f"PATCH {rel}: the interface files from the base walk ({base[:12]}) to this one; commit it (dfcommit auditor -- {rel}): "
+                "at the lane's cut the builder applies it in one READY")
+            fit_patch(repo, n, open(os.path.join(repo, rel)).read())   # R-57
+        out(f"{result.upper()}: the best kept page of stage {n}. Next: a question the walk answered partly or no "
+            f"({', '.join(q for q, v in answers.items() if v != 'done') or 'none left'}), or the first missing item above. "
+            "A change that answers a whole question pays more than polish. One change, commit, serve, walk again with --change citing its id.")
+    lane = LIB.ui_lane(repo, n)
+    out(f"LANE stage {n} " + ("open" if lane["open"] else f"cut by the tool: {lane['cut']}") + f": {lane['walks']} of {LIB.LANE_WALKS} walks, {lane['drops']} dropped in a row")
+
+
+if __name__ == "__main__":
+    main()

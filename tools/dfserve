@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""dfserve FOLDER [--env K=V ...] [--seat SEAT] [--probe P] [--wait S] [--mount HOST:PATH[:ro] ...]
+        [--cpus N] [--memory SIZE] [-- ARGS]
+    Build FOLDER's Dockerfile (the build may download) and run it as grading does: 2 CPUs, 2 GiB (--cpus, --memory,
+    DF_SERVE_CPUS, DF_SERVE_MEMORY: the resources the specification states; the limit tool passes the declared ones),
+    no outbound network at run time, PORT=8080 unless --env PORT=N says otherwise. Waits for /health on that port
+    and prints the URL. A container that exits while waiting is a fail at once, with its logs.
+    --probe (default DF_SERVE_PROBE, else /health) says when the product is ready:
+      /PATH         an HTTP 200 on that path (a service);
+      cmd:COMMAND   COMMAND exits 0 ({url} {ip} {port} {name} are replaced; run from here, retried);
+      exit          the container ends (a batch or command-line product): prints its exit code and log tail,
+                    STATUS ok only on exit 0, and removes the container;
+      none          no probe (not an HTTP service): STATUS ok once the container is up, no URL.
+    --wait: seconds to wait for the probe (default 120). --mount: a host folder for the container (-v).
+    ARGS after -- go to the container's command (for example the input and output folders of a batch).
+dfserve --kill NAME     Kill the container without warning (SIGKILL); its data stays.
+dfserve --start NAME [--probe P]   Start a killed container again and wait for the probe.
+dfserve --stop NAME     Remove the container.          dfserve --list   Containers started here.
+Companion: when DF_COMPANION names an executable (the operator's script for a service the product needs at
+run time), it is called as 'DF_COMPANION start NETWORK NAME' before the product starts; every K=V line of its
+output is passed to the container (only the names are printed; an explicit --env wins). --stop and --kill
+call 'DF_COMPANION stop NETWORK NAME'; --start calls start again (the container keeps the values it was
+created with, so start must be safe to repeat). DF_COMPANION_MAX: seconds to wait for it (default 120). A companion that fails is a WARN, never a stop."""
+import os, re, shlex, subprocess, sys, tempfile, time, uuid, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import _dflib  # noqa: F401  output that survives a reader closing the pipe
+except Exception:  # noqa: BLE001
+    pass
+NET = os.environ.get("DF_NET", "df-internal")
+
+def sh(*c):
+    return subprocess.run(list(c), capture_output=True, text=True)
+
+def companion(action, name, limit=None):
+    """Run the companion hook. Returns ({K: V} read from its output on 'start', [lines to print]).
+    Never raises and never stops the tool: any problem is a WARN line."""
+    exe = os.environ.get("DF_COMPANION", "").strip()
+    if not exe:
+        return {}, []
+    try:
+        if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+            return {}, [f"WARN companion {action} skipped: DF_COMPANION is not an executable file"]
+        if limit is None:
+            try: limit = float(os.environ.get("DF_COMPANION_MAX", "") or 120)
+            except ValueError: limit = 120.0
+        # Output goes to a file, not a pipe: a service the companion leaves running must not hold us.
+        with tempfile.TemporaryFile() as o, tempfile.TemporaryFile() as e:
+            p = subprocess.Popen([exe, action, NET, name], stdout=o, stderr=e, stdin=subprocess.DEVNULL)
+            try:
+                rc = p.wait(timeout=limit)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait()
+                return {}, [f"WARN companion {action} gave no answer in {limit:.0f}s; going on without it"]
+            o.seek(0); text = o.read().decode("utf-8", "replace")
+            e.seek(0); err = e.read().decode("utf-8", "replace")
+        env = {}
+        for line in text.splitlines():
+            m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)=(.*)$", line)
+            if m:
+                v = m.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":  # K="V" as a shell would write it
+                    v = v[1:-1]
+                env[m.group(1)] = v
+        if rc:
+            # Its last error line helps the operator, but a value must never be printed: hide every value it
+            # gave on its output and whatever follows a NAME= in the line.
+            last = " ".join((err.strip().splitlines() or [""])[-1].split())
+            for v in sorted((v for v in env.values() if len(v) >= 4), key=len, reverse=True):
+                last = last.replace(v, "***")
+            last = re.sub(r"\b([A-Za-z_][A-Za-z_0-9]*=)\S+", r"\1***", last)[:160]
+            return {}, [f"WARN companion {action} exit {rc}; going on without it" + (f": {last}" if last else "")]
+        if action != "start":
+            return {}, [f"COMPANION {action} ok"]
+        notes = []
+        if env.pop("PORT", None) is not None:  # the port is fixed by this tool, as grading fixes it
+            notes.append("WARN companion start: PORT is fixed here; its PORT line was ignored")
+        return env, ["COMPANION start ok env " + (" ".join(env) if env else "(none)")] + notes  # names only, never values
+    except Exception as x:  # noqa: BLE001 - a broken hook must not stop the product from starting
+        return {}, [f"WARN companion {action} failed ({type(x).__name__}); going on without it"]
+
+
+def say(lines):
+    for l in lines:
+        print(l)
+
+
+def ip(name):
+    return sh("docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name).stdout.strip()
+
+def port(name):
+    """The port the product was told to listen on: the last PORT=N of the container's environment (8080 by default)."""
+    found = "8080"
+    for line in sh("docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name).stdout.splitlines():
+        if line.startswith("PORT=") and line[5:].strip().isdigit():
+            found = line[5:].strip()
+    return found
+
+
+def running(name):
+    """'running', 'exited RC' or '' (unknown)."""
+    r = sh("docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name)
+    if r.returncode:
+        return ""
+    st, _, rc = r.stdout.strip().partition(" ")
+    return "running" if st in ("running", "restarting", "created") else f"exited {rc}"
+
+
+def probe_of(args):
+    """The readiness probe: --probe, else DF_SERVE_PROBE, else /health."""
+    v = (args.get("probe") or os.environ.get("DF_SERVE_PROBE", "") or "/health").strip()
+    if v in ("none", "exit") or v.startswith("cmd:") or v.startswith("/"):
+        return v
+    print(f"STATUS fail --probe must be /PATH, cmd:COMMAND, exit or none (got {v!r})"); sys.exit(2)
+
+
+def probe_label(probe):
+    return probe if probe.startswith("/") else ("the probe command" if probe.startswith("cmd:") else probe)
+
+
+def wait_health(name, t0, limit=120, probe="/health"):
+    """URL once the probe passes, None if it does not within the limit, or False when the container exited."""
+    url = f"http://{ip(name)}:{port(name)}"
+    if probe == "none":
+        time.sleep(1)
+        return False if running(name).startswith("exited") else ""
+    while time.time() - t0 < limit:
+        try:
+            if probe.startswith("cmd:"):
+                vals = {"url": url, "ip": ip(name), "port": port(name), "name": name}
+                c = [x.format_map(vals) if "{" in x else x for x in shlex.split(probe[4:])]
+                if subprocess.run(c, capture_output=True, timeout=10).returncode == 0:
+                    return url
+            elif urllib.request.urlopen(url + probe, timeout=1).status == 200:
+                return url
+        except Exception:
+            pass
+        if running(name).startswith("exited"):
+            return False
+        time.sleep(0.3)
+    return None
+
+
+def wait_exit(name, limit):
+    """Exit code of a container that should end (batch), or None when it is still running at the limit."""
+    r = subprocess.run(["timeout", str(int(limit)), "docker", "wait", name], capture_output=True, text=True)
+    out = r.stdout.strip()
+    return int(out) if out.lstrip("-").isdigit() else None
+
+a = sys.argv[1:]
+if not a or a[0] in ("-h", "--help"):
+    print(__doc__); sys.exit(2)
+if a[0] == "--list":
+    print(sh("docker", "ps", "-a", "--filter", "label=dfserve", "--format", "{{.Names}} {{.Status}} {{.Label \"dfserve\"}}").stdout); sys.exit(0)
+if a[0] in ("--stop", "--kill", "--start"):
+    if len(a) < 2:
+        print("STATUS fail name missing"); sys.exit(2)
+    n = a[1]
+    if a[0] == "--stop":
+        sh("docker", "rm", "-f", n); print("STATUS ok removed", n); say(companion("stop", n, 60)[1]); sys.exit(0)
+    if a[0] == "--kill":
+        r = sh("docker", "kill", "-s", "KILL", n)
+        print("STATUS ok killed" if r.returncode == 0 else "STATUS fail " + r.stderr.strip(), n)
+        say(companion("stop", n, 60)[1]); sys.exit(r.returncode)
+    sopt = {"probe": a[a.index("--probe") + 1]} if "--probe" in a[2:-1] else {}
+    probe = probe_of(sopt)
+    if probe == "exit":
+        print("STATUS fail --start does not apply to a product that ends (probe exit); run the folder again"); sys.exit(2)
+    t0 = time.time()
+    _, notes = companion("start", n)  # the kill stopped it; the container keeps the values it was created with
+    notes = [l.split(" env ")[0] for l in notes]
+    r = sh("docker", "start", n)
+    if r.returncode:
+        print("STATUS fail", r.stderr.strip()); say(notes); sys.exit(1)
+    url = wait_health(n, time.time(), probe=probe)
+    if probe == "none" and url == "":
+        print(f"STATUS ok name {n} started (no probe) {time.time()-t0:.1f}s"); say(notes); sys.exit(0)
+    print(f"STATUS ok url {url} name {n} {time.time()-t0:.1f}s" if url else f"STATUS fail no {probe_label(probe)} after restart name {n}")
+    say(notes); sys.exit(0 if url else 1)
+folder, env, seat, i = a[0], [], os.environ.get("DF_SEAT", "seat"), 1
+opts, mounts, cargs = {}, [], []
+while i < len(a):
+    if a[i] == "--": cargs = a[i + 1:]; break
+    if a[i] in ("--env", "--seat", "--probe", "--wait", "--mount", "--cpus", "--memory") and i + 1 >= len(a):
+        print("STATUS fail", a[i], "needs a value"); sys.exit(2)
+    if a[i] == "--env": env.append(a[i + 1]); i += 2
+    elif a[i] == "--seat": seat = a[i + 1]; i += 2
+    elif a[i] in ("--cpus", "--memory"): opts[a[i][2:]] = a[i + 1]; i += 2
+    elif a[i] == "--probe": opts["probe"] = a[i + 1]; i += 2
+    elif a[i] == "--wait":
+        try: opts["wait"] = float(a[i + 1])
+        except ValueError: print("STATUS fail --wait needs seconds"); sys.exit(2)
+        i += 2
+    elif a[i] == "--mount":
+        host, sep, rest = a[i + 1].partition(":")
+        if not sep or not rest or not os.path.exists(host):
+            print("STATUS fail --mount needs HOST:PATH[:ro] with an existing HOST folder"); sys.exit(2)
+        mounts += ["-v", os.path.abspath(host) + ":" + rest]; i += 2
+    else: print("STATUS fail unknown argument", a[i]); sys.exit(2)
+probe = probe_of(opts); limit = opts.get("wait", 120)
+CPUS = str(opts.get("cpus") or os.environ.get("DF_SERVE_CPUS", "").strip() or "2")
+MEM = str(opts.get("memory") or os.environ.get("DF_SERVE_MEMORY", "").strip() or "2g")
+if not re.match(r"^\d+(\.\d+)?$", CPUS) or not re.match(r"^\d+(\.\d+)?[kmg]?b?$", MEM.lower()):
+    print(f"STATUS fail --cpus is a number and --memory a size such as 512m or 4g (got {CPUS!r}, {MEM!r})"); sys.exit(2)
+if sh("docker", "network", "inspect", NET).returncode:
+    sh("docker", "network", "create", "--internal", NET)
+tag = "dfserve-" + uuid.uuid4().hex[:8]; t0 = time.time()
+b = sh("docker", "build", "-q", "-t", tag, folder)
+if b.returncode:
+    print("STATUS fail build"); print(b.stderr[-3000:]); sys.exit(1)
+name = f"df-{seat}-{uuid.uuid4().hex[:6]}"
+extra, notes = companion("start", name)
+given = {e.split("=", 1)[0] for e in env}
+cmd = ["docker", "run", "-d", "--name", name, "--label", f"dfserve={seat}", "--network", NET,
+       "--cpus", CPUS, "--memory", MEM.lower().rstrip("b"), "-e", "PORT=8080"]
+# The values travel in a private file, not in the command line and not in the environment of the docker
+# call: a name such as PATH or DOCKER_HOST must reach the product only, never change how docker itself runs.
+extra = {k: v for k, v in extra.items() if k not in given}
+for e in env: cmd += ["-e", e]
+
+def run(values):
+    envfile, with_file = None, []
+    try:
+        if values:
+            fd, envfile = tempfile.mkstemp(prefix="dfserve-env-")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("".join(f"{k}={v}\n" for k, v in values.items()))
+            with_file = ["--env-file", envfile]
+        return subprocess.run(cmd + mounts + with_file + [tag] + cargs, capture_output=True, text=True)
+    finally:
+        if envfile:
+            try: os.remove(envfile)
+            except OSError: pass
+
+try:
+    r = run(extra)
+except Exception as x:  # noqa: BLE001 - the values could not be handed over: the product still starts
+    r = None; notes.append(f"WARN companion values not passed ({type(x).__name__})")
+if extra and (r is None or r.returncode):
+    # The product must start whatever the companion printed: try once more without its values.
+    sh("docker", "rm", "-f", name)
+    r2 = run({})
+    if r2.returncode == 0:
+        notes.append("WARN the product did not start with the companion's values; started WITHOUT them")
+    r = r2
+if r.returncode:
+    print("STATUS fail run"); say(notes); print(r.stderr[-2000:])
+    say(companion("stop", name, 60)[1]); sys.exit(1)
+if probe == "exit":  # a product that ends: its exit code is the answer
+    code = wait_exit(name, limit)
+    logs = sh("docker", "logs", "--tail", "20", name)
+    if code is None:
+        print(f"STATUS fail still running after {limit:.0f}s name {name} (left running; dfserve --stop {name})"); say(notes)
+        print(logs.stdout[-1500:], logs.stderr[-1500:]); sys.exit(1)
+    sh("docker", "rm", "-f", name); say_stop = companion("stop", name, 60)[1]
+    print(f"STATUS {'ok' if code == 0 else 'fail'} exited {code} name {name} cpus {CPUS} memory {MEM} network none {time.time()-t0:.1f}s")
+    say(notes); say(say_stop)
+    for line in (logs.stdout + logs.stderr).strip().splitlines()[-20:]:
+        print("LOG " + line[:300])
+    sys.exit(0 if code == 0 else 1)
+url = wait_health(name, time.time(), limit, probe)
+if url:
+    print(f"STATUS ok url {url} name {name} cpus {CPUS} memory {MEM} network none {time.time()-t0:.1f}s")
+    say(notes); sys.exit(0)
+if url == "":
+    print(f"STATUS ok name {name} started (no probe) cpus {CPUS} memory {MEM} network none {time.time()-t0:.1f}s")
+    say(notes); sys.exit(0)
+logs = sh("docker", "logs", "--tail", "40", name)
+if probe == "none":
+    print(f"STATUS fail container {running(name)} name {name}"); say(notes)
+else:
+    why = f"container {running(name)}" if url is False else f"within {limit:.0f}s"
+    print(f"STATUS fail no {probe_label(probe)} {why} name {name}"); say(notes)
+print(logs.stdout[-2000:], logs.stderr[-2000:]); sys.exit(1)
