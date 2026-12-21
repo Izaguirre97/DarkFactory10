@@ -312,7 +312,7 @@ class PkgIndex:
         return got
 
     def target(self, i: int, exps: dict, state: "State"):
-        """(target index, closed advisory ids) for a deployment at index i whose open exposures
+        """(target index, closed advisory ids, opened advisory ids) for a deployment at index i whose open exposures
         on this package are `exps` (the advisories covering i), or None when nothing newer
         closes any of them. The target leaves the least weight covering it; when that closes
         none of them, the oldest version that closes the heaviest closable one."""
@@ -321,7 +321,7 @@ class PkgIndex:
             return hit if hit[0] >= 0 else None
         closable = [a for a in exps if self.max_free[a] > i]
         if not closable:
-            self._targets[i] = (-1, ())
+            self._targets[i] = (-1, (), ())
             return None
         j = self.best_after[i]
         cov = self.covering(j)
@@ -334,7 +334,8 @@ class PkgIndex:
             j = self.oldest_free_after(heavy, i)
             cov = self.covering(j)
             closed = [a for a in exps if a not in cov]
-        hit = (j, tuple(closed))
+        opened = tuple(sorted(a for a in cov if a not in exps))
+        hit = (j, tuple(closed), opened)
         self._targets[i] = hit
         return hit
 

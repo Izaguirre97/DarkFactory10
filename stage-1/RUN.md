@@ -30,10 +30,10 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
   version outside every range when one exists); when that closes nothing, the oldest version
   closing the heaviest closable exposure. Targets come from a per-package index rebuilt only when
   the package's releases, advisories or flags change. Candidates are ranked by the expected weight
-  per day of what the upgrade closes, averaged over the days until the deployment's next window
+  per day of what the upgrade closes (less what its target would open), averaged over the days until the deployment's next window
   day (exploitation expected from `likelihood`, the x5 from each exposure's fix-by day), ties by deployment_id then package; past the plan's own
   time guard (0.25 s of compute) the rest are ranked by today's weight. The plan takes
   min(slots, candidates). Readings: windows kept as given; upgrades in rank order; role answer
   `{"token": {"role", "day"}}`.
-- Experiment switches (not needed to run): `PLAN_MODE` (avg, smith, gap), `PLAN_EXTRA`,
+- Experiment switches (not needed to run): `PLAN_MODE` (avg, smith, gap), `PLAN_OPENED`, `PLAN_EXTRA`,
   `PLAN_TAU`, `PLAN_DEADLINE`, `SELFCHECK=1` (summary checked against a full pass).

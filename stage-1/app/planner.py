@@ -12,6 +12,7 @@ from core import vtext
 DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the plan's own compute
 TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
 HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "0"))      # days added to the scoring window
+OPENED = os.environ.get("PLAN_OPENED", "1") == "1"         # count what a target opens
 MODE = os.environ.get("PLAN_MODE", "avg")                   # smith | gap | avg (experiment)
 
 
@@ -96,7 +97,7 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
             hit = px.target(px.idx[dep.packages[pkg]], exps, state)
             if hit is None:
                 continue
-            j, closed = hit
+            j, closed, opened = hit
             if not plain and time.perf_counter() - started > DEADLINE:
                 plain = True
             score = 0.0
@@ -115,6 +116,13 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
                     if late_from < gap:
                         total += 4 * (total - pre[max(0, late_from)])
                     score += crit * a.severity * total
+            if OPENED and not plain:
+                for aid in opened:      # exposures the upgrade would open, from today
+                    a = advs[aid]
+                    pre = prefix.get(aid)
+                    if pre is None:
+                        pre = prefix[aid] = factors(a, day, 8 + HORIZON_EXTRA)
+                    score -= crit * a.severity * pre[gap]
             if MODE == "avg":
                 score /= gap
             cands.append((-score, dep.id, pkg, j))
