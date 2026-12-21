@@ -8,7 +8,7 @@ Define box: stage 1, 20 min
 First READY target: stage 1, 60 min
 Stage ends: stage 1 at 2026-12-22T03:06:00Z
 PLAN stage 1: 345 of the 1050 min left; held for stages 2..4: 705 min (A13)
-Close: 2026-12-22T00:00Z (PASS 438e7b6 by verifier, gate 3 ok)
+Close: 2026-12-21T23:55Z (PASS 438e7b6 by verifier, gate 3 ok)
 Closing revision: 438e7b65ba0d6cea659e04422c10cd905d49295e
 BLOCKs: 1 (4eaef75: F1 restart with encoded ids, F2 import with encoded ids, A1-1 stored 422)
 Quality vs baseline: auditor 8 acceptance cases ACCEPTABLE, SCORE mean 48.75, none at 0; builder t1 63.8M->30.5M, t2 76.0M->31.5M, t3 263.5M->88.1M, t4 134851->110489
@@ -20,6 +20,20 @@ Lessons: stage 1
 - transfer: 1 (statement 1)
 - open risks: none
 Closed: stage 1 at rev 438e7b65ba0d6cea659e04422c10cd905d49295e
+
+## Stage 2
+Start: 2026-12-21T23:57Z
+Define box: stage 2, 10 min
+First READY target: stage 2, 45 min
+Stage ends: stage 2 at 2026-12-22T05:56:00Z
+Interface lane: stage 2 ends at most 60 min after its first PASS (dfspec 2 --lane gives the time)
+PLAN stage 2: 360 of the 895 min left; held for stages 3..4: 535 min (A13)
+Close: -
+Closing revision: -
+BLOCKs: 0
+Quality vs baseline: -
+Interface score: -
+Open risks: -
 
 ## Readings
 - Reading S-1.40 (stage 1): the POST /tokens body is `token`, `day`, and exactly one of `role` (value "feed" or "scanner") or `team_id`; both, neither, another role value or another field is 422 validation_failed. The 200 answer for a team is {"token": {"team_id", "day"}}; for a role it is {"token": {"role", "day"}}; checks require only the status and that the token is not repeated for a role answer (its exact shape stays open and unchecked).
