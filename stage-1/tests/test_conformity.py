@@ -152,6 +152,10 @@ class TestPrecedence(Base):
         err(post("/advisories/zz/exploited", {"day": -1}, FEED), 404, "not_found")
         err(post("/deployments/zz/scans", {"day": 0, "packages": []}, SCANNER, idem=None), 404, "not_found")
         err(get("/deployments/d2", FEED), 403, "forbidden")
+        err(get("/deployments/nope", SCANNER), 403, "forbidden")
+        err(get("/advisories/nope", "tok-t1"), 403, "forbidden")
+        err(post("/deployments/nope/changes", {"day": 0, "criticality": 2}, SCANNER), 403, "forbidden")
+        err(post("/deployments/nope/changes", None, OPS, raw=b"{bad"), 404, "not_found")
 
     def test_body_before_key_reuse_and_stale(self):
         """S-1.31: the body, then a repeated key, then stale_time, then state"""

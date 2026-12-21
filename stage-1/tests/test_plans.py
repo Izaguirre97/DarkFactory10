@@ -78,6 +78,19 @@ class TestPlanAnswer(unittest.TestCase):
         pairs = [(u["deployment_id"], u["package"]) for u in plan["upgrades"]]
         self.assertEqual(sorted(pairs), sorted({(f"d{i}", "libz") for i in range(6)}))
 
+    def test_two_packages_one_deployment(self):
+        """S-1.4 S-1.5: one upgrade per deployment and package, not per deployment"""
+        for pkg in ("liba", "libb"):
+            release(pkg, "1.0.0", 0)
+            release(pkg, "2.0.0", 0)
+        scan("d1", {"liba": "1.0.0", "libb": "1.0.0"}, 0)
+        advisory("A1", "liba", [(None, "2.0.0")], 50, 0)
+        advisory("A2", "libb", [(None, "2.0.0")], 50, 0)
+        advisory("A3", "libb", [("0.5.0", "1.5.0")], 50, 0)
+        plan = ok(post("/plans", {"day": 1, "slots": 5}, OPS), 201)["plan"]
+        self.assertEqual(sorted((u["deployment_id"], u["package"], u["version"]) for u in plan["upgrades"]),
+                         [("d1", "liba", "2.0.0"), ("d1", "libb", "2.0.0")])
+
     def test_changed_windows_used_by_plan(self):
         """S-1.55 S-1.3"""
         reset(world(teams=["t1"], deployments=[("d1", "t1", 3, [0])]))
