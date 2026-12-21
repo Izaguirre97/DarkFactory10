@@ -118,3 +118,4 @@ The starting policy loses value where (a) it picks the OLDEST closing version, w
 <!-- written by the gate tool; do not edit -->
 Defined: stage 1 at 2026-12-21T21:27:26Z ok statements 881b110e7476910747fa1cd4f522b1c4e536bd81 evaluation 89ed501f63e42abc1f401bd38ebb584ded2ab2c8
 Ready: stage 1 rev a978c9c2617795f92a7d69d9001913c881ca73b2 check claimed 1 | quality not run | interface not run | limit pass (pass worst request 0.285/1 reset_import 2.859/10 start 4.379/60 at 2026-12-21T22:38:06Z) | self test 1 lines
+Ready: stage 1 rev 3becd4ed3dbaeac5c89e5368934d4834beb9e0ea check claimed 1 | quality not run | interface not run | limit pass (pass worst request 0.193/1 reset_import 2.262/10 start 2.213/60 at 2026-12-21T23:28:02Z) | self test 1 lines
