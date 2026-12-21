@@ -27,9 +27,15 @@ The Builder's claim that two encodings of one id count as the same path for key 
 
 ## Quality
 
-Quick reading of this READY (audit/stage-1/quick.txt, 2 cases), signed: `QUICK_RECEIPT`
+Quick reading of this READY (audit/stage-1/quick.txt, 2 cases), signed:
 
-Full run, the auditor's 8 private acceptance cases, `--clamp --limit 1 --base-ref`: `STATUS ok ACCEPTABLE cases 8 direction min limit 1s`. `SCORE mean 48.7531 of 100 over 7 case(s) with a gap; cases at 0: 0; lowest: a7-low.json`. `BASEREF 8 of 8 case(s) with the product base within 0 of the reference baseline`. `LATENCY max 0.04 limit 1`.
+STATUS ok ACCEPTABLE cases 2 direction min limit 1s
+
+Full run, the auditor's 8 private acceptance cases, `--clamp --limit 1 --base-ref`:
+
+STATUS ok ACCEPTABLE cases 8 direction min limit 1s
+
+`SCORE mean 48.7531 of 100 over 7 case(s) with a gap; cases at 0: 0; lowest: a7-low.json`. `BASEREF 8 of 8 case(s) with the product base within 0 of the reference baseline`. `LATENCY max 0.04 limit 1`.
 
 Each case's base and default loss equals the 4eaef75 run exactly, so the table and the shortfall ranking of audit/stage-1/audit-4eaef75.md stand. The avoidable share against the foresight reference, larger first:
 1. a7-low: 16.3% of base, foresight only.
