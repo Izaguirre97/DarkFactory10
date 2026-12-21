@@ -19,8 +19,9 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
 ## Design notes
 
 - Python 3.12 standard library only; no runtime network.
-- Every keyed answer is appended to an fsync'd journal before it is sent; a restart replays it
-  (plans replay their stored upgrades). Reset and import replace the base file atomically.
+- Every keyed answer is written to the journal (in the kernel, so a killed process loses
+  nothing) before it is sent, then fsync'd by a group commit outside the state lock; a restart
+  replays it (plans replay their stored upgrades). The port is bound dual-stack (IPv4 and IPv6). Reset and import replace the base file atomically.
 - `GET /_test/export` returns `{"format", "reset", "entries", "tag"}`; `POST /_test/import` accepts
   only a document with a valid tag that replays cleanly (otherwise 422, nothing changed).
 - Default planner: every closable (deployment, package) pair in its window today is a

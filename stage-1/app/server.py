@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -88,6 +89,9 @@ class Journal:
         self.base = os.path.join(folder, "base.json")
         self.name = None
         self.fh = None
+        self.written = 0
+        self.sync_lock = threading.Lock()
+        self.synced_fh, self.synced = None, 0
 
     def load(self):
         try:
@@ -143,8 +147,21 @@ class Journal:
         if self.fh is None:
             self.fh = open(os.path.join(self.folder, self.name), "ab")  # pylint: disable=consider-using-with
         self.fh.write(line.encode() + b"\n")
-        self.fh.flush()
-        os.fsync(self.fh.fileno())
+        self.fh.flush()               # in the kernel now: a killed process loses nothing
+        self.written += 1
+        return self.fh, self.written
+
+    def sync(self, fh, seq: int):
+        """Group commit, outside the state lock: one fsync covers every line written before
+        it, so concurrent writers share it and a slow disk never queues the state lock."""
+        with self.sync_lock:
+            if self.synced_fh is fh and self.synced >= seq:
+                return
+            try:
+                os.fsync(fh.fileno())
+            except (OSError, ValueError):
+                return                # the file was replaced by a rebase, which syncs itself
+            self.synced_fh, self.synced = fh, seq
 
 
 class Service:
@@ -264,14 +281,15 @@ class Service:
                     status, answer = err(r.status, r.code, r.message)
             entry = {"c": caller, "k": key, "p": path, "b": body, "s": status, "a": answer}
             line = canon(entry)
-            self.journal.append_line(line)
+            fh, seq = self.journal.append_line(line)
             self.add_entry(line)
             if status in (200, 201):
                 if body["day"] > st.day:
                     st.day = body["day"]
                     st.bump()
             st.keys[(caller, key)] = (path, cbody, status, answer)
-            return status, answer
+        self.journal.sync(fh, seq)
+        return status, answer
 
     def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
         if pattern == "summary":
@@ -426,12 +444,23 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 512
 
 
+class DualServer(Server):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 def main():
     global SERVICE  # pylint: disable=global-statement
     started = time.time()
     SERVICE = Service(DATA)
     port = int(os.environ.get("PORT", "8080"))
-    httpd = Server(("0.0.0.0", port), Handler)
+    try:
+        httpd = DualServer(("::", port), Handler)       # IPv4 and IPv6 on every interface
+    except OSError:
+        httpd = Server(("0.0.0.0", port), Handler)
     print(f"exposure listening on {port} policy={POLICY} "
           f"replayed={len(SERVICE.entries)} in {time.time() - started:.2f}s", flush=True)
     httpd.serve_forever()
