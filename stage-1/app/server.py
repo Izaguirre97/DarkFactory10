@@ -139,10 +139,10 @@ class Journal:
             except FileNotFoundError:
                 pass
 
-    def append(self, entry):
+    def append_line(self, line: str):
         if self.fh is None:
             self.fh = open(os.path.join(self.folder, self.name), "ab")  # pylint: disable=consider-using-with
-        self.fh.write(canon(entry).encode() + b"\n")
+        self.fh.write(line.encode() + b"\n")
         self.fh.flush()
         os.fsync(self.fh.fileno())
 
@@ -151,7 +151,8 @@ class Service:
     def __init__(self, folder: str):
         self.lock = threading.Lock()
         self.journal = Journal(folder)
-        self.entries: list = []
+        self.entries: list = []        # canonical text of each journal entry
+        self.mac = None
         stored, entries = self.journal.load()
         if stored is None:
             self.reset_body = EMPTY_RESET
@@ -160,7 +161,20 @@ class Service:
         else:
             self.reset_body = stored["reset"]
             self.state = self.replay(self.reset_body, entries)
-            self.entries = entries
+        self.set_entries([canon(e) for e in entries] if stored is not None else [])
+
+    # ---- the export's running tag: HMAC over canon({"entries": [...], "reset": ...}) ----
+    def set_entries(self, lines):
+        self.entries = []
+        self.mac = hmac.new(TAG_KEY, b'{"entries":[', hashlib.sha256)
+        for line in lines:
+            self.add_entry(line)
+
+    def add_entry(self, line: str):
+        if self.entries:
+            self.mac.update(b",")
+        self.mac.update(line.encode())
+        self.entries.append(line)
 
     # ---- replay ----
     @staticmethod
@@ -249,8 +263,9 @@ class Service:
                 except Refusal as r:
                     status, answer = err(r.status, r.code, r.message)
             entry = {"c": caller, "k": key, "p": path, "b": body, "s": status, "a": answer}
-            self.journal.append(entry)
-            self.entries.append(entry)
+            line = canon(entry)
+            self.journal.append_line(line)
+            self.add_entry(line)
             if status in (200, 201):
                 if body["day"] > st.day:
                     st.day = body["day"]
@@ -311,14 +326,18 @@ class Service:
             with self.lock:
                 st = State(body)
                 self.journal.rebase(body, [])
-                self.state, self.reset_body, self.entries = st, body, []
+                self.state, self.reset_body = st, body
+                self.set_entries([])
             return 204, None
         if method == "GET" and segs == ["_test", "export"]:
             with self.lock:
-                entries = list(self.entries)
-                reset = self.reset_body
-            return 200, {"format": EXPORT_FORMAT, "reset": reset, "entries": entries,
-                         "tag": tag_of(reset, entries)}
+                reset = canon(self.reset_body)
+                mac = self.mac.copy()
+                lines = list(self.entries)
+            mac.update(('],"reset":' + reset + '}').encode())
+            text = ('{"entries":[' + ",".join(lines) + '],"format":"' + EXPORT_FORMAT +
+                    '","reset":' + reset + ',"tag":"' + mac.hexdigest() + '"}')
+            return 200, RawJSON(text.encode())
         if method == "POST" and segs == ["_test", "import"]:
             try:
                 doc = loads(raw)
@@ -335,9 +354,13 @@ class Service:
             with self.lock:
                 self.journal.rebase(doc["reset"], doc["entries"])
                 self.state, self.reset_body = st, doc["reset"]
-                self.entries = list(doc["entries"])
+                self.set_entries([canon(e) for e in doc["entries"]])
             return 204, None
         return err(404, "not_found", "no such route")
+
+
+class RawJSON(bytes):
+    """An answer already encoded as JSON."""
 
 
 def err(status, code, message):
@@ -368,7 +391,10 @@ class Handler(BaseHTTPRequestHandler):
             status, body = SERVICE.handle(method, parts.path, query, self.headers, raw)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             status, body = 500, {"error": {"code": "internal", "message": str(exc)[:200]}}
-        data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+        if isinstance(body, RawJSON):
+            data = bytes(body)
+        else:
+            data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
         if body is not None:
             self.send_header("Content-Type", "application/json")
