@@ -8,12 +8,18 @@ Define box: stage 1, 20 min
 First READY target: stage 1, 60 min
 Stage ends: stage 1 at 2026-12-22T03:06:00Z
 PLAN stage 1: 345 of the 1050 min left; held for stages 2..4: 705 min (A13)
-Close: -
-Closing revision: -
-BLOCKs: 0
-Quality vs baseline: -
+Close: 2026-12-22T00:00Z (PASS 438e7b6 by verifier, gate 3 ok)
+Closing revision: 438e7b65ba0d6cea659e04422c10cd905d49295e
+BLOCKs: 1 (4eaef75: F1 restart with encoded ids, F2 import with encoded ids, A1-1 stored 422)
+Quality vs baseline: auditor 8 acceptance cases ACCEPTABLE, SCORE mean 48.75, none at 0; builder t1 63.8M->30.5M, t2 76.0M->31.5M, t3 263.5M->88.1M, t4 134851->110489
 Interface score: n/a
-Open risks: -
+Open risks: auditor D5 on 300-deployment cases (0.25 s plan guard fallback), not traced
+Lessons: stage 1
+- continuity: 1 (statement 1)
+- stored answers: 1 (statement 1)
+- transfer: 1 (statement 1)
+- open risks: none
+Closed: stage 1 at rev 438e7b65ba0d6cea659e04422c10cd905d49295e
 
 ## Readings
 - Reading S-1.40 (stage 1): the POST /tokens body is `token`, `day`, and exactly one of `role` (value "feed" or "scanner") or `team_id`; both, neither, another role value or another field is 422 validation_failed. The 200 answer for a team is {"token": {"team_id", "day"}}; for a role it is {"token": {"role", "day"}}; checks require only the status and that the token is not repeated for a role answer (its exact shape stays open and unchecked).
