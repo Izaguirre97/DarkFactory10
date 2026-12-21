@@ -44,13 +44,15 @@ deps = list(f.deps)
 advs = [a for a, r in f.advisories.items() if r["exploited"] is None]
 
 
-def burst(make):
+def burst(make, rounds=1):
     barrier = threading.Barrier(50)
     out = []
 
     def one(i):
-        barrier.wait()
-        out.append(make(i))
+        kit.request("GET", "/health")          # the connection is open before the burst starts
+        for _ in range(rounds):
+            barrier.wait()
+            out.append(make(i))
     ts_ = [threading.Thread(target=one, args=(i,)) for i in range(50)]
     [t.start() for t in ts_]
     [t.join() for t in ts_]
@@ -67,10 +69,10 @@ burst(lambda i: kit.post(f"/deployments/{kit.q(deps[50 + i])}/changes", {"day": 
                                                                          "windows": [0, 1, 2, 3, 4, 5, 6]}, kit.OPS))
 burst(lambda i: kit.post(f"/advisories/{kit.q(advs[i])}/exploited", {"day": day}, kit.FEED))
 burst(lambda i: kit.post("/tokens", {"team_id": f.teams[i % 20], "token": f"limit-tok-{i}", "day": day}, kit.OPS))
-burst(lambda i: kit.get("/exposures?limit=500" + ("" if i % 2 else f"&deployment_id={kit.q(deps[i])}")))
-burst(lambda i: kit.get("/summary"))
-burst(lambda i: kit.get(f"/deployments/{kit.q(deps[i])}"))
-burst(lambda i: kit.get(f"/advisories/{kit.q(advs[i])}"))
+burst(lambda i: kit.get("/exposures?limit=500" + ("" if i % 2 else f"&deployment_id={kit.q(deps[i])}")), rounds=5)
+burst(lambda i: kit.get("/summary"), rounds=5)
+burst(lambda i: kit.get(f"/deployments/{kit.q(deps[i])}"), rounds=5)
+burst(lambda i: kit.get(f"/advisories/{kit.q(advs[i])}"), rounds=5)
 # costliest plan at the end, then export and import of the full state
 a = kit.post("/plans", {"day": day + 0, "slots": 1000}, kit.OPS)
 doc = kit.request("GET", "/_test/export")
