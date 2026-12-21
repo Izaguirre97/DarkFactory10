@@ -73,6 +73,7 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
     started = time.perf_counter()
     advs = state.advisories
     prefix: dict = {}       # advisory id -> prefix sums of its expected factor per day
+    memo: dict = {}         # (package index, version index, advisories) -> target index
     cands = []              # (score, dep id, pkg, version index)
     plain = False
     for dep in state.deps.values():
@@ -94,7 +95,7 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
             elif plain:
                 j, closed = quick_target(state, px, exps, i, day)
             else:
-                j, closed = best_target(state, px, exps, i, day)
+                j, closed = best_target(state, px, exps, i, day, memo)
             score = 0.0
             if plain:
                 for e in closed:
@@ -135,35 +136,53 @@ def factors(a, day: int, length: int) -> list:
     return out
 
 
-def best_target(state, px, exps, i: int, day: int):
-    """No version is outside every range: the newest of the CAP_TARGETS newest versions that
-    closes the most current weight (and opens the least); else the oldest closer of the
-    heaviest exposure."""
+def best_target(state, px, exps, i: int, day: int, memo: dict | None = None):
+    """No version is outside every range: among the CAP_TARGETS newest versions, the one
+    that closes the most weight (severity x exploit factor) and opens the fewest; else the
+    oldest closer of the heaviest exposure. Every deployment on the same version with the same
+    advisories gets the same target, so it is computed once per plan (memo)."""
+    key = (px, i, tuple(sorted(exps)))
+    if memo is not None and key in memo:
+        j = memo[key]
+        return j, [e for a, e in exps.items() if not px.covered(a, j)]
+    j = _best_index(state, px, exps, i, day)
+    if memo is not None:
+        memo[key] = j
+    return j, [e for a, e in exps.items() if not px.covered(a, j)]
+
+
+def _best_index(state, px, exps, i: int, day: int) -> int:
+    advs = state.advisories
     n = len(px.vers)
-    best, best_val, best_closed = -1, None, []
-    others = [a for a in state.adv_by_pkg.get(state.advisories[next(iter(exps))].pkg, ())
-              if a not in exps]
-    weights = {a: state.weight(e, day) for a, e in exps.items()}
+    pkg = advs[next(iter(exps))].pkg
+    others = [a for a in state.adv_by_pkg.get(pkg, ()) if a not in exps]
+    weights = {}
+    for a in exps:
+        adv = advs[a]
+        weights[a] = adv.severity * (10 if adv.exploited is not None and adv.exploited <= day
+                                     else 1)
+    best, best_val = -1, None
     tried = 0
     for j in range(n - 1, i, -1):
         if tried >= CAP_TARGETS:
             break
         tried += 1
-        closed = [e for a, e in exps.items() if not px.covered(a, j)]
-        if not closed:
+        val = 0
+        for a in exps:
+            if not px.covered(a, j):
+                val += weights[a]
+        if not val:
             continue
-        val = sum(weights[e.adv] for e in closed)
         opened = sum(1 for a in others if px.covered(a, j))
-        key = (val, -opened)
-        if best_val is None or key > best_val:
-            best, best_val, best_closed = j, key, closed
+        k = (val, -opened)
+        if best_val is None or k > best_val:
+            best, best_val = j, k
     if best >= 0:
-        return best, best_closed
-    heavy = sorted(exps, key=lambda a: (-weights[a], a))
-    for a in heavy:
+        return best
+    for a in sorted(exps, key=lambda a: (-weights[a], a)):
         j = px.oldest_free_after(a, i)
         if j >= 0:
-            return j, [e for b, e in exps.items() if not px.covered(b, j)]
+            return j
     raise AssertionError("candidate without a closer")
 
 
@@ -201,6 +220,7 @@ def lookahead(state, day: int, slots: int) -> list:  # pylint: disable=too-many-
     started = time.perf_counter()
     advs = state.advisories
     prefix: dict = {}
+    memo: dict = {}
     length = HORIZON + 2
     jobs = []           # (-rate, dep id, pkg, j, closed, today?, windows, crit)
     for dep in state.deps.values():
@@ -216,7 +236,7 @@ def lookahead(state, day: int, slots: int) -> list:  # pylint: disable=too-many-
             if px.newest_safe > i:
                 j, closed = px.newest_safe, list(exps.values())
             elif today and time.perf_counter() - started < DEADLINE:
-                j, closed = best_target(state, px, exps, i, day)
+                j, closed = best_target(state, px, exps, i, day, memo)
             else:
                 j, closed = quick_target(state, px, exps, i, day)
             rate = cost_until(advs, prefix, closed, dep.crit, day, 1, length)

@@ -46,7 +46,11 @@ class Conn:
                 self.c.request(method, path, body=data, headers=hdr)
                 r = self.c.getresponse()
                 txt = r.read()
-                return r.status, (json.loads(txt) if txt else None)
+                try:
+                    return r.status, (json.loads(txt) if txt else None)
+                except ValueError:
+                    print("NONJSON", method, path, r.status, txt[:200], file=sys.stderr, flush=True)
+                    return r.status, None
             except (http.client.HTTPException, OSError):
                 self.c.close()
                 self.c = http.client.HTTPConnection(URL.hostname, URL.port, timeout=30)
@@ -134,9 +138,19 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
     day = [0]
     flip = [0]
 
+    gate = threading.Barrier(INFLIGHT - 1)
+
     def background(cc, w):
+        # bursts: the 49 workers send together (49 in flight beside the day's plan), then pause,
+        # so the run stays far below the measuring proxy's connection churn (a new connection
+        # per request)
         i = w
         while not stop.is_set():
+            try:
+                gate.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                return
+            time.sleep(0.12)
             d = day[0]
             kind = i % 10
             i += 7
@@ -186,6 +200,7 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         worst = max(worst, time.monotonic() - t0)
     print("BOUND days", DAYS_RUN if not QUICK else DAYS_RUN, flush=True)
     stop.set()
+    gate.abort()
     for t in workers:
         t.join()
     print("worst plan seen by the client", round(worst, 3), flush=True)
