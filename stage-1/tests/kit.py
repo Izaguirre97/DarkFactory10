@@ -21,7 +21,6 @@ HOST = _parsed.hostname or "127.0.0.1"
 PORT = _parsed.port or 80
 
 FEED, SCANNER, OPS = "feed-tok", "scan-tok", "ops-tok"
-_local = threading.local()
 _keys = itertools.count(1)
 
 
@@ -51,8 +50,39 @@ class Answer:
         return f"<{self.status} {self.raw[:300]!r}>"
 
 
+class _Holder:
+    """A thread's connection, closed when the thread ends (its thread-local data is dropped), so
+    no unclosed socket is left for the garbage collector to warn about on the test's output line."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __del__(self):
+        try:
+            self.conn.close()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+class _Local(threading.local):
+    @property
+    def conn(self):
+        h = getattr(self, "holder", None)
+        return h.conn if h is not None else None
+
+    @conn.setter
+    def conn(self, value):
+        old = getattr(self, "holder", None)
+        if old is not None and old.conn is not value:
+            old.conn.close()
+        self.holder = _Holder(value) if value is not None else None
+
+
+_local = _Local()
+
+
 def _conn() -> http.client.HTTPConnection:
-    c = getattr(_local, "conn", None)
+    c = _local.conn
     if c is None:
         c = http.client.HTTPConnection(HOST, PORT, timeout=15)
         _local.conn = c
