@@ -225,6 +225,22 @@ if req("GET", "/summary", token="O")[1] != summ:
 check("import keeps keys", req("POST", "/plans", {"day": 7, "slots": 5}, "O", "p7"), 201)
 check("import keeps tokens", req("GET", "/deployments/d1", token="T1b"), 200)
 
+# A1-1 reading: a keyed 422 for the body is a first response
+check("k422 first", req("POST", "/releases", {"package": "libz", "version": "bad", "day": 8}, "F2", "K422"), 422, "validation_failed")
+check("k422 same body", req("POST", "/releases", {"package": "libz", "version": "bad", "day": 8}, "F2", "K422"), 422, "validation_failed")
+check("k422 valid body", req("POST", "/releases", {"package": "libz", "version": "7.0.0", "day": 8}, "F2", "K422"), 409, "idempotency_key_reuse")
+check("k422 other path", req("POST", "/advisories/A1/exploited", {"day": 8}, "F2", "K422"), 409, "idempotency_key_reuse")
+check("k422 raw", req("POST", "/releases", raw=b"{nope", token="F2", key="KRAW"), 422)
+check("k422 raw valid", req("POST", "/releases", {"package": "libz", "version": "7.0.1", "day": 8}, "F2", "KRAW"), 409, "idempotency_key_reuse")
+check("no key not stored", req("POST", "/releases", {"package": "libz", "version": "bad", "day": 8}, "F2"), 422)
+check("401 not stored", req("POST", "/releases", {"package": "libz", "version": "7.0.2", "day": 8}, "nobody", "K401"), 401)
+check("401 key free", req("POST", "/releases", {"package": "libz", "version": "7.0.2", "day": 8}, "F2", "K401"), 201)
+summ = req("GET", "/summary", token="O")[1]
+exp_s, doc = req("GET", "/_test/export")
+check("reset3", req("POST", "/_test/reset", RESET), 204)
+check("import2", req("POST", "/_test/import", doc), 204)
+check("import keeps 422", req("POST", "/releases", {"package": "libz", "version": "7.0.0", "day": 8}, "F2", "K422"), 409, "idempotency_key_reuse")
+
 if RESTART:
     subprocess.run(RESTART, shell=True, check=True)
     for _ in range(100):
@@ -236,6 +252,9 @@ if RESTART:
     if req("GET", "/summary", token="O")[1] != summ:
         FAILS.append("restart differs")
     check("restart keys", req("POST", "/plans", {"day": 7, "slots": 5}, "O", "p7"), 201)
+    check("restart 422 kept", req("POST", "/releases", {"package": "libz", "version": "bad", "day": 8}, "F2", "K422"), 422)
+    check("restart 422 reuse", req("POST", "/releases", {"package": "libz", "version": "7.0.0", "day": 8}, "F2", "K422"), 409, "idempotency_key_reuse")
+    check("restart raw reuse", req("POST", "/releases", {"package": "libz", "version": "7.0.1", "day": 8}, "F2", "KRAW"), 409, "idempotency_key_reuse")
     check("restart stale stored", req("POST", "/releases", {"package": "libz", "version": "1.12.0", "day": 4}, "F2", "st1"), 409, "stale_time")
     check("restart tokens", req("GET", "/deployments/d1", token="T1"), 401)
     check("restart stale", req("POST", "/releases", {"package": "libz", "version": "1.15.0", "day": 7}, "F2", k()), 409, "stale_time")
