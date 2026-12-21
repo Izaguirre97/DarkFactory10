@@ -11,8 +11,8 @@ from core import vtext
 
 DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the plan's own compute
 TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
-HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "6"))      # days added to the scoring window
-MODE = os.environ.get("PLAN_MODE", "smith")                 # smith | gap (experiment)
+HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "0"))      # days added to the scoring window
+MODE = os.environ.get("PLAN_MODE", "avg")                   # smith | gap | avg (experiment)
 
 
 def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
@@ -109,12 +109,14 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
                     a = advs[aid]
                     pre = prefix.get(aid)
                     if pre is None:
-                        pre = prefix[aid] = factors(a, day, 7 + HORIZON_EXTRA)
+                        pre = prefix[aid] = factors(a, day, 8 + HORIZON_EXTRA)
                     total = pre[gap]
                     late_from = e.fix_by - day + 1      # first s with day + s > fix_by
                     if late_from < gap:
                         total += 4 * (total - pre[max(0, late_from)])
                     score += crit * a.severity * total
+            if MODE == "avg":
+                score /= gap
             cands.append((-score, dep.id, pkg, j))
     cands.sort()
     plan = []
