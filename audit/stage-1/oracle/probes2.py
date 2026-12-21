@@ -80,7 +80,7 @@ def after():
     check("restart-key", "a key survives a kill", list(again) == st["plan"], (again, st["plan"]))
     again = post("/releases", "F", {"package": "libc", "version": "1.0.0", "day": 20}, "K409s")
     check("restart-key2", "a release key survives a kill", list(again) == st["r3"], again)
-    expect("restart-stale", "the highest day survives: day 21 is stale", post("/releases", "F", {"package": "libd", "version": "1.0.0", "day": 21}), 409, "stale_time")
+    expect("restart-stale", "the highest day survives: day 21 is stale", post("/releases", "F", {"package": "libd", "version": "1.0.0", "day": 21}, "after-stale"), 409, "stale_time")
 
 
 before() if PHASE == "before" else after()
