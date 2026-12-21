@@ -665,7 +665,8 @@ class TestRepeats(Base):
             results.append(post("/releases", body, FEED, idem=k))
         ts = [threading.Thread(target=same_key) for _ in range(25)]
         [t.start() for t in ts]; [t.join() for t in ts]
-        self.assertEqual({(a.status, a.raw) for a in results}, {(201, results[0].raw)})
+        self.assertEqual({(a.status, json.dumps(a.json, sort_keys=True)) for a in results},
+                         {(201, json.dumps(results[0].json, sort_keys=True))})
         results.clear()
 
         def other_keys():
