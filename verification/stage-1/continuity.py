@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import time
+import urllib.parse
 import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "stage-1", "tests"))
@@ -35,7 +36,11 @@ def send(path, body, token):
 def interrupt():
     if MODE == "kill":
         subprocess.run(["dfserve", "--kill", NAME], check=True, capture_output=True)
-        subprocess.run(["dfserve", "--start", NAME], check=True, capture_output=True)
+        st = subprocess.run(["dfserve", "--start", NAME], check=True, capture_output=True, text=True)
+        for line in st.stdout.splitlines():   # the container may come back on another address
+            if line.startswith("STATUS ok url "):
+                u = urllib.parse.urlsplit(line.split()[3])
+                kit.HOST, kit.PORT = u.hostname, u.port or 80
         kit._local.conn = None
         for _ in range(120):
             try:

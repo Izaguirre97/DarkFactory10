@@ -62,8 +62,7 @@
     "package": "libz",
     "version": "1.0.0",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -75,8 +74,7 @@
     "package": "libz",
     "version": "1.0.1",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -146,8 +144,7 @@
       "version": "1.0.0"
      }
     ]
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "between": [
    {
@@ -178,8 +175,7 @@
       "version": "1.0.0"
      }
     ]
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -258,8 +254,7 @@
     "package": "libz",
     "version": "1.1.0",
     "day": 1
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -271,8 +266,7 @@
     "package": "libz",
     "version": "1.1.0",
     "day": 5
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -351,8 +345,7 @@
     "package": "libz",
     "version": "1.0.0",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -364,8 +357,7 @@
     "package": "libz",
     "version": "1.0.2",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -439,8 +431,7 @@
     "severity": 80,
     "likelihood": 5,
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -460,8 +451,7 @@
     "severity": 80,
     "likelihood": 5,
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -567,8 +557,7 @@
    },
    "body": {
     "day": 1
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -578,8 +567,7 @@
    },
    "body": {
     "day": 1
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -675,8 +663,7 @@
       "version": "1.0.0"
      }
     ]
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -692,8 +679,7 @@
       "version": "1.2.0"
      }
     ]
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -758,8 +744,7 @@
    "body": {
     "day": 1,
     "criticality": 2
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -770,8 +755,7 @@
    "body": {
     "day": 1,
     "criticality": 4
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -837,8 +821,7 @@
     "team_id": "t1",
     "token": "n1",
     "day": 1
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -850,8 +833,7 @@
     "team_id": "t2",
     "token": "n2",
     "day": 1
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -980,8 +962,7 @@
    "body": {
     "day": 1,
     "slots": 3
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -992,8 +973,7 @@
    "body": {
     "day": 2,
     "slots": 3
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -1070,8 +1050,7 @@
    "body": {
     "day": 1,
     "slots": 2
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -1082,8 +1061,7 @@
    "body": {
     "day": 2,
     "slots": 2
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  },
  {
@@ -1149,8 +1127,7 @@
     "team_id": "t1",
     "token": "tok-t2",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   },
   "changed": {
    "method": "POST",
@@ -1162,8 +1139,7 @@
     "team_id": "t1",
     "token": "fresh",
     "day": 0
-   },
-   "unique_header": "Idempotency-Key"
+   }
   }
  }
 ]
