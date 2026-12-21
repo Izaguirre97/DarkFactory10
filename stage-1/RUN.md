@@ -31,5 +31,5 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
   `likelihood`, the x5 from each exposure's fix-by day), ties by deployment_id then package; the
   plan takes min(slots, candidates). Readings: windows kept as given; upgrades in rank order;
   role answer `{"token": {"role", "day"}}`.
-- Experiment switches (not needed to run): `PLAN_MODE` (smith, gap, look), `PLAN_EXTRA`,
+- Experiment switches (not needed to run): `PLAN_MODE` (smith, gap), `PLAN_EXTRA`,
   `PLAN_TAU`, `PLAN_DEADLINE`, `SELFCHECK=1` (summary checked against a full pass).

@@ -13,8 +13,7 @@ DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the pla
 CAP_TARGETS = 64                                            # versions tried per pair
 TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
 HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "6"))      # days added to the scoring window
-MODE = os.environ.get("PLAN_MODE", "smith")                 # smith | gap | look (experiments)
-HORIZON = int(os.environ.get("PLAN_HORIZON", "14"))         # days the lookahead schedules
+MODE = os.environ.get("PLAN_MODE", "smith")                 # smith | gap (experiment)
 
 
 def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
@@ -22,8 +21,6 @@ def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
         return []
     if policy == "baseline":
         return baseline(state, day, slots)
-    if MODE == "look":
-        return lookahead(state, day, slots)
     return default(state, day, slots)
 
 
@@ -195,81 +192,3 @@ def quick_target(state, px, exps, i: int, day: int):
             best = ((w, a), a)
     j = px.oldest_free_after(best[1], i)
     return j, [e for b, e in exps.items() if not px.covered(b, j)]
-
-
-def cost_until(advs, prefix, closed, crit: int, day: int, d: int, length: int) -> float:
-    """Expected weight of `closed` over days day .. day + d - 1."""
-    total = 0.0
-    for e in closed:
-        a = advs[e.adv]
-        pre = prefix.get(e.adv)
-        if pre is None:
-            pre = prefix[e.adv] = factors(a, day, length)
-        t = pre[d]
-        late_from = e.fix_by - day + 1
-        if late_from < d:
-            t += 4 * (t - pre[max(0, late_from)])
-        total += crit * a.severity * t
-    return total
-
-
-def lookahead(state, day: int, slots: int) -> list:  # pylint: disable=too-many-locals,too-many-branches
-    """Rank today's candidates by what waiting would cost, where the wait is the day a greedy
-    schedule of every closable pair (heaviest first, earliest window day with a slot left)
-    over the next HORIZON days would give it if it is not done today."""
-    started = time.perf_counter()
-    advs = state.advisories
-    prefix: dict = {}
-    memo: dict = {}
-    length = HORIZON + 2
-    jobs = []           # (-rate, dep id, pkg, j, closed, today?, windows, crit)
-    for dep in state.deps.values():
-        if not dep.exp:
-            continue
-        today = in_window(dep, day)
-        for pkg, exps in dep.exp_by_pkg.items():
-            px = state.pindex(pkg)
-            i = px.idx[dep.packages[pkg]]
-            mf = px.max_free
-            if not any(mf[a] > i for a in exps):
-                continue
-            if px.newest_safe > i:
-                j, closed = px.newest_safe, list(exps.values())
-            elif today and time.perf_counter() - started < DEADLINE:
-                j, closed = best_target(state, px, exps, i, day, memo)
-            else:
-                j, closed = quick_target(state, px, exps, i, day)
-            rate = cost_until(advs, prefix, closed, dep.crit, day, 1, length)
-            jobs.append((-rate, dep.id, pkg, j, closed, today, dep.windows, dep.crit))
-    jobs.sort(key=lambda r: (r[0], r[1], r[2]))
-    # capacity of the coming days: the slots of the same weekday a week before, else today's
-    cap = [0] * (HORIZON + 1)
-    for t in range(1, HORIZON + 1):
-        prev = state.plans.get(day + t - 7)
-        cap[t] = prev["slots"] if prev is not None else slots
-    when = {}
-    for job in jobs:
-        ws = job[6]
-        got = HORIZON + 1
-        for t in range(1, HORIZON + 1):
-            if cap[t] > 0 and (day + t) % 7 in ws:
-                cap[t] -= 1
-                got = t
-                break
-        if job[5]:
-            when[(job[1], job[2])] = got
-    cands = []
-    plain = False
-    for job in jobs:
-        if not job[5]:
-            continue
-        if not plain and time.perf_counter() - started > DEADLINE:
-            plain = True
-        if plain:
-            score = -job[0]
-        else:
-            score = cost_until(advs, prefix, job[4], job[7], day, when[(job[1], job[2])], length)
-        cands.append((-score, job[1], job[2], job[3]))
-    cands.sort()
-    return [{"deployment_id": did, "package": pkg, "version": vtext(state.pindex(pkg).vers[j])}
-            for _s, did, pkg, j in cands[:slots]]

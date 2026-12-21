@@ -110,6 +110,7 @@ Python 3 standard library only; one process, ThreadingHTTPServer (a thread per c
 - Edge inputs by hand script (scripts/edge.py in the builder seat): versions (leading zero, 10 digits, 1.10.0 vs 1.9.0), ids at 64/65 chars, bool/float as int, unknown fields, both/neither of role/team_id, limit 0/1/500/501, after malformed, key 0/1/200/201 chars, stale day, repeats incl. refusals, restart with kill -9.
 - Limits: dflimit 1 --folder stage-1 under dflock (every bound at once, 50 in flight).
 - World: the supplied simulator world_1 via dfquality --clamp on default and POLICY=baseline; dfcheck isolated.
+edge-restart | python3 /root/df-ops/oficial10/run/product/plan/stage-1-edge.py http://localhost:18102 /root/df-ops/oficial10/run/seats/builder/work/srv3.sh e4 | rc=0
 ## Measure
 <!-- only when the stage has a measure: where the starting behaviour loses value, and the case sizes to measure -->
 The starting policy loses value where (a) it picks the OLDEST closing version, which is often inside another advisory of the same package or soon covered by a new one, so the pair needs a second slot later; (b) it ranks by today's weight only, so a once-a-week deployment loses a week while an every-day deployment takes the slot; (c) it ignores that exploited (x10) and overdue (x5) factors are coming. Measure with dfquality --clamp on quarters across the allowed sizes (small, default 200 deployments/90 days, largest 300/180), default vs POLICY=baseline.
