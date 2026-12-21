@@ -12,8 +12,8 @@ from core import vtext
 DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the plan's own compute
 CAP_TARGETS = 64                                            # versions tried per pair
 TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
-HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "0"))      # days added to the deferral window
-MODE = os.environ.get("PLAN_MODE", "gap")                   # gap | look | smith (experiments)
+HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "6"))      # days added to the scoring window
+MODE = os.environ.get("PLAN_MODE", "smith")                 # smith | gap | look (experiments)
 HORIZON = int(os.environ.get("PLAN_HORIZON", "14"))         # days the lookahead schedules
 
 
