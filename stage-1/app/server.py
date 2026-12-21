@@ -459,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(body, RawJSON):
             data = bytes(body)
         else:
-            data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode()
+            data = b"" if body is None else canon(body).encode()   # sorted keys: a replay after a restart is byte-identical
         self.send_response(status)
         if body is not None:
             self.send_header("Content-Type", "application/json")
