@@ -68,6 +68,7 @@ E = explicit, I = implied, O = open. Readings in force: S-1.40, S-1.44, S-1.57, 
 - E: Idempotency-Key 1..200 chars on the seven POSTs; missing or invalid ⇒ 422.
 - E: keys scoped to the caller (they survive a new token); the same key and body ⇒ the first response (refusals included) and no change; the same key with another body or path ⇒ 409 idempotency_key_reuse; a repeat is recognised before stale_time and after a restart.
 - R S-1.80: "the same body" means the same JSON value.
+- R A1-1 (Lead, STATUS.md 667eb11): a 422 refusal of a known caller with a valid key is stored under that key (same body: the 422 again; another body or path: 409 idempotency_key_reuse). A 401 and a missing or invalid key are never stored. Whether 403 and 404 are stored is open and unchecked.
 - O: the order of a repeated key relative to the body check: §4 puts the body (422) before the repeated key.
 
 ## §13 transfer

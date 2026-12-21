@@ -54,7 +54,7 @@ def before():
     # refusal under a key, then the same key with a valid body
     r1 = post("/releases", "F", {"package": "libc", "version": "bad", "day": 20}, "K422")
     r2 = post("/releases", "F", {"package": "libc", "version": "1.0.0", "day": 20}, "K422")
-    check("key-after-422", "(open reading) same key after a 422 with another body: 409 idempotency_key_reuse", r2[0] == 409, (r1, r2))
+    check("key-after-422", "(reading A1-1) same key after a 422 with another body: 409 idempotency_key_reuse", r2[0] == 409, (r1, r2))
     r3 = post("/releases", "F", {"package": "libc", "version": "1.0.0", "day": 20}, "K409s")
     check("key-201", "release 201", r3[0] == 201, r3)
     # stale refusal stored, then retried
