@@ -352,6 +352,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._pkg_cache: dict = {}             # pkg -> (gen, PkgIndex)
         self._summary = None
         self.n_open = 0
+        self.n_xo = 0
+        self.bucket_w: dict = {}               # fix_by -> sum of crit*sev*(10 if flagged)
+        self.bucket_n: dict = {}               # fix_by -> count of open exposures
 
     # ---- helpers ----
     def bump(self, pkg: str | None = None):
@@ -378,12 +381,25 @@ class State:  # pylint: disable=too-many-instance-attributes
         return w
 
     # ---- exposures ----
+    def _account(self, crit: int, a: Advisory, due: int, sign: int):
+        w = crit * a.severity * (10 if a.exploited is not None else 1)
+        self.bucket_w[due] = self.bucket_w.get(due, 0) + sign * w
+        n = self.bucket_n.get(due, 0) + sign
+        if n:
+            self.bucket_n[due] = n
+        else:
+            del self.bucket_n[due]
+            del self.bucket_w[due]
+        self.n_open += sign
+        if a.exploited is not None:
+            self.n_xo += sign
+
     def _open(self, dep: Deployment, a: Advisory, v: tuple, day: int):
         e = Exposure(dep.id, a.id, a.pkg, v, day, fix_by(day, a.severity))
         dep.exp[a.id] = e
         bisect.insort(dep.exp_ids, a.id)
         dep.exp_by_pkg.setdefault(a.pkg, {})[a.id] = e
-        self.n_open += 1
+        self._account(dep.crit, a, e.fix_by, 1)
 
     def _close(self, dep: Deployment, aid: str):
         e = dep.exp.pop(aid)
@@ -393,7 +409,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         del bp[aid]
         if not bp:
             del dep.exp_by_pkg[e.pkg]
-        self.n_open -= 1
+        self._account(dep.crit, self.advisories[aid], e.fix_by, -1)
 
     def _sync(self, dep: Deployment, pkg: str, day: int):
         v = dep.packages.get(pkg)
@@ -459,7 +475,16 @@ class State:  # pylint: disable=too-many-instance-attributes
         a = self.advisories[ids[0]]
         if a.exploited is not None:
             raise Refusal(409, "already_exploited", "advisory already flagged")
+        held = []
+        for did in self.dep_by_pkg.get(a.pkg, ()):
+            dep = self.deps[did]
+            e = dep.exp.get(a.id)
+            if e is not None:
+                held.append((dep, e))
+                self._account(dep.crit, a, e.fix_by, -1)
         a.exploited = b["day"]
+        for dep, e in held:
+            self._account(dep.crit, a, e.fix_by, 1)
         self.bump()
         return 200, {"advisory": self.adv_record(a)}
 
@@ -490,8 +515,13 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def op_change(self, b, ids):
         dep = self.deps[ids[0]]
-        if "criticality" in b:
+        if "criticality" in b and b["criticality"] != dep.crit:
+            advs = self.advisories
+            for e in dep.exp.values():
+                self._account(dep.crit, advs[e.adv], e.fix_by, -1)
             dep.crit = b["criticality"]
+            for e in dep.exp.values():
+                self._account(dep.crit, advs[e.adv], e.fix_by, 1)
         if "windows" in b:
             dep.windows = list(b["windows"])
         self.bump()
@@ -535,28 +565,32 @@ class State:  # pylint: disable=too-many-instance-attributes
         if self._summary and self._summary[0] == self.version:
             return self._summary[1]
         d = self.day
-        n = overdue = xo = risk = 0
-        advs = self.advisories
-        for dep in self.deps.values():
-            if not dep.exp:
-                continue
-            c = dep.crit
-            for e in dep.exp.values():
-                a = advs[e.adv]
-                n += 1
-                w = c * a.severity
-                if a.exploited is not None:
-                    xo += 1
-                    if a.exploited <= d:
-                        w *= 10
-                if d > e.fix_by:
-                    overdue += 1
-                    w *= 5
+        overdue = risk = 0
+        bn = self.bucket_n
+        for due, w in self.bucket_w.items():
+            if d > due:
+                overdue += bn[due]
+                risk += 5 * w
+            else:
                 risk += w
-        s = {"day": d, "open_exposures": n, "overdue": overdue, "exploited_open": xo,
-             "risk": risk}
+        s = {"day": d, "open_exposures": self.n_open, "overdue": overdue,
+             "exploited_open": self.n_xo, "risk": risk}
         self._summary = (self.version, s)
         return s
+
+    def summary_slow(self) -> dict:
+        """The summary by a full pass (self-check only)."""
+        d = self.day
+        n = overdue = xo = risk = 0
+        for dep in self.deps.values():
+            for e in dep.exp.values():
+                a = self.advisories[e.adv]
+                n += 1
+                xo += a.exploited is not None
+                overdue += d > e.fix_by
+                risk += self.weight(e, d)
+        return {"day": d, "open_exposures": n, "overdue": overdue, "exploited_open": xo,
+                "risk": risk}
 
     def list_exposures(self, dep_ids: list, limit: int, after):
         out = []

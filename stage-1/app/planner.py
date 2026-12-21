@@ -9,10 +9,12 @@ import time
 
 from core import vtext
 
-DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.35"))   # seconds of the plan's own compute
+DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the plan's own compute
 CAP_TARGETS = 64                                            # versions tried per pair
 TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
 HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "0"))      # days added to the deferral window
+MODE = os.environ.get("PLAN_MODE", "gap")                   # gap | look | smith (experiments)
+HORIZON = int(os.environ.get("PLAN_HORIZON", "14"))         # days the lookahead schedules
 
 
 def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
@@ -20,6 +22,8 @@ def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
         return []
     if policy == "baseline":
         return baseline(state, day, slots)
+    if MODE == "look":
+        return lookahead(state, day, slots)
     return default(state, day, slots)
 
 
@@ -68,31 +72,44 @@ def next_gap(windows, day: int) -> int:
 def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-locals,too-many-branches
     started = time.perf_counter()
     advs = state.advisories
-    cands = []          # (score, dep id, pkg, version index)
+    prefix: dict = {}       # advisory id -> prefix sums of its expected factor per day
+    cands = []              # (score, dep id, pkg, version index)
     plain = False
     for dep in state.deps.values():
         if not dep.exp or not in_window(dep, day):
             continue
-        gap = next_gap(dep.windows, day) + HORIZON_EXTRA
+        gap = (1 if MODE == "smith" else next_gap(dep.windows, day)) + HORIZON_EXTRA
         crit = dep.crit
         for pkg, exps in dep.exp_by_pkg.items():
             px = state.pindex(pkg)
             i = px.idx[dep.packages[pkg]]
-            if not any(px.max_free[a] > i for a in exps):
+            mf = px.max_free
+            if not any(mf[a] > i for a in exps):
                 continue
             if not plain and time.perf_counter() - started > DEADLINE:
                 plain = True
             if px.newest_safe > i:
                 j = px.newest_safe
-                closed = list(exps.values())
+                closed = exps.values()
+            elif plain:
+                j, closed = quick_target(state, px, exps, i, day)
             else:
                 j, closed = best_target(state, px, exps, i, day)
+            score = 0.0
             if plain:
-                score = sum(state.weight(e, day) for e in closed)
-            else:
-                score = 0.0
                 for e in closed:
-                    score += deferral(advs[e.adv], crit, e.fix_by, day, gap)
+                    score += state.weight(e, day)
+            else:
+                for e in closed:
+                    a = advs[e.adv]
+                    pre = prefix.get(e.adv)
+                    if pre is None:
+                        pre = prefix[e.adv] = factors(a, day, 7 + HORIZON_EXTRA)
+                    total = pre[gap]
+                    late_from = e.fix_by - day + 1      # first s with day + s > fix_by
+                    if late_from < gap:
+                        total += 4 * (total - pre[max(0, late_from)])
+                    score += crit * a.severity * total
             cands.append((-score, dep.id, pkg, j))
     cands.sort()
     plan = []
@@ -102,24 +119,20 @@ def default(state, day: int, slots: int) -> list:  # pylint: disable=too-many-lo
     return plan
 
 
-def deferral(a, crit: int, due: int, day: int, gap: int) -> float:
-    """Expected weight from `day` over the next `gap` days (what waiting to the next window
-    costs)."""
-    base = crit * a.severity
-    total = 0.0
+def factors(a, day: int, length: int) -> list:
+    """Prefix sums P[s] = sum over t < s of the expected exploit factor on day + t."""
+    out = [0.0]
     if a.exploited is not None and a.exploited <= day:
-        for s in range(gap):
-            total += base * 10 * (5 if day + s > due else 1)
-        return total
+        for _ in range(length):
+            out.append(out[-1] + 10.0)
+        return out
     q = a.likelihood / 1000.0
-    age = max(0, day - a.published)
-    surv = math.exp(-age / TAU)
+    surv = math.exp(-max(0, day - a.published) / TAU)
     denom = 1 - q + q * surv
     qa = (q * surv / denom) if denom > 0 else 0.0
-    for s in range(gap):
-        p = qa * (1 - math.exp(-s / TAU))
-        total += base * (1 + 9 * p) * (5 if day + s > due else 1)
-    return total
+    for t in range(length):
+        out.append(out[-1] + 1 + 9 * qa * (1 - math.exp(-t / TAU)))
+    return out
 
 
 def best_target(state, px, exps, i: int, day: int):
@@ -152,3 +165,91 @@ def best_target(state, px, exps, i: int, day: int):
         if j >= 0:
             return j, [e for b, e in exps.items() if not px.covered(b, j)]
     raise AssertionError("candidate without a closer")
+
+
+def quick_target(state, px, exps, i: int, day: int):
+    """Past the deadline: the oldest closer of the heaviest closable exposure (O(exposures))."""
+    best = None
+    for a, e in exps.items():
+        w = state.weight(e, day)
+        if px.max_free[a] > i and (best is None or (w, a) > best[0]):
+            best = ((w, a), a)
+    j = px.oldest_free_after(best[1], i)
+    return j, [e for b, e in exps.items() if not px.covered(b, j)]
+
+
+def cost_until(advs, prefix, closed, crit: int, day: int, d: int, length: int) -> float:
+    """Expected weight of `closed` over days day .. day + d - 1."""
+    total = 0.0
+    for e in closed:
+        a = advs[e.adv]
+        pre = prefix.get(e.adv)
+        if pre is None:
+            pre = prefix[e.adv] = factors(a, day, length)
+        t = pre[d]
+        late_from = e.fix_by - day + 1
+        if late_from < d:
+            t += 4 * (t - pre[max(0, late_from)])
+        total += crit * a.severity * t
+    return total
+
+
+def lookahead(state, day: int, slots: int) -> list:  # pylint: disable=too-many-locals,too-many-branches
+    """Rank today's candidates by what waiting would cost, where the wait is the day a greedy
+    schedule of every closable pair (heaviest first, earliest window day with a slot left)
+    over the next HORIZON days would give it if it is not done today."""
+    started = time.perf_counter()
+    advs = state.advisories
+    prefix: dict = {}
+    length = HORIZON + 2
+    jobs = []           # (-rate, dep id, pkg, j, closed, today?, windows, crit)
+    for dep in state.deps.values():
+        if not dep.exp:
+            continue
+        today = in_window(dep, day)
+        for pkg, exps in dep.exp_by_pkg.items():
+            px = state.pindex(pkg)
+            i = px.idx[dep.packages[pkg]]
+            mf = px.max_free
+            if not any(mf[a] > i for a in exps):
+                continue
+            if px.newest_safe > i:
+                j, closed = px.newest_safe, list(exps.values())
+            elif today and time.perf_counter() - started < DEADLINE:
+                j, closed = best_target(state, px, exps, i, day)
+            else:
+                j, closed = quick_target(state, px, exps, i, day)
+            rate = cost_until(advs, prefix, closed, dep.crit, day, 1, length)
+            jobs.append((-rate, dep.id, pkg, j, closed, today, dep.windows, dep.crit))
+    jobs.sort(key=lambda r: (r[0], r[1], r[2]))
+    # capacity of the coming days: the slots of the same weekday a week before, else today's
+    cap = [0] * (HORIZON + 1)
+    for t in range(1, HORIZON + 1):
+        prev = state.plans.get(day + t - 7)
+        cap[t] = prev["slots"] if prev is not None else slots
+    when = {}
+    for job in jobs:
+        ws = job[6]
+        got = HORIZON + 1
+        for t in range(1, HORIZON + 1):
+            if cap[t] > 0 and (day + t) % 7 in ws:
+                cap[t] -= 1
+                got = t
+                break
+        if job[5]:
+            when[(job[1], job[2])] = got
+    cands = []
+    plain = False
+    for job in jobs:
+        if not job[5]:
+            continue
+        if not plain and time.perf_counter() - started > DEADLINE:
+            plain = True
+        if plain:
+            score = -job[0]
+        else:
+            score = cost_until(advs, prefix, job[4], job[7], day, when[(job[1], job[2])], length)
+        cands.append((-score, job[1], job[2], job[3]))
+    cands.sort()
+    return [{"deployment_id": did, "package": pkg, "version": vtext(state.pindex(pkg).vers[j])}
+            for _s, did, pkg, j in cands[:slots]]

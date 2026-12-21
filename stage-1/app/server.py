@@ -18,6 +18,7 @@ from core import Invalid, Refusal, State  # noqa: E402  pylint: disable=wrong-im
 
 DATA = os.environ.get("DATA_DIR", "/data")
 POLICY = "baseline" if os.environ.get("POLICY", "").strip().lower() == "baseline" else "default"
+SELFCHECK = os.environ.get("SELFCHECK") == "1"
 EXPORT_FORMAT = "exposure-state-1"
 TAG_KEY = b"exposure-service-export-v1"
 EMPTY_RESET = {"teams": [], "deployments": [], "feed_token": "\0feed", "scanner_token":
@@ -259,7 +260,10 @@ class Service:
 
     def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
         if pattern == "summary":
-            return 200, st.summary()
+            got = st.summary()
+            if SELFCHECK and got != st.summary_slow():
+                raise AssertionError(f"summary drift {got} {st.summary_slow()}")
+            return 200, got
         if pattern == "advisories/*":
             a = st.advisories.get(ids[0])
             if a is None:
