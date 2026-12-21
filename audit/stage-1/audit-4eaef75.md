@@ -14,6 +14,8 @@ Revision: READY 4eaef75 (product stage-1/ at a978c9c), judged on the read-only c
 
 ## Quality (the measure of the evaluation note)
 
+Quick reading of this READY (audit/stage-1/quick.txt, 2 cases), signed: `STATUS ok ACCEPTABLE cases 2 direction min limit 1s`
+
 Full run, the auditor's 8 private acceptance cases (4 of the default size; the largest; the least, 1/1/1/1/1; a low one; a wide one), both modes, `--clamp --limit 1 --base-ref` (auditor reference baseline):
 
 `STATUS ok ACCEPTABLE cases 8 direction min limit 1s`. `SCORE mean 48.7531 of 100 over 7 case(s) with a gap; cases at 0: 0; lowest: a7-low.json`. `BASEREF 8 of 8 case(s) with the product base within 0 of the reference baseline`. `LATENCY max 0.1275 limit 1`.
