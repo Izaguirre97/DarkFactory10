@@ -22,6 +22,12 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
 - Every keyed answer is written to the journal (in the kernel, so a killed process loses
   nothing) before it is sent, then fsync'd by a group commit outside the state lock; a restart
   replays it (plans replay their stored upgrades). The port is bound dual-stack (IPv4 and IPv6). Reset and import replace the base file atomically.
+- Paths are decoded once (`dep%3A001` is `dep:001`); the journal and the stored answers keep
+  the decoded path, so a restart or an import replays it, and a repeat that encodes an id
+  differently is the same request.
+- A keyed request refused with 422 for its body is stored like any first answer (reading A1-1):
+  the same key and body replays it, the same key with another body or path is 409
+  idempotency_key_reuse. Not stored: 401, a missing or invalid key, 403 and 404.
 - `GET /_test/export` returns `{"format", "reset", "entries", "tag"}`; `POST /_test/import` accepts
   only a document with a valid tag that replays cleanly (otherwise 422, nothing changed).
 - Default planner: every closable (deployment, package) pair in its window today is a

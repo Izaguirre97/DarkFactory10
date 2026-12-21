@@ -35,6 +35,20 @@ def tag_of(reset, entries) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def split_path(path: str) -> list:
+    """The decoded segments of a request path (ids may hold ':' sent as %3A)."""
+    return [unquote(s) for s in path.strip("/").split("/")] if path.strip("/") else []
+
+
+def body_canon(raw: bytes) -> str:
+    """What a repeat of a refused body is compared on: its JSON value when it parses, else its
+    text."""
+    try:
+        return canon(loads(raw))
+    except (ValueError, UnicodeDecodeError):
+        return "raw:" + raw.decode("utf-8", "replace")
+
+
 def _no_const(x):
     raise ValueError(f"not JSON: {x}")
 
@@ -205,9 +219,16 @@ class Service:
     def apply_entry(st: State, e):
         caller, key, path, body = e["c"], e["k"], e["p"], e["b"]
         status, answer = e["s"], e["a"]
-        segs = path.strip("/").split("/")
+        segs = split_path(path)
+        path = "/" + "/".join(segs)
         pattern, ids = match(segs)
         _perm, _val, opname = KEYED[("POST", pattern)]
+        if status == 422:
+            if not isinstance(e.get("r"), str):
+                raise ValueError("a stored refusal without its body")
+            cb = body_canon(e["r"].encode())
+            st.keys[(caller, key)] = (path, cb, status, answer)
+            return
         if status in (200, 201):
             op = getattr(st, opname)
             if opname == "op_plan":
@@ -217,11 +238,14 @@ class Service:
             if got[0] != status:
                 raise ValueError("replay diverged")
             st.day = max(st.day, body["day"])
-        st.keys[(caller, key)] = (path, canon(body), status, answer)
+        cbody = ("raw:" + e["r"]) if status == 422 else canon(body)
+        st.keys[(caller, key)] = (path, cbody, status, answer)
 
     # ---- the request ----
     def handle(self, method, path, query, headers, raw):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-arguments,too-many-positional-arguments
-        segs = [unquote(s) for s in path.strip("/").split("/")] if path.strip("/") else []
+        segs = split_path(path)
+        path = "/" + "/".join(segs)      # canonical: decoded ids, so a repeat that encodes an id
+        #                                  differently is the same path, and the journal replays
         if method == "GET" and segs == ["health"]:
             return 200, {"status": "ok"}
         if segs and segs[0] == "_test":
@@ -251,14 +275,32 @@ class Service:
                 return err(404, "not_found", "unknown deployment")
             if pattern.startswith("advisories/") and ids[0] not in st.advisories:
                 return err(404, "not_found", "unknown advisory")
+            key = headers.get("Idempotency-Key")
+            key_ok = key is not None and 1 <= len(key) <= 200
             # body
+            bad = None
             try:
                 body = loads(raw) if raw else None
                 validator(body)
             except (Invalid, ValueError, UnicodeDecodeError) as exc:
-                return err(422, "validation_failed", str(exc)[:200] or "invalid body")
-            key = headers.get("Idempotency-Key")
-            if key is None or not 1 <= len(key) <= 200:
+                bad = str(exc)[:200] or "invalid body"
+            if bad is not None:
+                if not key_ok:
+                    return err(422, "validation_failed", bad)
+                # a keyed refusal of the body is a first response (reading A1-1, §12): stored
+                cbody = body_canon(raw)
+                prior = st.keys.get((caller, key))
+                if prior is not None:
+                    if prior[0] == path and prior[1] == cbody:
+                        return prior[2], prior[3]
+                    return err(422, "validation_failed", bad)   # §4: body before repeated key
+                status, answer = err(422, "validation_failed", bad)
+                entry = {"c": caller, "k": key, "p": path, "b": None, "s": status, "a": answer,
+                         "r": raw.decode("utf-8", "replace")}
+                fh, seq = self.record(st, entry, caller, key, path, cbody)
+                self.journal.sync(fh, seq)      # rare: synced under the lock
+                return status, answer
+            if not key_ok:
                 return err(422, "validation_failed", "Idempotency-Key of 1 to 200 characters")
             # repeated key
             cbody = canon(body)
@@ -280,16 +322,21 @@ class Service:
                 except Refusal as r:
                     status, answer = err(r.status, r.code, r.message)
             entry = {"c": caller, "k": key, "p": path, "b": body, "s": status, "a": answer}
-            line = canon(entry)
-            fh, seq = self.journal.append_line(line)
-            self.add_entry(line)
+            fh, seq = self.record(st, entry, caller, key, path, cbody)
             if status in (200, 201):
                 if body["day"] > st.day:
                     st.day = body["day"]
                     st.bump()
-            st.keys[(caller, key)] = (path, cbody, status, answer)
         self.journal.sync(fh, seq)
         return status, answer
+
+    def record(self, st, entry, caller, key, path, cbody):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        """Journal a keyed answer and keep it for repeats (under the state lock)."""
+        line = canon(entry)
+        fh, seq = self.journal.append_line(line)
+        self.add_entry(line)
+        st.keys[(caller, key)] = (path, cbody, entry["s"], entry["a"])
+        return fh, seq
 
     def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
         if pattern == "summary":
