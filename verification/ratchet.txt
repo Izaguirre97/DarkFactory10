@@ -1,4 +1,4 @@
 # Ratchet inputs of the verifier (dfratchet). Tests read DF_URL / BASE_URL.
-run: DF_URL={url} BASE_URL={url} python3 -m unittest discover -v
+run: DF_URL={url} BASE_URL={url} python3 -W ignore::ResourceWarning -m unittest discover -v
 transfer: GET /_test/export POST /_test/import
 precedence: on | "A request is checked in this order, and the first failure is the response: the token, what the caller may do, the ids in the path, the body"
