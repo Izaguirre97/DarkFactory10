@@ -1,0 +1,55 @@
+# Battery of stage 1: one line per test, test: ID | category: CAT (| k: K for no-fix-beside-fix).
+# Categories: hard-search, no-fix-beside-fix, bounds, conformity; no-fix-beside-fix needs k: 1, k: 10 and k: 100.
+# Replace each ? with the category of that test (a line with ? is not valid).
+test: test_401 | category: conformity
+test: test_403_per_caller | category: conformity
+test: test_advisory | category: conformity
+test: test_body_before_key_reuse_and_stale | category: conformity
+test: test_bounds_all_at_once | category: bounds | limits: all
+test: test_changed_windows_used_by_plan | category: conformity
+test: test_changes | category: conformity
+test: test_concurrent_repeats_and_races | category: conformity
+test: test_day_validation | category: conformity
+test: test_error_shape | category: conformity
+test: test_exploited | category: conformity
+test: test_export_import_roundtrip | category: conformity
+test: test_fix_by_bands | category: conformity
+test: test_hard_search_full_volume | category: hard-search | limits: all
+test: test_health_200 | category: conformity
+test: test_import_foreign_document | category: conformity
+test: test_key_header | category: conformity
+test: test_key_reuse | category: conformity
+test: test_list_refusals | category: conformity
+test: test_no_closing_version_is_not_needed | category: conformity
+test: test_no_fix_beside_fix_k1 | category: no-fix-beside-fix | k: 1
+test: test_no_fix_beside_fix_k10 | category: no-fix-beside-fix | k: 10
+test: test_no_fix_beside_fix_k100 | category: no-fix-beside-fix | k: 100
+test: test_numeric_compare | category: conformity
+test: test_open_by_scan_and_publication | category: conformity
+test: test_order_and_pages | category: conformity
+test: test_overdue_and_summary | category: conformity
+test: test_package_and_id_syntax | category: conformity
+test: test_plan_answer_one_per_day | category: conformity
+test: test_range_bounds | category: conformity
+test: test_range_validation | category: conformity
+test: test_record_and_scan_replace | category: conformity
+test: test_release | category: conformity
+test: test_reopen_is_new | category: conformity
+test: test_repeat_refusal_is_kept | category: conformity
+test: test_repeat_success_changes_nothing | category: conformity
+test: test_reset_clears_state | category: conformity
+test: test_reset_invalid_changes_nothing | category: conformity
+test: test_role_token | category: conformity
+test: test_scan_refusals | category: conformity
+test: test_slots_bound_and_one_per_package | category: conformity
+test: test_stale_time_and_rise | category: conformity
+test: test_team_reads_own_only | category: conformity
+test: test_team_token | category: conformity
+test: test_token_before_body_and_path | category: conformity
+test: test_token_refusals | category: conformity
+test: test_token_unknown_team_after_stale | category: conformity
+test: test_two_packages_one_deployment | category: conformity
+test: test_unknown_path_ids | category: conformity
+test: test_version_move_inside_keeps_exposure | category: conformity
+test: test_version_syntax | category: conformity
+test: test_windows_packages_newer | category: conformity
