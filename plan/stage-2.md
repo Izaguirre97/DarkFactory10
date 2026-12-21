@@ -74,3 +74,4 @@ Same architecture as stage 1 (Python stdlib, ThreadingHTTPServer, one state lock
 Same loss as stage 1. The starting policy loses where it moves to the oldest closing version (often inside another range of the package), ranks by today's weight only, and ignores coming exploit/overdue factors; stage 2 adds shared slots: a version that several deployments of one wren/heron/crane package can share closes many exposures for one slot, so the default groups candidates by target version and scores a group by the sum of its members. Measure on the tuning cases t1-t4 (default, largest, small), default vs POLICY=baseline.
 ## Gates
 <!-- written by the gate tool; do not edit -->
+Defined: stage 2 at 2026-12-21T23:58:55Z ok statements 3234b1c850961603d83b64246383f27c5606295f evaluation a68e0e2e85fd973e313c0fd8fc6f147d8c689baa
