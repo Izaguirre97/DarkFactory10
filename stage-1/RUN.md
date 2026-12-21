@@ -24,12 +24,15 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
 - `GET /_test/export` returns `{"format", "reset", "entries", "tag"}`; `POST /_test/import` accepts
   only a document with a valid tag that replays cleanly (otherwise 422, nothing changed).
 - Default planner: every closable (deployment, package) pair in its window today is a
-  candidate; the target is the newest released version outside every known range of the package
-  (else, among the 64 newest, the version closing the most weight; past the plan's own time
-  guard, the oldest closer of the heaviest exposure); candidates are ranked by the expected
-  weight of everything the upgrade closes over the next 7 days (exploitation expected from
-  `likelihood`, the x5 from each exposure's fix-by day), ties by deployment_id then package; the
-  plan takes min(slots, candidates). Readings: windows kept as given; upgrades in rank order;
-  role answer `{"token": {"role", "day"}}`.
+  candidate; its target is the newer released version that leaves the least advisory weight
+  (severity x exploit factor) covering it, then the fewest advisories, then the newest (a
+  version outside every range when one exists); when that closes nothing, the oldest version
+  closing the heaviest closable exposure. Targets come from a per-package index rebuilt only when
+  the package's releases, advisories or flags change. Candidates are ranked by the expected weight
+  of what the upgrade closes over the next 7 days (exploitation expected from `likelihood`, the
+  x5 from each exposure's fix-by day), ties by deployment_id then package; past the plan's own
+  time guard (0.25 s of compute) the rest are ranked by today's weight. The plan takes
+  min(slots, candidates). Readings: windows kept as given; upgrades in rank order; role answer
+  `{"token": {"role", "day"}}`.
 - Experiment switches (not needed to run): `PLAN_MODE` (smith, gap), `PLAN_EXTRA`,
   `PLAN_TAU`, `PLAN_DEADLINE`, `SELFCHECK=1` (summary checked against a full pass).

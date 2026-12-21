@@ -252,15 +252,18 @@ class Advisory:
 
 
 class PkgIndex:
-    """Release order of one package and the known advisories' coverage in index space."""
+    """Release order of one package and the known advisories' coverage in index space.
+    Rebuilt only when the package's releases, advisories or exploit flags change."""
 
-    def __init__(self, state: "State", pkg: str):
+    def __init__(self, state: "State", pkg: str):  # pylint: disable=too-many-locals
         vers = sorted(state.releases.get(pkg, ()))
         self.vers = vers
         self.idx = {v: i for i, v in enumerate(vers)}
         n = len(vers)
         self.cov: dict = {}           # adv -> merged [(lo, hi)] covered index intervals
         self.max_free: dict = {}      # adv -> newest index not covered, or -1
+        diff_w = [0] * (n + 1)        # weight (severity x exploit factor) covering each index
+        diff_n = [0] * (n + 1)        # advisories covering each index
         allint = []
         for aid in state.adv_by_pkg.get(pkg, ()):
             a = state.advisories[aid]
@@ -274,8 +277,66 @@ class PkgIndex:
             self.cov[aid] = ints
             self.max_free[aid] = newest_free(ints, n)
             allint.extend(ints)
+            w = a.severity * (10 if a.exploited is not None else 1)
+            for lo, hi in ints:
+                diff_w[lo] += w
+                diff_w[hi] -= w
+                diff_n[lo] += 1
+                diff_n[hi] -= 1
         self.union = merge(allint)
         self.newest_safe = newest_free(self.union, n)
+        # best_after[i]: the index j > i with the least weight still covering it, then the
+        # fewest advisories, then the newest; -1 for the newest index
+        best_after = [-1] * n
+        run_w = run_n = 0
+        rank = []
+        for k in range(n):
+            run_w += diff_w[k]
+            run_n += diff_n[k]
+            rank.append((run_w, run_n, -k))
+        best = None
+        for k in range(n - 1, -1, -1):
+            best_after[k] = -best[2] if best is not None else -1
+            if best is None or rank[k] < best:
+                best = rank[k]
+        self.best_after = best_after
+        self._covering: dict = {}     # index -> set of advisories covering it
+        self._targets: dict = {}      # running index -> (target index, closed advisory ids)
+
+    def covering(self, j: int) -> set:
+        got = self._covering.get(j)
+        if got is None:
+            got = {a for a, ints in self.cov.items()
+                   if any(lo <= j < hi for lo, hi in ints)}
+            self._covering[j] = got
+        return got
+
+    def target(self, i: int, exps: dict, state: "State"):
+        """(target index, closed advisory ids) for a deployment at index i whose open exposures
+        on this package are `exps` (the advisories covering i), or None when nothing newer
+        closes any of them. The target leaves the least weight covering it; when that closes
+        none of them, the oldest version that closes the heaviest closable one."""
+        hit = self._targets.get(i)
+        if hit is not None:
+            return hit if hit[0] >= 0 else None
+        closable = [a for a in exps if self.max_free[a] > i]
+        if not closable:
+            self._targets[i] = (-1, ())
+            return None
+        j = self.best_after[i]
+        cov = self.covering(j)
+        closed = [a for a in exps if a not in cov]
+        if not closed:
+            advs = state.advisories
+            heavy = max(closable, key=lambda a: (advs[a].severity *
+                                                 (10 if advs[a].exploited is not None else 1),
+                                                 [-ord(ch) for ch in a]))
+            j = self.oldest_free_after(heavy, i)
+            cov = self.covering(j)
+            closed = [a for a in exps if a not in cov]
+        hit = (j, tuple(closed))
+        self._targets[i] = hit
+        return hit
 
     def covered(self, aid: str, j: int) -> bool:
         for lo, hi in self.cov[aid]:
@@ -485,7 +546,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         a.exploited = b["day"]
         for dep, e in held:
             self._account(dep.crit, a, e.fix_by, 1)
-        self.bump()
+        self.bump(a.pkg)
         return 200, {"advisory": self.adv_record(a)}
 
     def op_scan(self, b, ids):
