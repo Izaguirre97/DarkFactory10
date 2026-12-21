@@ -1,3 +1,5 @@
 # STATUS
 
+Run ends: 2026-12-22T14:51:00Z
+
 ## Readings
