@@ -39,6 +39,19 @@ Lessons: stage 2
 - open risks: none
 Closed: stage 2 at rev 03c738fbb936dae329f8fceb36976c06cb638b45
 
+## Stage 3
+Start: 2026-12-22T02:15Z
+Define box: stage 3, 10 min
+First READY target: stage 3, 45 min
+Stage ends: stage 3 at 2026-12-22T09:51:00Z
+PLAN stage 3: 329 of the 755 min left planned, its lane cut at its PASS by 3:4; the stage may run to its PASS until Stage ends, 300 min before the run ends (floor of stage 4) (A13)
+Close: -
+Closing revision: -
+BLOCKs: 0
+Quality vs baseline: -
+Interface score: n/a
+Open risks: -
+
 ## Readings
 - Reading S-1.40 (stage 1): the POST /tokens body is `token`, `day`, and exactly one of `role` (value "feed" or "scanner") or `team_id`; both, neither, another role value or another field is 422 validation_failed. The 200 answer for a team is {"token": {"team_id", "day"}}; for a role it is {"token": {"role", "day"}}; checks require only the status and that the token is not repeated for a role answer (its exact shape stays open and unchecked).
 - Reading S-1.44 (stage 1): an unknown team_id in the POST /tokens body is the state the request needs: checked after stale_time (a stale day with an unknown team is 409 stale_time).
