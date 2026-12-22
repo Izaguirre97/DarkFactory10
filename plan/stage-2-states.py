@@ -170,6 +170,15 @@ LOOK = [{"round": "L1-85e6", "answers": [
     {"q": "extremes", "at": "longest@375", "see": "64-character ids, package and version wrap inside their own cells; nothing runs into the next part", "do": "keep", "why": "same layout, only fuller; the values cannot be shortened"},
     {"q": "kit", "at": "refresh-failed@768", "see": "the note, the error and the panels used literal spaces of their own", "do": "fix"},
     {"q": "source", "at": "app/dashboard.html:1", "see": "one file; styles by class and data-testid, no inline styles, no copied blocks", "do": "keep", "why": "spacing and radius now come from named variables"},
+]}, {"round": "L2-98b7", "answers": [
+    {"q": "first", "at": "opened-many@375", "see": "the header is one line and the five figures sit two by two with risk across the width; all five fit the first screen under the toolbar", "do": "keep", "why": "the fix left no hole and no second copy"},
+    {"q": "figures", "at": "largest@375", "see": "180 000 and 4 500 000 000 grouped by spacing, each once, the text still the plain integer", "do": "keep", "why": "grouping is styling only, as the contract asks"},
+    {"q": "edges", "at": "opened-many@768", "see": "five summary cards on one row sharing the toolbar's and the list's edges; no hole", "do": "keep", "why": "the middle width uses its room"},
+    {"q": "states", "at": "refresh-failed@768", "see": "the dashed slate note says the service could not be reached and the time and day of the figures kept below, with Try again; waiting shows only 'Reading the fleet' with the controls disabled", "do": "keep", "why": "each state differs in more than words and offers its next action"},
+    {"q": "meaning", "at": "error-team-token@375", "see": "the refusal is a violet box with a heavy left bar, no longer the exploited red; pills keep red exploited, amber overdue, green open on every row", "do": "keep", "why": "data colours are not reused for messages"},
+    {"q": "extremes", "at": "longest@768", "see": "64-character ids, name and version wrap inside their cells; links stay 44 px tall and in line", "do": "keep", "why": "the layout stays the same with the longest values, only fuller, and the values themselves cannot be shortened"},
+    {"q": "kit", "at": "refresh-failed@375", "see": "note, error, panels and cards share the named spaces and radius; disabled controls dim the same way", "do": "keep", "why": "every control and panel already takes its size and space from the one named scale"},
+    {"q": "source", "at": "app/dashboard.html:12", "see": "colours, spaces and radius are named once in :root and used by class; no style tied to an id", "do": "keep", "why": "another developer changes each colour or space in one place and every use follows"},
 ]}]
 for x in states + brief["jobs"]:
     x["path"] = "/dashboard"
