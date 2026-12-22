@@ -49,7 +49,6 @@ S-3.46 | where: server.py import: floor = the highest accepted day of the replay
 S-3.47 | where: planner.py baseline(): pass order per the Lead's reading (default: finish the pass, then from the top)
 ## Assumptions
 <!-- Assumption: S-N.k | the default reading applied to an open id that has no reading -->
-Assumption: S-3.41 | "requires": null is 422 validation_failed: requires is "a list of up to 10 requirements" and null is not a list (nearest explicit statement; absent means none).
 (open ids S-3.8, S-3.28, S-3.29, S-3.34 and S-3.38 have the Lead's readings in STATUS.md)
 ## Design
 <!-- the design against the stated limits: the guard of each element and its own caps, independent of the load; no budget or cap shared by every element (the sealed battery tries an element with no fix next to K = 1, 10 and 100 with one) -->
