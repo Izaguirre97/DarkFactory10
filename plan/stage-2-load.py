@@ -172,7 +172,7 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
 
     def background(cc, w):
         # bursts: once a day the 49 workers and the day's plan are sent together (50 in flight),
-        # each worker then sends three more; the run stays far below the measuring proxy's
+        # one request each; the run stays far below the measuring proxy's
         # connection churn (a new connection per request)
         i = w
         while not stop.is_set():
@@ -181,9 +181,8 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
             except threading.BrokenBarrierError:
                 return
             time.sleep(0.12)
-            for _ in range(4):
-                one(cc, i)
-                i += 7
+            one(cc, i)
+            i += 7
 
     def one(cc, i):
         d = day[0]
