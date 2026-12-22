@@ -47,7 +47,7 @@ Stage ends: stage 3 at 2026-12-22T09:51:00Z
 PLAN stage 3: 329 of the 755 min left planned, its lane cut at its PASS by 3:4; the stage may run to its PASS until Stage ends, 300 min before the run ends (floor of stage 4) (A13)
 Close: -
 Closing revision: -
-BLOCKs: 0
+BLOCKs: 1 (8009a0a: F1-F3, see verification/verdict-3-8009a0a.md)
 Quality vs baseline: -
 Interface score: n/a
 Open risks: builder seat permission refusal of timed runs (~02:45Z) cleared by ~03:50Z (dflimit 3 passes); flaky stage-2 test_dashboard_shows_the_fleet (2 of 3 fails on 37ebe89)
