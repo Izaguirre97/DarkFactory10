@@ -40,6 +40,13 @@ S-3.37 | where: planner.py baseline(): passes with dirty-entry heaps (exactly a 
 S-3.38 | where: planner.py search_sets: among the fewest-upgrade sets the oldest versions package by package in package order (reading S-3.38)
 S-3.39 | where: Design: cached reqs per release, reverse requirement index per deployment, BFS capped per element, plan deadline, as_of summary cache
 S-3.40 | where: core.py snapshots rebuilt by journal replay (restart, import); floor in base.json and the export
+S-3.41 | where: core.py v_requires: requires null treated by the Lead's reading (default: 422, not a list)
+S-3.42 | where: core.py v_requires: exact_keys on entry {package, range} and range {introduced, fixed}; answer keeps order and bounds as written
+S-3.43 | where: core.py op_scan/_sync: via recomputed per scan, exposure keeps opened_day and fix_by while open
+S-3.44 | where: planner.py search_sets/complete: sets on top of the plan (one per deployment and package, slots added, windows, freezes, yanks); sets may move packages that close nothing
+S-3.45 | where: server.py import of stage-2 journal: stored answers as bytes; releases require nothing so via = [package]
+S-3.46 | where: server.py import: floor = the highest accepted day of the replayed document (State.day)
+S-3.47 | where: planner.py baseline(): pass order per the Lead's reading (default: finish the pass, then from the top)
 ## Assumptions
 <!-- Assumption: S-N.k | the default reading applied to an open id that has no reading -->
 (none: open ids S-3.8, S-3.28, S-3.29, S-3.34 and S-3.38 have the Lead's readings in STATUS.md)
