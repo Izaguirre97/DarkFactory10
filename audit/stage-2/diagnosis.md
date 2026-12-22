@@ -16,11 +16,14 @@ The measure is the quarter's loss (§11), lower is better. The cases come from w
 
 | case | base | group | group vs base |
 |---|---|---|---|
+| tuning/t1-default | 47,114,713 | 17,282,053 | −63.3% |
 | tuning/t2-default | 54,867,905 | 26,855,431 | −51.1% |
+| tuning/t3-largest | 273,916,514 | 80,407,334 | −70.6% |
 | tuning/t4-small | 188,149 | 169,328 | −10.0% |
+| quick/q1-small | 1,084,538 | 811,672 | −25.2% |
 | quick/q2-small | 883,195 | 667,778 | −24.4% |
 
-Two acceptance cases of the default size give −59.7% and −64.0%. The other cases are running and will follow in the next version.
+On the 8 acceptance cases (figures stay with the auditor until an AUDIT), group is −51% to −64% at the default size, −58% at the largest, −60% on the wide case and −8% on the low case. The one-deployment case has no loss in either.
 
 ## Shortfalls of structure, ranked by cost
 
