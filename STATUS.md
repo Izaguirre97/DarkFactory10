@@ -72,3 +72,4 @@ Open risks: -
 - Reading S-3.38 (stage 3): in the starting policy, among the sets with the fewest upgrades, take the one whose versions are oldest, compared package by package in package order; each upgrade names the release as released. Only the base mode follows this; the default planner is free.
 - Reading S-3.46 (stage 3): "the highest day the document records" is the highest accepted day of the exporting service.
 - Reading S-3.47 (stage 3): in the starting policy a walk goes on to the end of the list (stage 2); once a walk that added an upgrade ends, the next walk starts from the top. Only the base mode follows this.
+- Reading S-3.41 (stage 3): `"requires": null` on a release stays open and unchecked (as S-2.45): 201 with `requires: []` and 422 are both allowed; no check sends null.
