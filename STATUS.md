@@ -28,12 +28,16 @@ First READY target: stage 2, 45 min
 Stage ends: stage 2 at 2026-12-22T02:35:41Z
 Interface lane: stage 2 ends at most 60 min after its first PASS (dfspec 2 --lane gives the time)
 PLAN stage 2: 360 of the 895 min left; held for stages 3..4: 535 min (A13)
-Close: -
-Closing revision: -
+Close: 2026-12-22T01:39Z (PASS 03c738f by verifier, gate 3 ok; first PASS, 0 BLOCK rounds)
+Closing revision: 03c738fbb936dae329f8fceb36976c06cb638b45
 BLOCKs: 0
-Quality vs baseline: -
-Interface score: -
-Open risks: -
+Quality vs baseline: auditor 8 acceptance cases ACCEPTABLE, SCORE mean 51.59, none at 0; builder t1 47.1M->17.1M, t2 54.9M->27.2M, t3 273.9M->80.0M, t4 188149->169903
+Interface score: rubric first look 4, readable values 6, identity 4, states 7, craft 6 (27/50); walk 0 adopt 3/10; judge note 2/10; dfui RESULT pass
+Open risks: interface lane cut at the close (anchor rule R-14: no full measure, close at the first PASS); auditor's I-1..I-4 and the T6 Teams view not in the closed product
+Lessons: stage 2
+- findings: none
+- open risks: none
+Closed: stage 2 at rev 03c738fbb936dae329f8fceb36976c06cb638b45
 
 ## Readings
 - Reading S-1.40 (stage 1): the POST /tokens body is `token`, `day`, and exactly one of `role` (value "feed" or "scanner") or `team_id`; both, neither, another role value or another field is 422 validation_failed. The 200 answer for a team is {"token": {"team_id", "day"}}; for a role it is {"token": {"role", "day"}}; checks require only the status and that the token is not repeated for a role answer (its exact shape stays open and unchecked).
