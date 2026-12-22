@@ -28,6 +28,7 @@ QUICK = len(sys.argv) > 2
 INFLIGHT = 50
 TEAMS, DEPS, PKGS, RELS_PER, ADVS, PER_DEP, DAYS = 20, 300, 100, 30, 600, 30, 180
 DAYS_RUN = 20 if QUICK else DAYS
+BURST_EVERY = 3
 KEYN = [0]
 LOCK = threading.Lock()
 FAILS = []
@@ -273,6 +274,12 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
             if flagged < ADVS:
                 expect(c.call("POST", f"/advisories/ADV-{flagged:04}/exploited", {"day": d}, "tok-feed"), 200)
                 flagged += 1
+        # every day changes the state (history for the past reads); the 50-in-flight burst with the day's
+        # plan runs every BURST_EVERY days and on the last day, on the fullest state (the limit job's take is capped)
+        if d % BURST_EVERY and d != DAYS_RUN - 1:
+            expect(c.call("POST", f"/deployments/dep-{d % DEPS:03}/changes",
+                          {"day": d, "criticality": 1 + d % 5}, "tok-ops"), 200, 409)
+            continue
         gate.wait(timeout=30)
         t0 = time.monotonic()
         expect(c.call("POST", "/plans", {"day": d, "slots": 1000}, "tok-ops"), 201)
