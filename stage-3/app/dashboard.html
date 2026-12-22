@@ -46,6 +46,7 @@ a.l{display:inline-flex;align-items:center;min-height:44px;min-width:44px;color:
 [data-testid=exposures]:empty{padding:10px 0;border-top:1px solid var(--line)}
 [data-testid=exposures]:empty::before{content:"Open the fleet to list its exposures.";color:var(--muted)}
 [data-testid=exposures].none:empty::before{content:"No open exposures in this ecosystem."}
+[data-testid=exposures].none.all:empty::before{content:"No open exposures in the fleet."}
 .panel:has([data-testid=exposures]:empty) .row.head{display:none}
 .row.head{border-top:0;font-size:.85rem;color:var(--muted);font-weight:600}
 .row>span{min-width:0;overflow-wrap:break-word}
@@ -103,8 +104,8 @@ ul.pk{margin:0;padding-left:1.1rem}
   <div class="cards">
    <div class="card"><div class="k">Day</div><div class="v" data-testid="summary-day" id="s-day"></div></div>
    <div class="card"><div class="k">Open exposures</div><div class="v" data-testid="summary-open-exposures" id="s-open"></div></div>
-   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div><a class="l more" href="#/overdue">Which ones</a></div>
-   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div><a class="l more" href="#/exploited">Which ones</a></div>
+   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div><a class="l more" id="m-overdue" href="#/overdue">Which ones</a></div>
+   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div><a class="l more" id="m-xo" href="#/exploited">Which ones</a></div>
    <div class="card"><div class="k">Risk (weight today)</div><div class="v" data-testid="summary-risk" id="s-risk"></div></div>
   </div>
   <p class="cmp" id="compare" data-job="compare"></p>
@@ -182,7 +183,7 @@ function read(filter){
     render(s.body,x.body.exposures,eco,prev);
     opened=true;$("fleet").hidden=false;$("views").hidden=false;
     route();
-    if(filter!==true||!all){var d=++dseq;setTimeout(function(){deep(token,d);},400);} // a filter keeps the records already read
+    if(filter!==true||!all)deep(token,++dseq); // a filter keeps the records already read
   },function(){
     if(my!==seq)return;
     setBusy(false);
@@ -202,7 +203,10 @@ function render(s,rows,eco,prev){
     c.appendChild(document.createTextNode(", open exposures "+(o>0?"up by ":(o<0?"down by ":"unchanged"))));
     if(o)c.appendChild(num(Math.abs(o)));c.appendChild(document.createTextNode("."));
   }else{c.textContent="First reading of this visit: press Refresh later to see how risk changed.";}
-  $("exptitle").textContent="First "+Math.min(50,rows.length)+" exposures, "+(eco||"every ecosystem")+" (as the service lists them)";
+  $("m-overdue").hidden=!s.overdue;$("m-xo").hidden=!s.exploited_open;   // nothing to list behind a zero
+  $("sumtitle").textContent=eco?"Fleet today, every ecosystem (the list below shows "+eco+" only)":"Fleet today";
+  $("exptitle").textContent=rows.length?"First "+Math.min(50,rows.length)+" exposures, "+(eco||"every ecosystem")+" (as the service lists them)"
+    :"Exposures, "+(eco||"every ecosystem")+": none open";
   var box=$("rows");box.textContent="";
   rows.forEach(function(x){
     var id="exposure-"+x.deployment_id+"/"+x.advisory_id;
@@ -217,7 +221,7 @@ function render(s,rows,eco,prev){
     var b=txt("span","st st-"+st,st);b.setAttribute("data-testid",id+"-state");w.appendChild(b);row.appendChild(w);
     box.appendChild(row);
   });
-  box.className=rows.length?"":"none";
+  box.className=rows.length?"":(eco?"none":"none all");
 }
 // ---- every record, read after the required part, a few requests at a time ----
 var PAGE_CAP=40; // pages of 500: what the views rank is drawn from at most 20000 exposures

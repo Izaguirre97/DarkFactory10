@@ -19721,6 +19721,64 @@
      "why": "another developer changes each colour or space in one place and every use follows"
     }
    ]
+  },
+  {
+   "round": "L1-3ce0",
+   "answers": [
+    {
+     "q": "first",
+     "at": "opened-many@375",
+     "see": "the five figures sit two by two with risk across the width under a one-line header; all fit the first screen",
+     "do": "keep",
+     "why": "The stage-2 fix holds with the Teams view added below the list."
+    },
+    {
+     "q": "figures",
+     "at": "empty-fleet@375",
+     "see": "overdue 0 and exploited 0 still carry a 'Which ones' link that leads to an empty list",
+     "do": "fix"
+    },
+    {
+     "q": "edges",
+     "at": "opened-many@768",
+     "see": "cards, toolbar and list share the same edges; no card is left alone on a row",
+     "do": "keep",
+     "why": "Every part lines up on the same left and right edges, so no hole opens at any width."
+    },
+    {
+     "q": "states",
+     "at": "empty-fleet@1280",
+     "see": "with no filter, the empty list says 'First 0 exposures' and 'No open exposures in this ecosystem', though the whole fleet was read",
+     "do": "fix"
+    },
+    {
+     "q": "meaning",
+     "at": "filter-heron@375",
+     "see": "the figures are the whole fleet's while the list is heron only, and nothing says so",
+     "do": "fix"
+    },
+    {
+     "q": "extremes",
+     "at": "longest@375",
+     "see": "64-character ids, package and version wrap inside their own cells",
+     "do": "keep",
+     "why": "The values cannot be shortened, and nothing runs into the next part."
+    },
+    {
+     "q": "kit",
+     "at": "refresh-failed@768",
+     "see": "note, error and panels use the named spacing and radius",
+     "do": "keep",
+     "why": "The page uses one spacing and radius scale for every panel."
+    },
+    {
+     "q": "source",
+     "at": "app/dashboard.html:1",
+     "see": "one file, styles by class and data-testid, no inline styles",
+     "do": "keep",
+     "why": "The fixes are text and a hidden attribute, with no copied blocks."
+    }
+   ]
   }
  ],
  "review": [],
