@@ -1,7 +1,7 @@
 VERDICT stage 3 rev 52d02087101b13bf68235621df1a435fe78da480 BLOCK
 
 claimed stage: 3
-audit: none
+audit: 008afa9
 counts: no
 readings: S-3.8, S-3.28, S-3.29, S-3.34, S-3.38, S-3.41, S-3.46, S-3.47 (STATUS.md); stage-1 and stage-2 readings carried
 
@@ -45,6 +45,12 @@ finding: F4 | S-3.15 | conformity | rule 4's set search stops after 4,000 tried 
 - carried from the verdict on 8009a0a (the change touches only planner.py and RUN.md): continuity (kill, transfer,
   upgrade from stage 2), dfencode, dfmutate.
 - not run in this fast tier: dflimit 3 with verification/limits-3.txt; it runs in the fix round.
+
+## AUDIT 008afa9, taken in
+- no finding against a statement: nothing to accept or reject. It reruns F1-F3 (3 of 3 in both modes) as I do; its
+  probes (61 of 61 in both modes, 72 of 72), in-place starts, stage-2 import 22 of 22 and past reads agree with mine.
+  Its brute-force rule-4 check runs on the specification's example, not on sets with choices, so it does not meet F4.
+- quality ACCEPTABLE (mean 64.83 over 7 cases with a gap; base equal to its baseline on 8 of 8; latency max 0.37 s).
 
 ## Open risks (no failing case; not part of this BLOCK)
 - open: rule 4's completion still ends at PLAN_STOP (0.7 s from the request's arrival).
