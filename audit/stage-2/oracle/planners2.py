@@ -62,8 +62,8 @@ def group(s, day, slots):
                     if (d, key) in done:
                         continue
                     o, (t, gn, _) = max(gains.items(), key=lambda kv: (kv[1][1], kv[0]))
-                    if gn > 0 and (best is None or gn > best[0]):
-                        best = (gn, key, o, t, [d])
+                    if gn > 0 and (best is None or (gn, key) > best[0]):
+                        best = ((gn, key), key, o, t, [d])
             else:
                 tally = {}
                 for d, gains in per.items():
@@ -75,8 +75,8 @@ def group(s, day, slots):
                             x[0] += gn
                             x[2].append(d)
                 for o, (gn, t, ds) in tally.items():
-                    if best is None or gn > best[0] or (gn == best[0] and o > best[2]):
-                        best = (gn, key, o, t, ds)
+                    if best is None or (gn, key) > best[0] or ((gn, key) == best[0] and o > best[2]):
+                        best = ((gn, key), key, o, t, ds)
         if best is None:
             break
         _, key, o, t, ds = best
