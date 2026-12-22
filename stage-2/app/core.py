@@ -4,9 +4,11 @@ from __future__ import annotations
 import bisect
 import re
 
+import versions as V
+from versions import ECOSYSTEMS
+
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
 
@@ -68,17 +70,21 @@ def ok_id(x) -> bool:
     return isinstance(x, str) and ID_RE.fullmatch(x) is not None
 
 
-def parse_version(x) -> tuple:
+def v_eco(b) -> str:
+    """The ecosystem a body names, plain when it names none."""
+    eco = b.get("ecosystem", "plain")
+    if not isinstance(eco, str) or eco not in ECOSYSTEMS:
+        raise Invalid("ecosystem must be plain, wren, heron or crane")
+    return eco
+
+
+def parse_version(eco: str, x) -> tuple:
     if not isinstance(x, str):
         raise Invalid("version must be a string")
-    m = VERSION_RE.fullmatch(x)
-    if not m:
-        raise Invalid(f"invalid version {x!r}")
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-
-
-def vtext(v: tuple) -> str:
-    return f"{v[0]}.{v[1]}.{v[2]}"
+    k = V.parse(eco, x)
+    if k is None:
+        raise Invalid(f"not a {eco} version (or longer than 64 characters): {x[:80]!r}")
+    return k
 
 
 def v_windows(x) -> list:
@@ -91,15 +97,15 @@ def v_windows(x) -> list:
     return list(x)
 
 
-def v_ranges(x) -> list:
-    """[(lo tuple|None, hi tuple|None)] from a ranges list."""
+def v_ranges(x, eco: str) -> list:
+    """[(lo key|None, hi key|None)] from a ranges list, in the advisory's ecosystem."""
     if not isinstance(x, list) or not 1 <= len(x) <= 10:
         raise Invalid("ranges must hold 1 to 10 ranges")
     out = []
     for r in x:
         exact_keys(r, {"introduced", "fixed"})
-        lo = None if r["introduced"] is None else parse_version(r["introduced"])
-        hi = None if r["fixed"] is None else parse_version(r["fixed"])
+        lo = None if r["introduced"] is None else parse_version(eco, r["introduced"])
+        hi = None if r["fixed"] is None else parse_version(eco, r["fixed"])
         if lo is not None and hi is not None and not lo < hi:
             raise Invalid("introduced must be older than fixed")
         out.append((lo, hi))
@@ -156,13 +162,30 @@ def validate_reset(body) -> None:
 # ---- body validators per route (raise Invalid) --------------------------------------------
 
 def vb_release(b):
-    exact_keys(b, {"package", "version", "day"})
-    v_name(b["package"]); parse_version(b["version"]); v_day(b["day"])
+    exact_keys(b, {"package", "version", "day"}, {"ecosystem"})
+    eco = v_eco(b)
+    v_name(b["package"]); parse_version(eco, b["version"]); v_day(b["day"])
+
+
+def vb_yank(b):
+    vb_release(b)
+
+
+def vb_freeze(b):
+    exact_keys(b, {"deployment_id", "from", "until", "day"})
+    v_id(b["deployment_id"], "deployment_id")
+    day, frm, until = v_day(b["day"]), v_day(b["from"]), v_day(b["until"])
+    if frm < day:
+        raise Invalid("from must be a day at least day")
+    if until < frm:
+        raise Invalid("until must be a day at least from")
 
 
 def vb_advisory(b):
-    exact_keys(b, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
-    v_id(b["advisory_id"], "advisory_id"); v_name(b["package"]); v_ranges(b["ranges"])
+    exact_keys(b, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+               {"ecosystem"})
+    eco = v_eco(b)
+    v_id(b["advisory_id"], "advisory_id"); v_name(b["package"]); v_ranges(b["ranges"], eco)
     v_int(b["severity"], 0, 100, "severity"); v_int(b["likelihood"], 0, 1000, "likelihood")
     v_day(b["day"])
 
@@ -179,11 +202,12 @@ def vb_scan(b):
         raise Invalid("packages must be a list")
     seen = set()
     for p in b["packages"]:
-        exact_keys(p, {"package", "version"})
-        v_name(p["package"]); parse_version(p["version"])
-        if p["package"] in seen:
+        exact_keys(p, {"package", "version"}, {"ecosystem"})
+        eco = v_eco(p)
+        v_name(p["package"]); parse_version(eco, p["version"])
+        if (eco, p["package"]) in seen:
             raise Invalid("package listed twice")
-        seen.add(p["package"])
+        seen.add((eco, p["package"]))
 
 
 def vb_change(b):
@@ -230,15 +254,23 @@ class Exposure:
 
 class Deployment:
     __slots__ = ("id", "team", "crit", "windows", "packages", "last_scan", "exp",
-                 "exp_ids", "exp_by_pkg")
+                 "exp_ids", "exp_by_pkg", "exp_eco", "freezes")
 
     def __init__(self, did, team, crit, windows):
         self.id, self.team, self.crit, self.windows = did, team, crit, list(windows)
-        self.packages: dict = {}      # pkg -> version tuple
+        self.packages: dict = {}      # (ecosystem, name) -> (version key, text as scanned)
         self.last_scan = None
         self.exp: dict = {}           # adv -> Exposure
         self.exp_ids: list = []       # sorted adv ids
         self.exp_by_pkg: dict = {}    # pkg -> {adv: Exposure}
+        self.exp_eco: dict = {}       # ecosystem -> sorted adv ids
+        self.freezes: list = []       # (from, until)
+
+    def frozen(self, day: int) -> bool:
+        for frm, until in self.freezes:
+            if frm <= day <= until:
+                return True
+        return False
 
 
 class Advisory:
@@ -256,10 +288,16 @@ class PkgIndex:
     Rebuilt only when the package's releases, advisories or exploit flags change."""
 
     def __init__(self, state: "State", pkg: str):  # pylint: disable=too-many-locals
-        vers = sorted(state.releases.get(pkg, ()))
+        rel = state.releases.get(pkg, {})
+        vers = sorted(rel)
         self.vers = vers
+        self.text = [rel[v][0] for v in vers]          # each release as it was released
         self.idx = {v: i for i, v in enumerate(vers)}
         n = len(vers)
+        # yanked releases are never a target: blocked like a covered version for "free"
+        self.yanked = [i for i, v in enumerate(vers) if rel[v][2] is not None]
+        blocked = [(i, i + 1) for i in self.yanked]
+        self.fcov: dict = {}          # adv -> merged intervals of versions that do not close it
         self.cov: dict = {}           # adv -> merged [(lo, hi)] covered index intervals
         self.max_free: dict = {}      # adv -> newest index not covered, or -1
         diff_w = [0] * (n + 1)        # weight (severity x exploit factor) covering each index
@@ -275,7 +313,9 @@ class PkgIndex:
                     ints.append((i, j))
             ints = merge(ints)
             self.cov[aid] = ints
-            self.max_free[aid] = newest_free(ints, n)
+            fints = merge(ints + blocked) if blocked else ints
+            self.fcov[aid] = fints
+            self.max_free[aid] = newest_free(fints, n)
             allint.extend(ints)
             w = a.severity * (10 if a.exploited is not None else 1)
             for lo, hi in ints:
@@ -283,7 +323,7 @@ class PkgIndex:
                 diff_w[hi] -= w
                 diff_n[lo] += 1
                 diff_n[hi] -= 1
-        self.union = merge(allint)
+        self.union = merge(allint + blocked)
         self.newest_safe = newest_free(self.union, n)
         # best_after[i]: the index j > i with the least weight still covering it, then the
         # fewest advisories, then the newest; -1 for the newest index
@@ -294,6 +334,8 @@ class PkgIndex:
             run_w += diff_w[k]
             run_n += diff_n[k]
             rank.append((run_w, run_n, -k))
+        for k in self.yanked:
+            rank[k] = (1 << 62, 1 << 62, -k)
         best = None
         for k in range(n - 1, -1, -1):
             best_after[k] = -best[2] if best is not None else -1
@@ -348,9 +390,9 @@ class PkgIndex:
         return False
 
     def oldest_free_after(self, aid: str, i: int) -> int:
-        """Oldest index > i not covered by aid, or -1."""
+        """Oldest index > i, not yanked, not covered by aid, or -1."""
         j = i + 1
-        for lo, hi in self.cov[aid]:
+        for lo, hi in self.fcov[aid]:
             if hi <= j:
                 continue
             if lo <= j:
@@ -403,7 +445,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             lst.sort()
         self.all_deps = sorted(self.deps)
         self.day = 0
-        self.releases: dict = {}               # pkg -> {version tuple: day}
+        self.releases: dict = {}               # pkg -> {version key: [text, day, yank day]}
         self.advisories: dict = {}
         self.adv_by_pkg: dict = {}             # pkg -> [adv ids]
         self.dep_by_pkg: dict = {}             # pkg -> set of dep ids running it
@@ -456,10 +498,11 @@ class State:  # pylint: disable=too-many-instance-attributes
         if a.exploited is not None:
             self.n_xo += sign
 
-    def _open(self, dep: Deployment, a: Advisory, v: tuple, day: int):
+    def _open(self, dep: Deployment, a: Advisory, v: str, day: int):
         e = Exposure(dep.id, a.id, a.pkg, v, day, fix_by(day, a.severity))
         dep.exp[a.id] = e
         bisect.insort(dep.exp_ids, a.id)
+        bisect.insort(dep.exp_eco.setdefault(a.pkg[0], []), a.id)
         dep.exp_by_pkg.setdefault(a.pkg, {})[a.id] = e
         self._account(dep.crit, a, e.fix_by, 1)
 
@@ -467,6 +510,8 @@ class State:  # pylint: disable=too-many-instance-attributes
         e = dep.exp.pop(aid)
         i = bisect.bisect_left(dep.exp_ids, aid)
         del dep.exp_ids[i]
+        lst = dep.exp_eco[e.pkg[0]]
+        del lst[bisect.bisect_left(lst, aid)]
         bp = dep.exp_by_pkg[e.pkg]
         del bp[aid]
         if not bp:
@@ -474,16 +519,16 @@ class State:  # pylint: disable=too-many-instance-attributes
         self._account(dep.crit, self.advisories[aid], e.fix_by, -1)
 
     def _sync(self, dep: Deployment, pkg: str, day: int):
-        v = dep.packages.get(pkg)
+        got = dep.packages.get(pkg)
         for aid in self.adv_by_pkg.get(pkg, ()):
             a = self.advisories[aid]
-            holds = v is not None and inside(v, a.ranges)
+            holds = got is not None and inside(got[0], a.ranges)
             cur = dep.exp.get(aid)
             if holds:
                 if cur is None:
-                    self._open(dep, a, v, day)
+                    self._open(dep, a, got[1], day)
                 else:
-                    cur.version = v
+                    cur.version = got[1]
             elif cur is not None:
                 self._close(dep, aid)
 
@@ -491,45 +536,73 @@ class State:  # pylint: disable=too-many-instance-attributes
     def dep_record(self, dep: Deployment) -> dict:
         return {"deployment_id": dep.id, "team_id": dep.team, "criticality": dep.crit,
                 "windows": list(dep.windows),
-                "packages": [{"package": p, "version": vtext(dep.packages[p])}
+                "packages": [{"ecosystem": p[0], "package": p[1], "version": dep.packages[p][1]}
                              for p in sorted(dep.packages)],
                 "last_scan_day": dep.last_scan}
 
     def adv_record(self, a: Advisory) -> dict:
-        return {"advisory_id": a.id, "package": a.pkg, "ranges": a.ranges_json,
+        return {"advisory_id": a.id, "ecosystem": a.pkg[0], "package": a.pkg[1],
+                "ranges": a.ranges_json,
                 "severity": a.severity, "likelihood": a.likelihood,
                 "published_day": a.published, "exploited_day": a.exploited}
 
     def exp_record(self, e: Exposure) -> dict:
-        return {"deployment_id": e.dep, "advisory_id": e.adv, "package": e.pkg,
-                "version": vtext(e.version), "opened_day": e.opened, "fix_by": e.fix_by,
+        return {"deployment_id": e.dep, "advisory_id": e.adv, "ecosystem": e.pkg[0],
+                "package": e.pkg[1], "version": e.version, "opened_day": e.opened,
+                "fix_by": e.fix_by,
                 "exploited": self.advisories[e.adv].exploited is not None,
                 "overdue": self.day > e.fix_by}
 
     # ---- operations (after validation, key and stale checks) ----
     def op_release(self, b, _ids):
-        pkg, v = b["package"], parse_version(b["version"])
+        eco = v_eco(b)
+        pkg, v = (eco, b["package"]), parse_version(eco, b["version"])
         rel = self.releases.setdefault(pkg, {})
         if v in rel:
-            raise Refusal(409, "already_released", "release already published")
-        rel[v] = b["day"]
+            raise Refusal(409, "already_released", "the same version is already released")
+        rel[v] = [b["version"], b["day"], None]
         self.bump(pkg)
-        return 201, {"release": {"package": pkg, "version": vtext(v), "day": b["day"]}}
+        return 201, {"release": {"ecosystem": eco, "package": pkg[1], "version": b["version"],
+                                 "day": b["day"]}}
+
+    def op_yank(self, b, _ids):
+        eco = v_eco(b)
+        pkg, v = (eco, b["package"]), parse_version(eco, b["version"])
+        r = self.releases.get(pkg, {}).get(v)
+        if r is None:
+            raise Refusal(409, "unknown_release", "that version has not been released")
+        if r[2] is not None:
+            raise Refusal(409, "already_yanked", "that release is already yanked")
+        r[2] = b["day"]
+        self.bump(pkg)
+        return 200, {"yank": {"ecosystem": eco, "package": pkg[1], "version": r[0],
+                              "day": b["day"]}}
+
+    def op_freeze(self, b, _ids, team=None):
+        dep = self.deps.get(b["deployment_id"])
+        if dep is None or (team is not None and dep.team != team):
+            raise Refusal(404, "not_found", "unknown deployment")
+        dep.freezes.append((b["from"], b["until"]))
+        self.bump()
+        return 201, {"freeze": {"deployment_id": dep.id, "from": b["from"],
+                                "until": b["until"], "day": b["day"]}}
 
     def op_advisory(self, b, _ids):
         aid = b["advisory_id"]
         if aid in self.advisories:
             raise Refusal(409, "already_exists", "advisory already exists")
-        ranges = v_ranges(b["ranges"])
+        eco = v_eco(b)
+        ranges = v_ranges(b["ranges"], eco)
         rj = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in b["ranges"]]
-        a = Advisory(aid, b["package"], ranges, rj, b["severity"], b["likelihood"], b["day"])
+        a = Advisory(aid, (eco, b["package"]), ranges, rj, b["severity"], b["likelihood"],
+                     b["day"])
         self.advisories[aid] = a
         self.adv_by_pkg.setdefault(a.pkg, []).append(aid)
         for did in sorted(self.dep_by_pkg.get(a.pkg, ())):
             dep = self.deps[did]
             v = dep.packages[a.pkg]
-            if inside(v, ranges):
-                self._open(dep, a, v, b["day"])
+            if inside(v[0], ranges):
+                self._open(dep, a, v[1], b["day"])
         self.bump(a.pkg)
         return 201, {"advisory": self.adv_record(a)}
 
@@ -554,11 +627,13 @@ class State:  # pylint: disable=too-many-instance-attributes
         dep = self.deps[ids[0]]
         new = {}
         for p in b["packages"]:
-            v = parse_version(p["version"])
-            if v not in self.releases.get(p["package"], ()):
+            eco = v_eco(p)
+            pkg = (eco, p["package"])
+            v = parse_version(eco, p["version"])
+            if v not in self.releases.get(pkg, ()):
                 raise Refusal(409, "unknown_release",
-                              f"{p['package']} {p['version']} has not been released")
-            new[p["package"]] = v
+                              f"{eco} {p['package']} {p['version']} has not been released")
+            new[pkg] = (v, p["version"])
         old = dep.packages
         changed = [p for p in set(old) | set(new) if old.get(p) != new.get(p)]
         dep.packages = new
@@ -654,14 +729,14 @@ class State:  # pylint: disable=too-many-instance-attributes
         return {"day": d, "open_exposures": n, "overdue": overdue, "exploited_open": xo,
                 "risk": risk}
 
-    def list_exposures(self, dep_ids: list, limit: int, after):
+    def list_exposures(self, dep_ids: list, limit: int, after, eco=None):
         out = []
         start = 0
         if after is not None:
             start = bisect.bisect_left(dep_ids, after[0])
         for k in range(start, len(dep_ids)):
             dep = self.deps[dep_ids[k]]
-            ids = dep.exp_ids
+            ids = dep.exp_ids if eco is None else dep.exp_eco.get(eco, ())
             j = 0
             if after is not None and dep.id == after[0]:
                 j = bisect.bisect_right(ids, after[1])

@@ -20,7 +20,9 @@ from core import Invalid, Refusal, State  # noqa: E402  pylint: disable=wrong-im
 DATA = os.environ.get("DATA_DIR", "/data")
 POLICY = "baseline" if os.environ.get("POLICY", "").strip().lower() == "baseline" else "default"
 SELFCHECK = os.environ.get("SELFCHECK") == "1"
-EXPORT_FORMAT = "exposure-state-1"
+EXPORT_FORMAT = "exposure-state-2"
+IMPORT_FORMATS = ("exposure-state-1", "exposure-state-2")   # stage 1 documents are accepted
+DASHBOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 TAG_KEY = b"exposure-service-export-v1"
 EMPTY_RESET = {"teams": [], "deployments": [], "feed_token": "\0feed", "scanner_token":
                "\0scanner", "ops_token": "\0ops"}
@@ -68,6 +70,8 @@ KEYED = {
     ("POST", "deployments/*/changes"): ({"ops"}, core.vb_change, "op_change"),
     ("POST", "tokens"): ({"ops"}, core.vb_token, "op_token"),
     ("POST", "plans"): ({"ops"}, core.vb_plan, "op_plan"),
+    ("POST", "yanks"): ({"feed"}, core.vb_yank, "op_yank"),
+    ("POST", "freezes"): ({"ops", "team"}, core.vb_freeze, "op_freeze"),
 }
 READS = {
     ("GET", "advisories/*"): {"ops"},
@@ -81,7 +85,7 @@ def match(segs):
     """(pattern, ids) for the path segments, or None."""
     n = len(segs)
     if n == 1 and segs[0] in ("releases", "advisories", "tokens", "plans", "exposures",
-                              "summary"):
+                              "summary", "yanks", "freezes"):
         return segs[0], []
     if n == 2 and segs[0] in ("advisories", "deployments"):
         return segs[0] + "/*", [segs[1]]
@@ -224,15 +228,22 @@ class Service:
         pattern, ids = match(segs)
         _perm, _val, opname = KEYED[("POST", pattern)]
         if status == 422:
-            if not isinstance(e.get("r"), str):
+            if isinstance(e.get("rc"), str):
+                cb = e["rc"]               # the comparison text as first computed
+            elif isinstance(e.get("r"), str):
+                cb = body_canon(e["r"].encode())     # a stage 1 document
+            else:
                 raise ValueError("a stored refusal without its body")
-            cb = body_canon(e["r"].encode())
             st.keys[(caller, key)] = (path, cb, status, answer)
             return
         if status in (200, 201):
             op = getattr(st, opname)
             if opname == "op_plan":
-                got = op(body, ids, stored=answer["plan"]["upgrades"])
+                got = op(body, ids, stored=[
+                    u if "ecosystem" in u else {"ecosystem": "plain", **u}   # stage 1 plans
+                    for u in answer["plan"]["upgrades"]])
+            elif opname == "op_freeze":
+                got = op(body, ids, team=caller[5:] if caller.startswith("team:") else None)
             else:
                 got = op(body, ids)
             if got[0] != status:
@@ -248,6 +259,8 @@ class Service:
         #                                  differently is the same path, and the journal replays
         if method == "GET" and segs == ["health"]:
             return 200, {"status": "ok"}
+        if method == "GET" and segs == ["dashboard"]:
+            return 200, Page(PAGE)
         if segs and segs[0] == "_test":
             return self.test_route(method, segs, raw)
         m = match(segs)
@@ -296,7 +309,7 @@ class Service:
                     return err(422, "validation_failed", bad)   # §4: body before repeated key
                 status, answer = err(422, "validation_failed", bad)
                 entry = {"c": caller, "k": key, "p": path, "b": None, "s": status, "a": answer,
-                         "r": raw.decode("utf-8", "replace")}
+                         "r": raw.decode("utf-8", "replace"), "rc": cbody}
                 fh, seq = self.record(st, entry, caller, key, path, cbody)
                 self.journal.sync(fh, seq)      # rare: synced under the lock
                 return status, answer
@@ -317,6 +330,9 @@ class Service:
                 try:
                     if opname == "op_plan":
                         status, answer = op(body, ids, policy=POLICY)
+                    elif opname == "op_freeze":
+                        status, answer = op(body, ids,
+                                            team=caller[5:] if kind == "team" else None)
                     else:
                         status, answer = op(body, ids)
                 except Refusal as r:
@@ -366,6 +382,9 @@ class Service:
             dep_ids = [dep.id]
         else:
             dep_ids = st.teams[team] if team is not None else st.all_deps
+        eco = q.get("ecosystem") or None      # empty: every ecosystem (reading S-2.7)
+        if eco is not None and eco not in core.ECOSYSTEMS:
+            return err(422, "validation_failed", "ecosystem must be plain, wren, heron or crane")
         limit = 100
         if "limit" in q:
             s = q["limit"]
@@ -378,7 +397,7 @@ class Service:
             if len(parts) != 2 or not all(core.ok_id(p) for p in parts):
                 return err(422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
-        rows, more = st.list_exposures(dep_ids, limit, after)
+        rows, more = st.list_exposures(dep_ids, limit, after, eco)
         return 200, {"exposures": rows, "has_more": more}
 
     def test_route(self, method, segs, raw):  # pylint: disable=too-many-return-statements
@@ -407,7 +426,7 @@ class Service:
             try:
                 doc = loads(raw)
                 core.exact_keys(doc, {"format", "reset", "entries", "tag"})
-                if doc["format"] != EXPORT_FORMAT or not isinstance(doc["entries"], list) \
+                if doc["format"] not in IMPORT_FORMATS or not isinstance(doc["entries"], list) \
                         or not isinstance(doc["tag"], str) \
                         or not hmac.compare_digest(doc["tag"], tag_of(doc["reset"],
                                                                       doc["entries"])):
@@ -426,6 +445,14 @@ class Service:
 
 class RawJSON(bytes):
     """An answer already encoded as JSON."""
+
+
+class Page(bytes):
+    """An HTML page."""
+
+
+with open(DASHBOARD, "rb") as _f:
+    PAGE = _f.read()
 
 
 def err(status, code, message):
@@ -456,13 +483,16 @@ class Handler(BaseHTTPRequestHandler):
             status, body = SERVICE.handle(method, parts.path, query, self.headers, raw)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             status, body = 500, {"error": {"code": "internal", "message": str(exc)[:200]}}
+        ctype = "application/json"
         if isinstance(body, RawJSON):
             data = bytes(body)
+        elif isinstance(body, Page):
+            data, ctype = bytes(body), "text/html; charset=utf-8"
         else:
             data = b"" if body is None else canon(body).encode()   # sorted keys: a replay after a restart is byte-identical
         self.send_response(status)
         if body is not None:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self._headers_buffer.append(b"\r\n")
         self._headers_buffer.append(data)
