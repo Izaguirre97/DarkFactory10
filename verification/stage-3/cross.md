@@ -38,3 +38,9 @@ cross yanks | meets: requires = test_yank_freeze_keep_requires_and_past; via = t
 cross freezes | meets: requirement_sets = test_frozen_and_yanked_companions; as_of = test_yank_freeze_keep_requires_and_past; deployment_as_of = test_yank_freeze_keep_requires_and_past; stage2_import = test_stage2_import_then_requirements | apart: requires = a freeze names no release; via = a freeze changes no requirement
 cross stage-1 upgrade | meets: requires = test_stage1_import_then_new_elements; via = test_stage1_document_still_imports; requirement_sets = test_stage1_import_then_new_elements; as_of = test_stage1_import_then_new_elements; deployment_as_of = test_stage1_import_then_new_elements | apart: stage2_import = each import replaces the whole state
 cross interface | meets: via = test_dashboard_new_elements; requires = test_dashboard_new_elements; stage2_import = test_dashboard_new_elements | apart: requirement_sets = the page asks for no plan; as_of = the page sends no as_of parameter; deployment_as_of = the page reads no deployment record
+change RUN.md | hunks 4 | touches: none | case: none
+change app/core.py | hunks 19 | touches: releases, deployments and scans, exposures, days, restart, risk and summary | case: test_restart_new_elements
+change app/dashboard.html | hunks 22 | touches: interface | case: test_dashboard_new_elements
+change app/planner.py | hunks 30 | touches: plans, days, limits | case: test_rule3_one_upgrade_per_package_with_sets
+change app/server.py | hunks 27 | touches: access, days, restart, state transfer, stage-1 upgrade, exposures, risk and summary, limits | case: test_transfer_new_elements
+change states.json | hunks 1 | touches: none | case: none
