@@ -77,6 +77,9 @@ S-2.25 | explicit | POST /yanks (feed) {"ecosystem"?, "package", "version", "day
 S-2.26 | explicit | A yank of a version not released is 409 unknown_release; of a release already yanked is 409 already_yanked; a yank takes an Idempotency-Key as in §12.
 S-2.27 | explicit | From the yank on, no plan upgrades to the yanked release: rule 3 allows only released versions that are not yanked (rule 4 likewise counts only those); a scan may still report a yanked release.
 
+S-2.45 | open | An "ecosystem": null on a release, advisory or scan entry: "Without it, the package is in plain" (null as absent) or "Any other value is 422 validation_failed". Proposed: unchecked, checks send no null.
+S-2.46 | open | POST /yanks with a version text that is not a version of its ecosystem, or longer than 64 characters: "Where a version is expected (a release, a range, a scan)" names no yank, against "version names a released version" (409 unknown_release). Proposed: 422 validation_failed (a version is expected; the body check comes first, §4).
+
 area: freezes
 new freezes: POST /freezes (team own, ops) and the frozen state of a deployment on a day
 S-2.28 | explicit | POST /freezes (team for its own deployments, ops) {"deployment_id", "from", "until", "day"} returns 201 {"freeze": {"deployment_id", "from", "until", "day"}}; from is a day at least day, until a day at least from; otherwise 422.
