@@ -57,3 +57,13 @@ the plausible wrong implementation the case catches. Registers 1 and 2 carry for
 Oracle: kit3.check_plan3 checks rule 3 on each deployment's combined after-state and rule 4 by a complete search of the
 sets of one deployment (branching on each violated requirement over the versions of both of its packages), so any plan
 the specification allows passes and no other.
+
+## Mutants of the reference (seats/verifier/tmp/ref/mut3.py), each caught by test_stage3
+- via_parents (direct parents instead of top-level): test_chain_and_diamond, test_rootless_cycle
+- rule3_off (requirements ignored in plans): 8 plan tests, the worked example among them
+- no_sets (stage-2 rule 4, single upgrades only): 5 plan tests, the worked example among them
+- asof_live (as_of ignored): 8 tests of reading the past and the stage-2 import
+- asof_crit_now (today's criticality in the past): test_summary_weights_then, test_deployment_as_of
+- no_limit10 (11 requires accepted): test_count_limit
+- requires_hidden (requires left out when empty): test_record_and_default
+- asof_bound_any (as_of above the highest day, or below an imported document's day): test_validation, test_highest_only_accepted, test_stage2_document
