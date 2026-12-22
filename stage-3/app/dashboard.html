@@ -127,7 +127,7 @@ ul.pk{margin:0;padding-left:1.1rem}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id);};
-var seq=0, last=null, all=null, advs={}, deps={}, asked={}, reading=false, opened=false;
+var seq=0, dseq=0, last=null, all=null, advs={}, deps={}, asked={}, reading=false, opened=false;
 var ECO_LABEL={"":"every ecosystem"};
 function group(el,n){ // a plain decimal integer; long ones grouped by styling, the text unchanged
   el.textContent="";var s=String(n);var head=s.length%3||3;
@@ -151,7 +151,7 @@ function setBusy(on){
   $("open").disabled=on;$("refresh").disabled=on;$("eco").disabled=on;
 }
 function showError(msg){
-  opened=false;all=null;advs={};deps={};asked={};
+  dseq++;opened=false;all=null;advs={};deps={};asked={};
   $("fleet").hidden=true;$("views").hidden=true;$("rows").textContent="";$("rows").className="";$("view").textContent="";
   $("exptitle").textContent="Exposures";
   ["s-day","s-open","s-overdue","s-xo","s-risk"].forEach(function(i){$(i).textContent="";});
@@ -161,7 +161,7 @@ function showFail(msg){
   if(last&&opened){var t=last.at;msg+=" The figures below are from the reading at "+("0"+t.getHours()).slice(-2)+":"+("0"+t.getMinutes()).slice(-2)+" (day "+last.s.day+").";}
   else{$("hint").hidden=false;}
   $("failtext").textContent=msg;$("fail").hidden=false;}
-function read(){
+function read(filter){
   var token=$("token").value, eco=$("eco").value, my=++seq;
   $("fail").hidden=true;
   if(!token){showError("Enter the operations token: an empty token cannot read the fleet.");return;}
@@ -182,7 +182,7 @@ function read(){
     render(s.body,x.body.exposures,eco,prev);
     opened=true;$("fleet").hidden=false;$("views").hidden=false;
     route();
-    deep(token,my);
+    if(filter!==true||!all){var d=++dseq;setTimeout(function(){deep(token,d);},400);} // a filter keeps the records already read
   },function(){
     if(my!==seq)return;
     setBusy(false);
@@ -225,15 +225,15 @@ function deep(token,my){
   var got=[],after=null,pages=0;
   $("view").setAttribute("aria-busy","true");
   function next(){
-    if(my!==seq)return;
+    if(my!==dseq)return;
     var q="/exposures?limit=500"+(after?"&after="+enc(after):"");
     api(q,token).then(function(r){
-      if(my!==seq)return;
+      if(my!==dseq)return;
       if(r.status!==200||!r.body){all={rows:got,partial:true};route();return;}
       got=got.concat(r.body.exposures);pages++;
       if(r.body.has_more&&pages<PAGE_CAP&&got.length){var t=got[got.length-1];after=t.deployment_id+"/"+t.advisory_id;all={rows:got,partial:true,more:true};route();next();}
       else{all={rows:got,partial:!!r.body.has_more};details(token,my);}
-    },function(){if(my===seq){all={rows:got,partial:true};route();}});
+    },function(){if(my===dseq){all={rows:got,partial:true};route();}});
   }
   next();
 }
@@ -246,12 +246,12 @@ function details(token,my){ // severity of each advisory and criticality of each
   var k=0,live=0,done=0;
   route();
   function pump(){
-    if(my!==seq)return;
-    while(live<4&&k<need.length){
+    if(my!==dseq)return;
+    while(live<2&&k<need.length){
       var n=need[k++];live++;
       (function(n){api(n[0],token).then(function(r){
         if(r.status===200&&r.body){if(n[2]==="a")advs[n[1]]=r.body.advisory;else deps[n[1]]=r.body.deployment;}
-      },function(){}).then(function(){live--;done++;if(my!==seq)return;if(done===need.length||done%25===0)route();pump();});})(n);
+      },function(){}).then(function(){live--;done++;if(my!==dseq)return;if(done===need.length||done%25===0)route();pump();});})(n);
     }
     if(done===need.length){$("view").setAttribute("aria-busy","false");route();}
   }
@@ -441,9 +441,9 @@ function pkg(v,eco,name){
 }
 $("form").addEventListener("submit",function(e){e.preventDefault();read();});
 $("find").addEventListener("submit",function(e){e.preventDefault();var t=$("findinput").value.trim();if(t)location.hash="#/deployment/"+enc(t);});
-$("refresh").addEventListener("click",read);
-$("retry").addEventListener("click",read);
-$("eco").addEventListener("change",function(){if(opened)read();});
+$("refresh").addEventListener("click",function(){read();});
+$("retry").addEventListener("click",function(){read();});
+$("eco").addEventListener("change",function(){if(opened)read(true);});
 window.addEventListener("hashchange",function(){ // a followed link shows its view, in sight
   route();
   if(opened)$("views").scrollIntoView({block:"start"});
