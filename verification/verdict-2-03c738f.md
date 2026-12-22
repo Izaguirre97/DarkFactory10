@@ -39,7 +39,8 @@ readings: S-2.7, S-2.31 (STATUS.md 7c0e9fa); S-2.45, S-2.46 (STATUS.md a6bf1dc);
 - freeze_stress.py: every bound at once, then 6,000 freezes (20 per deployment): worst plan 0.064 s, worst freeze 0.047 s.
 - closed sets seen on 03c738f (verification/stage-2/seen.md), with the new elements: all 13 sets inside, the
   stage-1 sets as extended by the reading of 20aeb2a (statements-2.md b43c6e9); again inside on a state taken over
-  from a stage-1 document and grown with stage-2 writes (verification/stage-2/seen2_s1.py).
+  from a stage-1 document and grown with stage-2 writes (verification/stage-2/seen2_s1.py). The four first runs of error_codes, exposure_fields, advisory_fields and
+  upgrade_fields were measured before that extension; they stay in seen.md marked superseded, the reruns beside them inside.
 - cross pass (verification/stage-2/cross.md): 123 of 123 meetings tested, every element apart with its reason; the four
   changed files of stage 1 read whole (app/server.py 49 hunks, app/core.py 45, app/planner.py 20, RUN.md 5).
 - diff read 438e7b6..03c738f (stage-2/app, by the verifier and by a separate blind reader): versions.py follows the
