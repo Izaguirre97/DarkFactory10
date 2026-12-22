@@ -41,6 +41,6 @@ cross interface | meets: via = test_dashboard_new_elements; requires = test_dash
 change RUN.md | hunks 5 | touches: none | case: none
 change app/core.py | hunks 19 | touches: releases, deployments and scans, exposures, days, restart, risk and summary | case: test_restart_new_elements
 change app/dashboard.html | hunks 22 | touches: interface | case: test_dashboard_new_elements
-change app/planner.py | hunks 30 | touches: plans, days, limits | case: test_rule3_one_upgrade_per_package_with_sets
+change app/planner.py | hunks 31 | touches: plans, days, limits | case: test_rule4_set_with_distinct_choices
 change app/server.py | hunks 27 | touches: access, days, restart, state transfer, stage-1 upgrade, exposures, risk and summary, limits | case: test_transfer_new_elements
 change states.json | hunks 1 | touches: none | case: none
