@@ -60,6 +60,12 @@ All times are UTC, from git. Quality against the starting policy, as the Auditor
 probes cut the starting policy's exposure loss by between a fifth and two thirds per case. Interface (stage 2): the
 dashboard passed the interface checks; the blind walk judged it 2 of 10, so it is the weakest part of the product.
 
+**Beyond the shipped checks.** Before reading the Builder's code, the Verifier wrote a requirement register for each
+stage (70, 53 and 63 statements, `verification/register-N.md`), each line naming the case that tests it and the
+plausible wrong implementation it catches. Its sealed batteries held 52, 78 and 134 tests for stages 1–3
+(`verification/battery-N.txt`), against 8, 12 and 6 public checks per suite; every closed stage is replayed by the
+ratchet at each later READY, so stage 3 is still judged against everything stages 1 and 2 promised.
+
 The public checks of the track, run over a fresh clone in isolated mode, claim every folder: `stage-1/` claims stage 1,
 `stage-2/` stage 2 and `stage-3/` stage 3, with every public check of the claimed stages passing. Stage 3 passes the
 public checks although our own Verifier blocked it three times: the Verifier's battery is stricter than the public
@@ -111,6 +117,15 @@ found a wider case. The Lead sent its no-convergence design-review NOTE after th
 What we would change: a wake-up for the Lead that comes from the factory's own clock, not from a message; and a
 check after any restart that each seat with work pending has actually taken a turn.
 
+## Why it is generic
+
+The mandates name roles, message kinds and tools, never the problem: no endpoint, field, error code or test id of the
+track (`mandates_src/test_mandates.sh` lints them against the track vocabularies, and `harness check` does too). Everything problem-specific arrives at run time: the
+specification in the job and the STAGE messages, one stage at a time; the check command, the quality instrument and
+the run's clock as job parameters (`setup/mkjob`, `setup/params.example.json`). To point the factory at another
+problem a team changes those parameters: where the specification lives, the check command and its image, and the
+quality instrument if the problem has one.
+
 ## Catching and recovering from bad work
 
 - **Detection.** Two blind readings of the specification, reconciled; a requirement register written before reading
@@ -155,8 +170,9 @@ Incidents:
 | 09:31 | messages pending after the restart were not delivered again | none in the room | the room went still |
 | 10:40 | the stage's end had passed with no close | the Lead's process restarted (no message, no room write) | the seat started but took no turn |
 
-We ran the same factory on more than one machine at the same time, as insurance against losing a machine. This is
-the run we deliver: it reached the same stage as the others and its product measured best.
+We ran the same factory on other machines at the same time, each in its own room and repository, as insurance
+against losing a machine (in a rehearsal a machine had been reclaimed while idle). Two of those runs reached stage 3;
+we deliver this one because its product scored higher on our own quality measure. Nothing was moved between runs.
 
 ## Cost and time
 
