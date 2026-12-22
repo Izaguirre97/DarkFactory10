@@ -129,7 +129,7 @@ class Journal:
                 data = f.read()
         except FileNotFoundError:
             return stored, b""
-        if stored.get("v") not in (2, 3):  # a stage 1 data folder: one entry per line, answer inside
+        if stored.get("v") != 3 and is_stage1(data):  # one entry per line, the answer inside
             return stored, stage1_text(data)
         good = whole_records(data)
         if good < len(data):           # a torn last record: its answer was never sent
@@ -211,6 +211,19 @@ def stage1_entry(e) -> bytes:
     """A stage 1 journal entry (the answer inside it) as a record of this journal."""
     h = {k: v for k, v in e.items() if k != "a"}
     return canon(h).encode() + b"\n" + canon(e["a"]).encode() + b"\n"
+
+
+def is_stage1(data: bytes) -> bool:
+    """Whether a journal file is the stage 1 service's (each line an entry with its answer "a")
+    rather than records of header and answer lines (stage 2 on), told by its first line."""
+    first = data.split(b"\n", 1)[0]
+    if not first.strip():
+        return False
+    try:
+        h = loads(first)
+    except ValueError:
+        return False
+    return isinstance(h, dict) and "a" in h
 
 
 def stage1_text(data: bytes) -> bytes:
