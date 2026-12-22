@@ -50,3 +50,10 @@ Families at judging (verification/stage-2/): limits (limits-2.txt, the stage-1 b
 stored answers (dfreplay with yanks and freezes), own artefacts (dfmutate on a stage-2 export), identifiers
 (dfencode), continuity (kill and transfer midway through a scenario with yanks and freezes), closed sets
 (dfdefine seen 2 with --with the new elements), the interface (dfui, dfwalk).
+
+## Wrong implementations run (00:50Z)
+Eight mutants of the verifier's own reference server (seat scratch, not the product), each served alone,
+against test_stage2, test_cross and test_plans; every mutant fails at least one test:
+slots counted per upgrade (2 failures), plain upgrades sharing a slot (2), yanks ignored by plans (3),
+freezes ignored by plans (4), wren with semver's numeric-older order (1), heron without zero padding (6),
+crane compared as plain strings (4), wren build metadata compared (2).
