@@ -501,6 +501,8 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.dirty: set = set()                # deployments changed since the last day end
         self.floor = 0                         # lowest as_of (a stage-2 import sets it)
         self._past: dict = {}                  # as_of -> summary of that past day
+        self._ends: list = []                  # days whose end is recorded for past summaries
+        self._end_rec: list = []               # at each: (open, exploited open, dues, prefix w, prefix n, total w)
         self.day = 0
         self.releases: dict = {}               # pkg -> {version key: [text, day, yank day]}
         self.advisories: dict = {}
@@ -521,6 +523,8 @@ class State:  # pylint: disable=too-many-instance-attributes
     def touch(self, day: int):
         """Before a request of `day` changes anything: a later day ends the current one, so the
         deployments changed during it keep a snapshot of how they stood at its end."""
+        if day > self.day:
+            self._end_day()
         if day > self.day and self.dirty:
             d = self.day
             for did in self.dirty:
@@ -531,6 +535,21 @@ class State:  # pylint: disable=too-many-instance-attributes
                     dep.hist.append(Snap(dep))
                     dep.hist_days.append(d)
             self.dirty.clear()
+
+    def _end_day(self):
+        """The summary figures at the end of the current day: every exploited flag in force then
+        has a day at or before it, so any later day up to the next record is read from these."""
+        dues = sorted(self.bucket_w)
+        pw, pn = [0], [0]
+        for due in dues:
+            pw.append(pw[-1] + self.bucket_w[due])
+            pn.append(pn[-1] + self.bucket_n[due])
+        rec = (self.n_open, self.n_xo, dues, pw, pn)
+        if self._ends and self._ends[-1] == self.day:
+            self._end_rec[-1] = rec
+        else:
+            self._ends.append(self.day)
+            self._end_rec.append(rec)
 
     def as_of_ok(self, d: int) -> bool:
         return self.floor <= d <= self.day
@@ -575,6 +594,16 @@ class State:  # pylint: disable=too-many-instance-attributes
     def summary_at(self, d: int) -> dict:
         if d >= self.day:
             return self.summary()
+        k = bisect.bisect_right(self._ends, d) - 1
+        if k >= 0:
+            n, xo, dues, pw, pn = self._end_rec[k]
+            j = bisect.bisect_left(dues, d)        # fix-by days before d: overdue on d
+            return {"day": d, "open_exposures": n, "overdue": pn[j], "exploited_open": xo,
+                    "risk": pw[-1] + 4 * pw[j]}
+        return self.summary_walk(d)
+
+    def summary_walk(self, d: int) -> dict:
+        """The past summary from the deployments' snapshots (no end-of-day record before d)."""
         got = self._past.get(d)
         if got is not None:
             return got

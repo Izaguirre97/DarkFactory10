@@ -366,29 +366,39 @@ def complete(plan, state, day: int, stop_at: float | None = None):
     the room left). Past `stop_at` (the plan's own guard) the completion ends."""
     deps = state.deps
     todo = []
+    union: dict = {}                 # (package, running index, advisories) -> closing versions:
+    #                                  deployments that run the same version share them
     for dep in deps.values():
         if not dep.exp or not in_window(dep, day):
             continue
+        if stop_at is not None and time.perf_counter() > stop_at:
+            break
         for pkg, exps in dep.exp_by_pkg.items():
             if plan.done(dep, pkg):
                 continue
             px = plan.px(pkg)
             i = px.idx[dep.packages[pkg][0]]
             mf = px.max_free
-            tg = set()
-            for aid in exps:
-                if mf[aid] > i:
-                    tg.update(closing(px, aid, i))
+            ak = (pkg, i, frozenset(aid for aid in exps if mf[aid] > i))
+            tg = union.get(ak)
+            if tg is None:
+                acc = set()
+                for aid in ak[2]:
+                    acc.update(closing(px, aid, i))
+                tg = union[ak] = tuple(sorted(acc))
             if tg:
-                todo.append((dep, pkg, tuple(sorted(tg))))
+                todo.append((dep, pkg, tg))
     sigs: dict = {}                  # did -> (its upgrades, versions after the plan)
     found: dict = {}                 # (versions, pkg, targets) -> (slots held, room, set or None)
+
+    sig_ids: dict = {}               # versions after the plan -> a number shared by equal ones
 
     def sig(dep):
         g = plan.gen.get(dep.id, 0)
         got = sigs.get(dep.id)
         if got is None or got[0] != g:
-            got = (g, tuple((q, plan.key(dep, q)) for q in sorted(dep.packages)))
+            vs = tuple((q, plan.key(dep, q)) for q in sorted(dep.packages))
+            got = (g, sig_ids.setdefault(vs, len(sig_ids)))
             sigs[dep.id] = got
         return got[1]
     while plan.used < plan.slots:
@@ -551,6 +561,8 @@ def default(state, day: int, slots: int):  # pylint: disable=too-many-locals,too
         return u
 
     set_cache: dict = {}
+    run_key: dict = {}           # did -> number of the versions it runs, once per plan
+    run_ids: dict = {}
     for pkg, ps in by_pkg.items():
         shared = pkg[0] != "plain"
         js = sorted({p.own for p in ps})
@@ -574,7 +586,10 @@ def default(state, day: int, slots: int):  # pylint: disable=too-many-locals,too
                 continue
             if not SETS or late():
                 continue
-            ck = (tuple(sorted(dep.packages.items())), pkg, p.own)
+            vk = run_key.get(dep.id)
+            if vk is None:           # deployments running the same versions share one number
+                vk = run_key[dep.id] = run_ids.setdefault(tuple(sorted(dep.packages.items())), len(run_ids))
+            ck = (vk, pkg, p.own)
             got = set_cache.get(ck)
             if got is None:
                 got = plan.sets(dep, pkg, [p.own], VALUE_CAP, 4)

@@ -296,9 +296,9 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         # plan runs every BURST_EVERY days and on the last day, on the fullest state (the limit job's take is capped)
         if d % 30 == 0:
             say("day", d, "worst plan so far", round(worst, 3))
+        expect(c.call("POST", f"/deployments/dep-{d % DEPS:03}/changes",
+                      {"day": d, "criticality": 1 + d % 5}, "tok-ops"), 200)
         if d % BURST_EVERY and d != DAYS_RUN - 1:
-            expect(c.call("POST", f"/deployments/dep-{d % DEPS:03}/changes",
-                          {"day": d, "criticality": 1 + d % 5}, "tok-ops"), 200, 409)
             continue
         gate.wait(timeout=30)
         t0 = time.monotonic()
