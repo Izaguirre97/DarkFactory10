@@ -28,7 +28,7 @@ def rel(eco, pkg, v, day=0):
 def main():
     expect("reset", "reset", call("POST", "/_test/reset", R), 204)
     expect("eco-bad", "ecosystem 'npm' is 422", rel("npm", "libz", "1.0.0"), 422, "validation_failed")
-    expect("eco-null", "ecosystem null is 422", post("/releases", "F", {"ecosystem": None, "package": "libz", "version": "1.0.0", "day": 0}), 422, "validation_failed")
+    # reading S-2.45: ecosystem null is open and unchecked
     r = rel(None, "libz", "1.0.0")
     check("eco-default", "release without ecosystem is plain", r[0] == 201 and r[1]["release"].get("ecosystem") == "plain", r)
     # versions per ecosystem: valid and invalid
@@ -92,6 +92,8 @@ def main():
     check("yank", "yank 200, names the release", y[0] == 200 and y[1]["yank"] == {"ecosystem": "heron", "package": "libh", "version": "1.0.post1", "day": 2}, y)
     expect("yank-dup", "yank again 409", post("/yanks", "F", {"ecosystem": "heron", "package": "libh", "version": "1.0.post1", "day": 2}), 409, "already_yanked")
     expect("yank-unknown", "unknown release 409", post("/yanks", "F", {"ecosystem": "heron", "package": "libh", "version": "9.9", "day": 2}), 409, "unknown_release")
+    expect("yank-badver", "(reading S-2.46) a yank of a heron non-version is 422", post("/yanks", "F", {"ecosystem": "heron", "package": "libh", "version": "1.0-x", "day": 2}), 422, "validation_failed")
+    expect("yank-long", "(reading S-2.46) a yank of a 65-char version is 422", post("/yanks", "F", {"ecosystem": "crane", "package": "libv", "version": "1." + "a" * 63, "day": 2}), 422, "validation_failed")
     expect("yank-scanner", "scanner cannot yank 403", post("/yanks", "S", {"package": "libz", "version": "1.0.0", "day": 2}), 403, "forbidden")
     y2 = post("/yanks", "F", {"ecosystem": "wren", "package": "libv", "version": "1.4.0+qq", "day": 2})
     check("yank-respelled", "a yank of 1.4.0+qq names 1.4.0 as released", y2[0] == 200 and y2[1]["yank"]["version"] == "1.4.0", y2)

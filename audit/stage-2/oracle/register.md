@@ -9,7 +9,7 @@ Stage 1's register (audit/stage-1/oracle/register.md) continues, with every pack
 - E: a deployment's packages are ordered by (ecosystem, name) as strings.
 - E: /exposures?ecosystem=X filters; any other value is 422. Reading S-2.7: an empty value stays open and unchecked.
 - I: a scan listing the same name in two ecosystems is not a duplicate; the same (ecosystem, name) twice is 422.
-- I: an ecosystem that is not a string (null, a number) is 422.
+- I: an ecosystem that is a number is 422. Reading S-2.45: null stays open and unchecked.
 
 ## Versions
 - E: the version text of each ecosystem; the order of each ecosystem; text that is no version of its ecosystem, or longer than 64 characters, is 422 (release, range, scan).
@@ -29,6 +29,7 @@ Stage 1's register (audit/stage-1/oracle/register.md) continues, with every pack
 - E: POST /yanks (feed): `ecosystem` optional; `version` names a released version (the same version); the answer names the release as released; unknown is 409 unknown_release; a second yank is 409 already_yanked; it takes an Idempotency-Key.
 - E: from the yank on, no plan upgrades to it; a scan may still report it.
 - I: a yank of an unknown package is 409 unknown_release, not 404.
+- R S-2.46: a yank version that is not a version of its ecosystem, or is over 64 characters, is 422 (the body check before the state).
 - O: whether a yank on the day of an existing plan changes that plan: plans are fixed once made.
 
 ## Freezes
