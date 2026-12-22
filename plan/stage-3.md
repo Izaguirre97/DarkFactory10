@@ -23,7 +23,7 @@ S-3.19 | where: planner.py Reqs.broken: only requirements touching an upgraded p
 S-3.20 | where: server.py read(): as_of parsed after limit and after; core.State.as_of_ok: integer 0..day and >= floor, else 422
 S-3.21 | where: core.py State.flush()/touch(): per-deployment snapshots at each day's end (before the first request of a later day); reads bisect them
 S-3.22 | where: core.py list_exposures_at: snapshot exposures with version and via; exploited = exploited_day <= as_of; overdue = as_of > fix_by
-S-3.23 | where: core.py summary_at: counts and risk from the snapshot exposures, crit of that day, weights on as_of (cached per as_of)
+S-3.23 | where: core.py summary_at: counts and risk from the snapshot exposures, crit of that day, weights on as_of (cached per as_of, 256 days)
 S-3.24 | where: server.py read(): deployment_id, team scope, ecosystem, limit, after applied the same with as_of
 S-3.25 | where: server.py read() deployments/*: core.dep_record_at from the snapshot (criticality, windows, packages, last_scan_day)
 S-3.26 | where: core.py: as_of = highest day reads the live state; snapshots only from accepted requests (touch after the stale check)
@@ -57,7 +57,7 @@ Stage 2's design (stdlib, one state lock, journal of keyed answers with group co
 - Requirements: parsed once per release into ((ecosystem, name), lo key, hi key); a deployment's via is recomputed only on its scans (30 packages x 10 requirements, one DFS per top-level package).
 - Rule 3 per deployment: an overlay of post-plan versions and a reverse index of the requirements on each package (built once per overlay change, at most 30 x 10 entries); a single upgrade is checked in O(10 + requirements on it).
 - Sets (rule 4 and the starting policy): breadth-first over sets that mend the first broken requirement, each package at most once, pruned by slots; each search has its own cap of states (4,000) and the plan keeps its own time guard (0.25 s, independent of load), past which the default stops valuing and only completes rule 4 with the first set found.
-- Past reads: each deployment keeps snapshots (criticality, windows, packages, last scan, exposures with version and via), taken lazily at the end of each day it changed (dirty set flushed before the first request of a later day); a read of day D bisects each deployment's snapshot days. The summary of a past day is cached per day (LRU of 64); the live day uses the live summary.
+- Past reads: each deployment keeps snapshots (criticality, windows, packages, last scan, exposures with version and via), taken lazily at the end of each day it changed (dirty set flushed before the first request of a later day); a read of day D bisects each deployment's snapshot days. The summary of a past day is cached per day (256 days kept); the live day uses the live summary.
 - Floor: after a stage-2 import, as_of below the document's highest day is 422; the floor is kept in base.json and in stage-3 exports.
 ## Risks
 <!-- build order by risk: what can fail first -->

@@ -596,7 +596,7 @@ class State:  # pylint: disable=too-many-instance-attributes
                 risk += w
         got = {"day": d, "open_exposures": n, "overdue": overdue, "exploited_open": xo,
                "risk": risk}
-        if len(self._past) >= 64:
+        if len(self._past) >= 256:
             self._past.pop(next(iter(self._past)))
         self._past[d] = got
         return got
