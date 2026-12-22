@@ -23,7 +23,7 @@ GAP_CAP = 60                                                # days looked ahead 
 SEARCH_CAP = 4000                                           # sets tried per search (rule 4)
 VALUE_CAP = 300                                             # sets tried per search (valuing)
 MAX_SET = 8                                                 # upgrades in one set at most
-STOP = float(os.environ.get("PLAN_STOP", "0.5"))            # seconds after which rule 4 stops
+STOP = float(os.environ.get("PLAN_STOP", "0.7"))            # seconds after which rule 4 stops
 
 # The guards count from the request's arrival (set by the server for each request), so the time a
 # plan waits for the state behind other requests counts too: the guard does not depend on the load.
