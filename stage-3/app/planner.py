@@ -66,6 +66,7 @@ class Plan:
         self.out: list = []
         self._px: dict = {}
         self.fresh: list = []         # shared slots taken since last drained: (pkg, index)
+        self._ranges = None           # pkg -> ranges some release places on it (built when needed)
 
     def px(self, pkg):
         got = self._px.get(pkg)
@@ -134,6 +135,32 @@ class Plan:
         ys = px.yset
         return [k for k in range(i + 1, len(px.vers)) if k not in ys]
 
+    def reps(self, pkg, ks: list) -> list:
+        """The oldest of each group of versions in `ks` that rule 3 and the plan cannot tell
+        apart: the same requirements, inside the same ranges that any release places on pkg,
+        covered by the same advisories, and taking a slot or not alike. A set valid with one of
+        a group is valid with its oldest, so a search tries one of each."""
+        if len(ks) < 2:
+            return ks
+        if self._ranges is None:
+            rng: dict = {}
+            for rels in self.state.releases.values():
+                for r in rels.values():
+                    for d, lo, hi in r[3]:
+                        rng.setdefault(d, set()).add((lo, hi))
+            self._ranges = {d: tuple(sorted(v, key=repr)) for d, v in rng.items()}
+        px = self.px(pkg)
+        ranges = self._ranges.get(pkg, ())
+        seen, out = set(), []
+        for k in ks:
+            v = px.vers[k]
+            g = (self.reqs(pkg, v), tuple(inr(v, lo, hi) for lo, hi in ranges),
+                 frozenset(px.covering(k)), self.cost(pkg, k))
+            if g not in seen:
+                seen.add(g)
+                out.append(k)
+        return out
+
     def problem(self, dep, ch: dict):
         """The first requirement of or on a package of `ch` ({pkg: index}) that would not hold
         with dep's plan and ch carried out, as (holder, required, lo, hi), or None."""
@@ -182,9 +209,10 @@ class Plan:
                 opts = []
                 if d in dep.packages and d not in ch and not self.done(dep, d):
                     pxd = self.px(d)
-                    opts += [(d, k) for k in self.newer(dep, d) if inr(pxd.vers[k], lo, hi)]
+                    opts += [(d, k) for k in self.reps(d, [k for k in self.newer(dep, d)
+                                                           if inr(pxd.vers[k], lo, hi)])]
                 if h not in ch and not self.done(dep, h):
-                    opts += [(h, k) for k in self.newer(dep, h)]
+                    opts += [(h, k) for k in self.reps(h, self.newer(dep, h))]
                 for q, k in opts:
                     n = dict(ch)
                     n[q] = k

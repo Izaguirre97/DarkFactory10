@@ -99,6 +99,26 @@ for clients in (8, 29):
     ok(sorted(got) == sorted([("d1", "libz", "2.0.0")] + [("d1", c, "2.0.0") for c in names]),
        f"{size} slots: the set of {size} upgrades {sorted(got)}")
 
+# ---- the largest set where every client has three newer releases alike (and one unlike) ----
+for clients in (12, 29):
+    reset(["d1"])
+    rel("libz", "1.0.0")
+    rel("libz", "2.0.0")
+    names = [f"c{i:02}" for i in range(clients)]
+    for c in names:
+        rel(c, "1.0.0", [rq("libz", None, "2.0.0")])
+        for v in ("2.0.0", "2.1.0", "2.2.0"):
+            rel(c, v, [rq("libz", "2.0.0", None)])
+        rel(c, "3.0.0", [rq("libz", "9.0.0", None)])       # never allowed: libz 9 is not released
+    scan("d1", [("libz", "1.0.0")] + [(c, "1.0.0") for c in names])
+    adv("A", "libz", None, "2.0.0", 90)
+    size = clients + 1
+    ok(plan(0, size - 1) == [], f"choices: {size - 1} slots: no set of {size} fits")
+    got = plan(1, size)
+    ok(len(got) == size and ("d1", "libz", "2.0.0") in got
+       and all(v in ("2.0.0", "2.1.0", "2.2.0") for d, p, v in got if p != "libz"),
+       f"choices: {size} slots: a set of {size} upgrades {sorted(got)}")
+
 # ---- equal versions once the plan moves one deployment, in every reset order ----
 for order in itertools.permutations(["da", "db", "dc"]):
     reset(list(order))
