@@ -179,35 +179,6 @@ class Plan:
                 out.append(k)
         return out
 
-    def skey(self, dep, ch: dict, q, k, base=None):
-        """What a partial set leaves for the search: the packages it moves, each version's cell
-        among the bounds of every range on its package (what any holder's range sees), its
-        covering advisories and slot cost, and per package it does not move the one interval
-        its moved packages' requirements leave (a requirement every version meets leaves
-        none). Partial sets alike in all of it extend the same ways, so a level keeps one of
-        them: the oldest package by package. Built from the key of `ch` without q (`base`),
-        with q moved to index k: (moved entries, {unmoved package: interval}, hashable key)."""
-        moved, cons = (frozenset(), {}) if base is None else (base[0], base[1])
-        px = self.px(q)
-        v = px.vers[k]
-        moved = moved | {(q, bisect.bisect_right(req_bounds(self.state).get(q, ()), v),
-                          self.cost(q, k), frozenset(px.covering(k)))}
-        cons = dict(cons)
-        cons.pop(q, None)                 # q moves: what others required of it is settled now
-        for d, lo, hi in self.reqs(q, v):
-            if d in ch:
-                continue
-            if lo is None and hi is None and d in dep.packages:
-                continue
-            c = cons.get(d)
-            if c is None:
-                cons[d] = (lo, hi)
-            else:
-                clo, chi = c
-                cons[d] = (lo if clo is None or (lo is not None and lo > clo) else clo,
-                           hi if chi is None or (hi is not None and hi < chi) else chi)
-        return moved, cons, (moved, frozenset(cons.items()))
-
     def problem(self, dep, ch: dict):
         """The first requirement of or on a package of `ch` ({pkg: index}) that would not hold
         with dep's plan and ch carried out, as (holder, required, lo, hi), or None."""
@@ -237,13 +208,13 @@ class Plan:
         the first broken requirement (move the required package into the range, or the holder
         to any newer release), each package once: every valid set is reached that way."""
         room = self.slots - self.used
-        level = [({pkg: j}, self.skey(dep, {pkg: j}, pkg, j)) for j in targets]
-        seen = {st[2] for _c, st in level}
+        level = [{pkg: j} for j in targets]
+        seen = {frozenset(c.items()) for c in level}
         tried = 0
         # a set moves each package of the deployment at most once: no size cap below that
         for _size in range(len(dep.packages) if max_size is None else max_size):
-            valid, nxt = [], {}
-            for ch, st in level:
+            valid, nxt = [], []
+            for ch in level:
                 if self.ch_cost(ch) > room:
                     continue
                 pr = self.problem(dep, ch)
@@ -263,22 +234,16 @@ class Plan:
                 for q, k in opts:
                     n = dict(ch)
                     n[q] = k
-                    nst = self.skey(dep, n, q, k, st)
-                    f = nst[2]
-                    if f in seen:
-                        continue
-                    old = nxt.get(f)
-                    if old is None:
+                    f = frozenset(n.items())
+                    if f not in seen:
+                        seen.add(f)
                         tried += 1
-                        nxt[f] = (n, nst)
-                    elif sorted(n.items()) < sorted(old[0].items()):
-                        nxt[f] = (n, nst)   # alike: keep the oldest package by package
+                        nxt.append(n)
             if valid:
                 return valid
             if not nxt:
                 return []
-            seen.update(nxt)
-            level = list(nxt.values())
+            level = nxt
         return []
 
     def add_set(self, dep, ch: dict):
