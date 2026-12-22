@@ -1,7 +1,7 @@
 VERDICT stage 3 rev 8009a0a01d84e338fbfed5ba03359f3080dae9be BLOCK
 
 claimed stage: 3
-audit: none (no AUDIT of 8009a0a within the wait, dfwatch --audit 3 --max 540: timeout after 543 s)
+audit: a568eaf
 counts: no
 readings: S-3.8, S-3.28, S-3.29, S-3.34, S-3.38, S-3.41, S-3.46, S-3.47 (STATUS.md); stage-1 and stage-2 readings carried
 
@@ -71,6 +71,13 @@ F3 (S-2.21, S-3.17)
   versions after the plan, without the packages the deployment already moved, lines 395-431).
 - not run in this fast tier: dflimit 3 with verification/limits-3.txt, the full-volume stage-2 import test; both
   run in the fix round, as the fix touches the planner.
+
+## AUDIT a568eaf, taken in
+- no finding against a statement: nothing to accept or reject. Its checks (probes_s3 61 of 61, probes_s2 72 of 72,
+  in-place starts from 03c738f and 438e7b6, import2 22 of 22, past_keep pass) agree with mine; its rule-4
+  brute-force search covers the specification's example, not sets over 8 upgrades nor deployments with equal
+  versions after the plan, so it does not meet F1-F3.
+- quality ACCEPTABLE (mean 64.15 over 7 cases with a gap; base equal to its baseline on 8 of 8; latency max 0.281 s).
 
 ## Open risks (no failing case; not part of this BLOCK)
 - open: rule 4 ends at PLAN_STOP (0.7 s after the request's arrival) and after SEARCH_CAP sets tried; a plan cut
