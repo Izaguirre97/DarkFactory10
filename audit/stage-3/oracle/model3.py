@@ -21,6 +21,24 @@ from model2 import State, cost, fix_by, inside, keyof, split, up  # noqa: E402
 from orders2 import order  # noqa: E402
 
 
+def base_of(ups):
+    g = {(u["ecosystem"], u["package"], order(u["ecosystem"], u["version"])) for u in ups if u["ecosystem"] != "plain"}
+    return g, sum(u["ecosystem"] == "plain" for u in ups)
+
+
+def cost_with(base, extra):
+    g, n = base
+    new = set()
+    for u in extra:
+        if u["ecosystem"] == "plain":
+            n += 1
+        else:
+            k = (u["ecosystem"], u["package"], order(u["ecosystem"], u["version"]))
+            if k not in g:
+                new.add(k)
+    return len(g) + len(new) + n
+
+
 def needs(s, key, v):
     """What the release of `key` that `v` is the same version as requires: [(dep key, range)]."""
     return s.req.get((key, order(split(key)[0], v)), [])
@@ -32,6 +50,16 @@ def holds(key, v, rng):
 
 def via_of(s, running):
     """{key: sorted top-level package names reaching it}."""
+    ck = (s.relver, tuple(sorted(running.items())))
+    hit = s.viacache.get(ck)
+    if hit is not None:
+        return hit
+    out = _via(s, running)
+    s.viacache[ck] = out
+    return out
+
+
+def _via(s, running):
     edges = {k: [d for d, _ in needs(s, k, v) if d in running] for k, v in running.items()}
     required = {d for ds in edges.values() for d in ds}
     out = {k: set() for k in running}
@@ -70,7 +98,11 @@ class Ref(model2.Ref):
         s = self.s
         s.req = {}
         s.snaps = {}          # day -> snapshot at the end of that day
-        s.snapday = None
+        s.ver = 0
+        s.relver = 0
+        s.viacache = {}
+        s.live = None
+        s.rowcache = {}
 
     # --- snapshots for as_of ---------------------------------------------------------------
     def snap(self):
@@ -90,12 +122,15 @@ class Ref(model2.Ref):
         if isinstance(body, dict) and isinstance(body.get("day"), int) and body["day"] > s.day:
             # the day advances: what stands now is the end of every day before it
             s.snaps[s.day] = self.snap()
+        s.ver += 1
         return super().post(path, token, body, key)
 
     def at(self, day):
         s = self.s
         if day >= s.day:
-            return self.snap()
+            if s.live is None or s.live[0] != s.ver:
+                s.live = (s.ver, self.snap())
+            return s.live[1]
         best = max(d for d in s.snaps if d <= day)
         return s.snaps[best]
 
@@ -116,8 +151,13 @@ class Ref(model2.Ref):
         if parts[0] in ("exposures", "summary"):
             self.calls += 1
             snap = self.at(day)
-            rows = sorted(snap["rows"], key=lambda r: (r[0], r[1]))
-            full = [self.row_at(r, day) for r in rows]
+            ck = (day, id(snap))
+            if ck not in s.rowcache:
+                if len(s.rowcache) > 8:
+                    s.rowcache.clear()
+                rows = sorted(snap["rows"], key=lambda r: (r[0], r[1]))
+                s.rowcache[ck] = (snap, rows, [self.row_at(r, day) for r in rows])
+            _, rows, full = s.rowcache[ck]
             if parts[0] == "summary":
                 risk = 0
                 for r, x in zip(rows, full):
@@ -153,6 +193,9 @@ class Ref(model2.Ref):
             reqs = body.get("requires") or []
             self.s.req[(key, order(eco, body["version"]))] = [(f"{eco}/{r['package']}", r["range"]) for r in reqs]
             resp[1]["release"]["requires"] = copy.deepcopy(reqs)
+            self.s.relver += 1
+            if len(self.s.viacache) > 20000:
+                self.s.viacache.clear()
         return resp
 
 
@@ -190,6 +233,7 @@ def best_set(s, d, a, ups, slots, moved):
         return None
     frontier = [{key: t} for t in closers]
     seen = set()
+    base = base_of(ups)
     for _size in range(1, len(running) + 1):
         found, nxt = [], []
         for chosen in frontier:
@@ -198,7 +242,7 @@ def best_set(s, d, a, ups, slots, moved):
                 continue
             seen.add(fz)
             extra = [up(d, k, v) for k, v in chosen.items()]
-            if cost(ups + extra) > slots:
+            if cost_with(base, extra) > slots:
                 continue
             prob = broken(s, d, ups + extra)
             if prob is None:
@@ -242,11 +286,12 @@ def baseline3(s, day, slots):
             if key in moved.get(d, set()):
                 continue
             eco = split(key)[0]
+            base = base_of(ups)
             for _, t in s.targets(key, s.running[d][key]):
                 if inside(eco, t, s.adv[a]["ranges"]):
                     continue
                 u = up(d, key, t)
-                if cost(ups + [u]) <= slots and broken(s, d, ups + [u]) is None:
+                if cost_with(base, [u]) <= slots and broken(s, d, ups + [u]) is None:
                     ups.append(u)
                     moved.setdefault(d, set()).add(key)
                     added = True
