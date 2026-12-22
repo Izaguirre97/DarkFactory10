@@ -37,6 +37,7 @@ h2{font-size:1.05rem;margin:20px 0 8px}
 .card .k{font-size:.85rem;color:var(--muted)}
 .card .v{font-size:1.4rem;font-weight:700;font-variant-numeric:tabular-nums}
 .g{white-space:nowrap}
+a.more{font-size:.85rem}
 .g:not(:first-child){margin-left:.18em}
 .nw{white-space:nowrap}
 a.l{display:inline-flex;align-items:center;min-height:44px;min-width:44px;color:var(--accent);overflow-wrap:anywhere}
@@ -73,7 +74,7 @@ ul.pk{margin:0;padding-left:1.1rem}
  .card .v{font-size:1.25rem}
  .row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
  .row.head{display:none}
- .row .id{grid-column:1 / -1}
+ .row .id,.row>span:nth-child(2),.row>span:nth-child(3){grid-column:1 / -1}
  .row>span[data-l]::before{content:attr(data-l) ": ";color:var(--muted);font-size:.85rem}
  .btns{flex:1 1 100%}
  .btns button{flex:1}
@@ -100,8 +101,8 @@ ul.pk{margin:0;padding-left:1.1rem}
   <div class="cards">
    <div class="card"><div class="k">Day</div><div class="v" data-testid="summary-day" id="s-day"></div></div>
    <div class="card"><div class="k">Open exposures</div><div class="v" data-testid="summary-open-exposures" id="s-open"></div></div>
-   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div></div>
-   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div></div>
+   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div><a class="l more" href="#/overdue">Which ones</a></div>
+   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div><a class="l more" href="#/exploited">Which ones</a></div>
    <div class="card"><div class="k">Risk (weight today)</div><div class="v" data-testid="summary-risk" id="s-risk"></div></div>
   </div>
   <p class="cmp" id="compare" data-job="compare"></p>
@@ -303,10 +304,17 @@ function route(){
   if((m=/^#\/deployment\/(.+)$/.exec(h))){nav("#/deployments");return deployment(v,decodeURIComponent(m[1]));}
   if((m=/^#\/advisory\/(.+)$/.exec(h))){nav("#/advisories");return advisory(v,decodeURIComponent(m[1]));}
   if((m=/^#\/package\/([^/]+)\/(.+)$/.exec(h))){nav("#/packages");return pkg(v,decodeURIComponent(m[1]),decodeURIComponent(m[2]));}
+  if(h==="#/exploited"||h==="#/overdue"){nav("#/");return marked(v,h.slice(2));}
   if(h==="#/deployments"){nav(h);return listOf(v,"Deployments","deployment",function(x){return [x.deployment_id,x.deployment_id];});}
   if(h==="#/advisories"){nav(h);return listOf(v,"Advisories","advisory",function(x){return [x.advisory_id,x.advisory_id];});}
   if(h==="#/packages"){nav(h);return listOf(v,"Packages","package",function(x){return [x.ecosystem+"/"+x.package,x.ecosystem+" "+x.package];});}
   nav("#/");today(v);
+}
+function marked(v,kind){ // every exploited (or overdue) open exposure, heaviest first
+  v.appendChild(txt("h2",null,kind==="exploited"?"Exploited and open":"Overdue"));
+  var p=txt("div","panel");p.id="detail";v.appendChild(p);
+  if(loadingNote(p))return;
+  exposuresOf(p,all.rows.filter(function(x){return kind==="exploited"?x.exploited:x.overdue;}));
 }
 function today(v){
   v.appendChild(txt("h2",null,"Fix first"));
@@ -386,7 +394,10 @@ $("find").addEventListener("submit",function(e){e.preventDefault();var t=$("find
 $("refresh").addEventListener("click",read);
 $("retry").addEventListener("click",read);
 $("eco").addEventListener("change",function(){if(opened)read();});
-window.addEventListener("hashchange",route);
+window.addEventListener("hashchange",function(){ // a followed link shows its view, in sight
+  route();
+  if(opened)$("views").scrollIntoView({block:"start"});
+});
 })();
 </script>
 </body>
