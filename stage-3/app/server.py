@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import core  # noqa: E402  pylint: disable=wrong-import-position
+import planner  # noqa: E402  pylint: disable=wrong-import-position
 from core import Invalid, Refusal, State  # noqa: E402  pylint: disable=wrong-import-position
 
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -605,6 +606,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _go(self, method):
+        planner.ARRIVAL.t = time.perf_counter()    # the plan's guards count from here
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:

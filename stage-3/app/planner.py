@@ -9,6 +9,7 @@ from __future__ import annotations
 import heapq
 import math
 import os
+import threading
 import time
 
 DEADLINE = float(os.environ.get("PLAN_DEADLINE", "0.25"))   # seconds of the plan's own compute
@@ -22,7 +23,17 @@ GAP_CAP = 60                                                # days looked ahead 
 SEARCH_CAP = 4000                                           # sets tried per search (rule 4)
 VALUE_CAP = 300                                             # sets tried per search (valuing)
 MAX_SET = 8                                                 # upgrades in one set at most
-STOP = float(os.environ.get("PLAN_STOP", "0.6"))            # seconds after which rule 4 stops
+STOP = float(os.environ.get("PLAN_STOP", "0.5"))            # seconds after which rule 4 stops
+
+# The guards count from the request's arrival (set by the server for each request), so the time a
+# plan waits for the state behind other requests counts too: the guard does not depend on the load.
+ARRIVAL = threading.local()
+
+
+def clock_start() -> float:
+    now = time.perf_counter()
+    t = getattr(ARRIVAL, "t", None)
+    return t if t is not None and t <= now else now
 
 
 def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
@@ -453,7 +464,7 @@ def default(state, day: int, slots: int):  # pylint: disable=too-many-locals,too
     left, then units whose slots the plan already holds join for free. Rule 4 is completed at
     the end. Past the plan's own time guard, worth is today's weight, sets are not valued and
     pairs keep their own version."""
-    started = time.perf_counter()
+    started = clock_start()
     advs = state.advisories
     deps = state.deps
     prefix: dict = {}

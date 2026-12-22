@@ -211,6 +211,7 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
     flip = [0]
 
     gate = threading.Barrier(INFLIGHT)     # the 49 workers and the day's plan: 50 in flight
+    done = threading.Barrier(INFLIGHT)     # every answer of the burst is in before the day moves on
 
     def background(cc, w):
         # bursts: once a day the 49 workers and the day's plan are sent together (50 in flight),
@@ -224,6 +225,10 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
                 return
             one(cc, i)
             i += 7
+            try:
+                done.wait(timeout=30)
+            except threading.BrokenBarrierError:
+                return
 
     def one(cc, i):
         d = day[0]
@@ -299,10 +304,12 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         t0 = time.monotonic()
         expect(c.call("POST", "/plans", {"day": d, "slots": 1000}, "tok-ops"), 201)
         worst = max(worst, time.monotonic() - t0)
+        done.wait(timeout=30)
     say("BOUND days", DAYS_RUN if not QUICK else DAYS_RUN)
     say("mixed load seconds", round(time.monotonic() - T1, 1))
     stop.set()
     gate.abort()
+    done.abort()
     for t in workers:
         t.join()
     say("worst plan seen by the client", round(worst, 3))
