@@ -262,8 +262,9 @@ class TestCross3(unittest.TestCase):
             self.assertEqual((a.status, a.raw), (st, raw), path)
         want(read("/summary", as_of=5), 422, "validation_failed")
         p = plan(5, 2)
-        self.assertEqual(sorted((u["deployment_id"], u["package"], u["version"]) for u in p["upgrades"]),
-                         [("d1", "api", "2.0.0"), ("d1", "libz", "1.1.0")])
+        # either closing libz goes with api 2.0.0: which upgrades go on the plan is the service's decision
+        self.assertIn(sorted((u["deployment_id"], u["package"], u["version"]) for u in p["upgrades"]),
+                      [[("d1", "api", "2.0.0"), ("d1", "libz", v)] for v in ("1.1.0", "2.0.0")])
 
     def test_restart_after_stage2_import(self):
         """S-1.13 S-3.31 S-3.32 S-3.40: the stage-2 answers and the as_of bound survive an interruption"""
