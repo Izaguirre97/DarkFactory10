@@ -1,12 +1,12 @@
-# Exposure service — stage 1
+# Exposure service — stage 2
 
 Build and start (no manual setup; the service listens on `$PORT` on all interfaces):
 
 ```sh
-docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 exposure
+docker build -t exposure stage-2 && docker run --rm -e PORT=8080 -p 8080:8080 exposure
 ```
 
-`GET /health` answers 200 once the state on disk has been loaded.
+`GET /health` answers 200 once the state on disk has been loaded. `GET /dashboard` is the operations page (no token; it reads the fleet with the ops token typed into it, from this service only).
 
 ## Settings (environment)
 
@@ -14,9 +14,31 @@ docker build -t exposure stage-1 && docker run --rm -e PORT=8080 -p 8080:8080 ex
 |---|---|---|
 | `PORT` | 8080 | HTTP port, bound on 0.0.0.0 |
 | `DATA_DIR` | `/data` | where the state is kept (inside the container: survives `docker restart`, including a kill) |
-| `POLICY` | (unset: default planner) | `POLICY=baseline` makes `POST /plans` follow the starting policy of §14 exactly; nothing else changes |
+| `POLICY` | (unset: default planner) | `POLICY=baseline` makes `POST /plans` follow the starting policy exactly (§14 with stage 2's changes: ecosystems, slots counted per shared version, no frozen deployment, no yanked release, the oldest closing version that fits the slots, passed over otherwise, walk to the end of the list); nothing else changes |
 
 ## Design notes
+
+Stage 2:
+- Versions: `versions.py` parses each text once into an order key per ecosystem (plain, wren,
+  heron, crane, as the specification orders them); equal keys are the same version. Records keep
+  the text as written (release as released, ranges as published, packages and exposures as the
+  latest scan wrote them, upgrades as the release was released).
+- A package is (ecosystem, name) everywhere; a missing `ecosystem` is `plain`.
+- Slots: upgrades of one wren/heron/crane package to the same version (same key) share a slot;
+  plain upgrades take one each. The default planner plans shared-slot packages as groups (one
+  version, many deployments) worth the sum of their members, takes groups and plain pairs by
+  worth until the slots are used, then lets other deployments join a version whose slot the plan
+  already holds when it gains. A deployment frozen on the plan's day is not a candidate; its
+  wait to the next chance counts the freeze. Yanked releases are never a target.
+- `POST /yanks` (feed, keyed) and `POST /freezes` (team for its own deployments, ops; keyed):
+  an unknown or another team's deployment is 404 after stale_time (reading S-2.31).
+- `GET /exposures?ecosystem=` with an empty value means no filter (reading S-2.7).
+- Import accepts this stage's documents and the stage-1 service's (`exposure-state-1`): its
+  packages are plain, its stored answers repeat byte for byte, and the quarter continues.
+- A keyed 422 now journals the exact text its repeats are compared on, so a body that is not
+  valid UTF-8 compares the same after a restart.
+
+Stage 1:
 
 - Python 3.12 standard library only; no runtime network.
 - Every keyed answer is written to the journal (in the kernel, so a killed process loses

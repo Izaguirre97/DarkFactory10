@@ -8,6 +8,7 @@
 :root{--ink:#14213d;--muted:#4a5568;--line:#cbd2dc;--bg:#f5f7fa;--card:#fff;--accent:#1d4ed8;
 --bad:#9b1c1c;--badbg:#fde8e8;--warn:#8a4b00;--warnbg:#fdf0d5;--ok:#1f5130;--okbg:#e3f3e8}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg)}
 header{background:var(--ink);color:#fff;padding:12px 16px}
 header h1{margin:0;font-size:1.15rem;font-weight:650}
@@ -33,26 +34,34 @@ h2{font-size:1.05rem;margin:20px 0 8px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
 .card .k{font-size:.85rem;color:var(--muted)}
-.card .v{font-size:1.5rem;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.g{margin-left:.18em}
+.card .v{font-size:1.4rem;font-weight:700;font-variant-numeric:tabular-nums}
+.g{white-space:nowrap}
+.g+.g{margin-left:.18em}
+.nw{white-space:nowrap}
+a.l{display:inline-flex;align-items:center;min-height:44px;min-width:44px;color:var(--accent);overflow-wrap:anywhere}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;margin-top:8px}
 .row{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,2fr) minmax(0,1.4fr) 5.5rem 6.5rem;gap:8px;padding:8px 0;border-top:1px solid var(--line);align-items:start}
+[data-testid=exposures]:empty{padding:10px 0;border-top:1px solid var(--line)}
+[data-testid=exposures]:empty::before{content:"Open the fleet to list its exposures.";color:var(--muted)}
+[data-testid=exposures].none:empty::before{content:"No open exposures in this ecosystem."}
 .row.head{border-top:0;font-size:.85rem;color:var(--muted);font-weight:600}
-.row>span{min-width:0;overflow-wrap:anywhere}
+.row>span{min-width:0;overflow-wrap:break-word}
 .row .id a{color:var(--accent)}
 .st{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.85rem;font-weight:650}
 .st-exploited{background:var(--badbg);color:var(--bad)}
 .st-overdue{background:var(--warnbg);color:var(--warn)}
 .st-open{background:var(--okbg);color:var(--ok)}
 ol.rank{margin:0;padding-left:1.4rem}
-ol.rank li{padding:6px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+ol.rank li{padding:4px 0;border-top:1px solid var(--line);overflow-wrap:break-word}
 ol.rank li:first-child{border-top:0}
 .why{color:var(--muted);font-size:.92rem}
-.find{display:flex;gap:8px;flex-wrap:wrap}
+ol.rank .pv{overflow-wrap:break-word}
+.find{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 8px}
 .find input{flex:1 1 200px;min-width:0}
 dl.kv{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:0}
 dl.kv dt{color:var(--muted)}
-dl.kv dd{margin:0;overflow-wrap:anywhere}
+dl.kv dd{margin:0;overflow-wrap:break-word}
+ul.pk{margin:0;padding-left:1.1rem}
 .cmp{font-size:1.05rem}
 .up{color:var(--bad);font-weight:700}.down{color:var(--ok);font-weight:700}
 @media (max-width:640px){
@@ -80,7 +89,6 @@ dl.kv dd{margin:0;overflow-wrap:anywhere}
 <p class="busy" id="busy" role="status" hidden>Reading the fleet…</p>
 <p class="hint" id="hint">Paste the operations token and press Open to read the fleet.</p>
 <div id="fleet" hidden>
- <nav id="nav" aria-label="Views"></nav>
  <section aria-label="Summary">
   <h2 id="sumtitle">Fleet today</h2>
   <div class="cards">
@@ -92,33 +100,37 @@ dl.kv dd{margin:0;overflow-wrap:anywhere}
   </div>
   <p class="cmp" id="compare" data-job="compare"></p>
  </section>
- <section id="view" aria-live="polite"></section>
+</div>
  <section aria-label="Exposures">
-  <h2 id="exptitle">First exposures</h2>
+  <h2 id="exptitle">Exposures</h2>
   <div class="panel">
    <div class="row head" aria-hidden="true"><span>Deployment / advisory</span><span>Package</span><span>Version</span><span>Fix by</span><span>State</span></div>
    <div data-testid="exposures" id="rows"></div>
-   <p class="hint" id="norows" hidden>No open exposures in this ecosystem.</p>
-  </div>
+     </div>
  </section>
+<div id="views" hidden>
+ <nav id="nav" aria-label="Views"></nav>
+ <form class="find" id="find" role="search"><input id="findinput" aria-label="Deployment id" placeholder="find a deployment by id" autocomplete="off" spellcheck="false"><button type="submit" id="findgo">Show</button></form>
+ <section id="view" aria-live="polite"></section>
 </div>
 </main>
 <script>
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id);};
-var seq=0, last=null, all=null, advs={}, deps={}, reading=false, opened=false;
+var seq=0, last=null, all=null, advs={}, deps={}, asked={}, reading=false, opened=false;
 var ECO_LABEL={"":"every ecosystem"};
 function group(el,n){ // a plain decimal integer; long ones grouped by styling, the text unchanged
   el.textContent="";var s=String(n);var head=s.length%3||3;
-  if(s.length<5||!/^[0-9]+$/.test(s)){el.textContent=s;return;}
-  el.appendChild(document.createTextNode(s.slice(0,head)));
-  for(var i=head;i<s.length;i+=3){var g=document.createElement("span");g.className="g";g.textContent=s.slice(i,i+3);el.appendChild(g);}
+  if(!/^[0-9]+$/.test(s)){el.textContent=s;return;}
+  var g=document.createElement("span");g.className="g";g.textContent=s.slice(0,head);el.appendChild(g);
+  for(var i=head;i<s.length;i+=3){el.appendChild(document.createElement("wbr"));g=document.createElement("span");g.className="g";g.textContent=s.slice(i,i+3);el.appendChild(g);}
 }
 function num(n){var sp=document.createElement("span");group(sp,n);return sp;}
 function txt(tag,cls,t){var e=document.createElement(tag);if(cls)e.className=cls;if(t!=null)e.textContent=t;return e;}
 function state(x){return x.exploited?"exploited":(x.overdue?"overdue":"open");}
-function link(href,t){var a=document.createElement("a");a.href=href;a.textContent=t;return a;}
+function link(href,t){var a=document.createElement("a");a.href=href;a.className="l";a.textContent=t;return a;}
+function word(tag,t){var e=document.createElement(tag);e.textContent=t;if(t.length<=24)e.className="nw";return e;}
 function enc(s){return encodeURIComponent(s);}
 function api(path,token){
   return fetch(path,{headers:{"Authorization":"Bearer "+token},cache:"no-store"}).then(function(r){
@@ -130,8 +142,9 @@ function setBusy(on){
   $("open").disabled=on;$("refresh").disabled=on;$("eco").disabled=on;
 }
 function showError(msg){
-  opened=false;all=null;advs={};deps={};
-  $("fleet").hidden=true;$("rows").textContent="";$("view").textContent="";
+  opened=false;all=null;advs={};deps={};asked={};
+  $("fleet").hidden=true;$("views").hidden=true;$("rows").textContent="";$("rows").className="";$("view").textContent="";
+  $("exptitle").textContent="Exposures";
   ["s-day","s-open","s-overdue","s-xo","s-risk"].forEach(function(i){$(i).textContent="";});
   $("error").textContent=msg;$("error").hidden=false;$("fail").hidden=true;$("hint").hidden=true;
 }
@@ -155,7 +168,7 @@ function read(){
     $("error").hidden=true;$("hint").hidden=true;
     var prev=last; last={s:s.body,at:new Date()};
     render(s.body,x.body.exposures,eco,prev);
-    opened=true;$("fleet").hidden=false;
+    opened=true;$("fleet").hidden=false;$("views").hidden=false;
     route();
     deep(token,my);
   },function(){
@@ -185,14 +198,14 @@ function render(s,rows,eco,prev){
     var a=txt("span","id");a.appendChild(link("#/deployment/"+enc(x.deployment_id),x.deployment_id));
     a.appendChild(document.createTextNode(" / "));a.appendChild(link("#/advisory/"+enc(x.advisory_id),x.advisory_id));
     row.appendChild(a);
-    var p=txt("span",null,x.ecosystem+" "+x.package);p.setAttribute("data-testid",id+"-package");p.setAttribute("data-l","Package");row.appendChild(p);
-    var v=txt("span",null,x.version);v.setAttribute("data-testid",id+"-version");v.setAttribute("data-l","Version");row.appendChild(v);
+    var p=word("span",x.ecosystem+" "+x.package);p.setAttribute("data-testid",id+"-package");p.setAttribute("data-l","Package");row.appendChild(p);
+    var v=word("span",x.version);v.setAttribute("data-testid",id+"-version");v.setAttribute("data-l","Version");row.appendChild(v);
     var f=txt("span",null,String(x.fix_by));f.setAttribute("data-testid",id+"-due");f.setAttribute("data-l","Fix by");row.appendChild(f);
     var st=state(x);var w=txt("span");w.setAttribute("data-l","State");
     var b=txt("span","st st-"+st,st);b.setAttribute("data-testid",id+"-state");w.appendChild(b);row.appendChild(w);
     box.appendChild(row);
   });
-  $("norows").hidden=rows.length>0;
+  box.className=rows.length?"":"none";
 }
 // ---- every record, read after the required part, a few requests at a time ----
 var PAGE_CAP=40; // pages of 500: what the views rank is drawn from at most 20000 exposures
@@ -251,13 +264,17 @@ function loadingNote(el){
   else if(all.partial)el.appendChild(txt("p","hint","Drawn from the first "+all.rows.length+" exposures the service lists."));
   return false;
 }
-function item(ol,x,extra){
+function item(ol,x,advFirst){
   var li=document.createElement("li");
-  li.appendChild(link("#/deployment/"+enc(x.deployment_id),x.deployment_id));
-  li.appendChild(document.createTextNode(" — "+x.ecosystem+" "+x.package+" "+x.version+", advisory "));
-  li.appendChild(link("#/advisory/"+enc(x.advisory_id),x.advisory_id));
+  var dl=link("#/deployment/"+enc(x.deployment_id),x.deployment_id),al=link("#/advisory/"+enc(x.advisory_id),x.advisory_id);
+  var t=txt("div","t");
+  if(advFirst){t.appendChild(document.createTextNode("Advisory "));t.appendChild(al);t.appendChild(document.createTextNode(" on "));t.appendChild(dl);}
+  else{t.appendChild(dl);t.appendChild(document.createTextNode(", advisory "));t.appendChild(al);}
+  li.appendChild(t);
+  var pv=txt("div","pv");pv.appendChild(word("span",x.ecosystem+" "+x.package));
+  pv.appendChild(document.createTextNode(" at "));pv.appendChild(word("span",x.version));li.appendChild(pv);
   li.appendChild(document.createElement("br"));
-  li.appendChild(txt("span","why",extra||why(x)));ol.appendChild(li);
+  li.appendChild(txt("div","why",why(x)));ol.appendChild(li);
 }
 var VIEWS=[["#/","Today"],["#/deployments","Deployments"],["#/advisories","Advisories"],["#/packages","Packages"]];
 function nav(cur){
@@ -278,24 +295,19 @@ function route(){
 }
 function today(v){
   v.appendChild(txt("h2",null,"Fix first"));
-  var p1=txt("div","panel");v.appendChild(p1);
+  var p1=txt("div","panel");p1.id="fixfirst";v.appendChild(p1);
   if(!loadingNote(p1)){
     var rows=all.rows.slice().sort(function(a,b){return weight(b)-weight(a)||(a.fix_by-b.fix_by)||(a.deployment_id<b.deployment_id?-1:1);});
     if(!rows.length)p1.appendChild(txt("p","hint","Nothing to fix: no open exposures."));
     else{p1.appendChild(txt("p","why","Ranked by weight today: severity × criticality, ×10 when exploited, ×5 when overdue."));var ol=txt("ol","rank");rows.slice(0,5).forEach(function(x){item(ol,x);});p1.appendChild(ol);}
   }
   v.appendChild(txt("h2",null,"Falls due next"));
-  var p2=txt("div","panel");v.appendChild(p2);
+  var p2=txt("div","panel");p2.id="duesoon";v.appendChild(p2);
   if(!loadingNote(p2)){
     var soon=all.rows.filter(function(x){return !x.overdue;}).sort(function(a,b){return a.fix_by-b.fix_by||(a.deployment_id<b.deployment_id?-1:1);});
     if(!soon.length)p2.appendChild(txt("p","hint","No open exposure is still within its fix-by day."));
     else{var ol2=txt("ol","rank");soon.slice(0,5).forEach(function(x){item(ol2,x);});p2.appendChild(ol2);}
   }
-  v.appendChild(txt("h2",null,"Find a deployment"));
-  var f=txt("form","find");var inp=document.createElement("input");inp.id="findinput";inp.setAttribute("aria-label","Deployment id");inp.placeholder="deployment id, as d1";
-  var go=txt("button",null,"Show");go.type="submit";f.appendChild(inp);f.appendChild(go);
-  f.addEventListener("submit",function(e){e.preventDefault();if(inp.value.trim())location.hash="#/deployment/"+enc(inp.value.trim());});
-  v.appendChild(f);
 }
 function listOf(v,title,kind,keyf){
   v.appendChild(txt("h2",null,title+" with open exposures"));
@@ -313,30 +325,32 @@ function listOf(v,title,kind,keyf){
     var w=txt("span","why",g.n+" open exposure"+(g.n===1?"":"s")+(g.x?", "+g.x+" exploited":"")+", weight ");w.appendChild(num(g.w));li.appendChild(w);ol.appendChild(li);});
   p.appendChild(ol);
 }
-function exposuresOf(p,rows){
+function exposuresOf(p,rows,advFirst){
   if(!rows.length){p.appendChild(txt("p","hint","No open exposures."));return;}
-  var ol=txt("ol","rank");rows.slice().sort(function(a,b){return weight(b)-weight(a);}).forEach(function(x){item(ol,x);});p.appendChild(ol);
+  var ol=txt("ol","rank");rows.slice().sort(function(a,b){return weight(b)-weight(a);}).forEach(function(x){item(ol,x,advFirst);});p.appendChild(ol);
 }
 function deployment(v,id){
   v.appendChild(txt("h2",null,"Deployment "+id));
-  var p=txt("div","panel");v.appendChild(p);
+  var p=txt("div","panel");p.id="detail";v.appendChild(p);
   var d=deps[id];
-  if(d===undefined){deps[id]=null;api("/deployments/"+enc(id),$("token").value).then(function(r){if(r.status===200&&r.body){deps[id]=r.body.deployment;}else{deps[id]=false;}route();});p.appendChild(txt("p","busy","Reading deployment "+id+"…"));return;}
+  if(!d&&d!==false&&!asked["d"+id]){asked["d"+id]=1;api("/deployments/"+enc(id),$("token").value).then(function(r){if(r.status===200&&r.body){deps[id]=r.body.deployment;}else{deps[id]=false;}route();});p.appendChild(txt("p","busy","Reading deployment "+id+"…"));return;}
   if(d===false){p.appendChild(txt("p","hint","The service knows no deployment "+id+"."));return;}
   if(d){var kv=txt("dl","kv");
     [["Team",d.team_id],["Criticality",String(d.criticality)],["Windows",d.windows.slice().sort().map(function(w){return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][w]+" ("+w+")";}).join(", ")],
-     ["Last scan",d.last_scan_day==null?"never":"day "+d.last_scan_day],["Packages",d.packages.length?d.packages.map(function(q){return q.ecosystem+" "+q.package+" "+q.version;}).join("; "):"none"]]
-     .forEach(function(r){kv.appendChild(txt("dt",null,r[0]));kv.appendChild(txt("dd",null,r[1]));});p.appendChild(kv);}
+     ["Last scan",d.last_scan_day==null?"never":"day "+d.last_scan_day],["Packages",null]]
+     .forEach(function(r){kv.appendChild(txt("dt",null,r[0]));var dd=txt("dd",null,r[1]);
+       if(r[1]===null){if(!d.packages.length)dd.textContent="none";else{d.packages.forEach(function(q){var li=txt("div","pkl");li.appendChild(word("span",q.ecosystem+" "+q.package));li.appendChild(document.createTextNode(" at "));li.appendChild(word("span",q.version));dd.appendChild(li);});}}
+       kv.appendChild(dd);});p.appendChild(kv);}
   else p.appendChild(txt("p","busy","Reading deployment "+id+"…"));
   if(loadingNote(p))return;
   p.appendChild(txt("h2",null,"Its open exposures"));
-  exposuresOf(p,all.rows.filter(function(x){return x.deployment_id===id;}));
+  exposuresOf(p,all.rows.filter(function(x){return x.deployment_id===id;}),true);
 }
 function advisory(v,id){
   v.appendChild(txt("h2",null,"Advisory "+id));
-  var p=txt("div","panel");v.appendChild(p);
+  var p=txt("div","panel");p.id="detail";v.appendChild(p);
   var a=advs[id];
-  if(a===undefined){advs[id]=null;api("/advisories/"+enc(id),$("token").value).then(function(r){advs[id]=(r.status===200&&r.body)?r.body.advisory:false;route();});p.appendChild(txt("p","busy","Reading advisory "+id+"…"));return;}
+  if(!a&&a!==false&&!asked["a"+id]){asked["a"+id]=1;api("/advisories/"+enc(id),$("token").value).then(function(r){advs[id]=(r.status===200&&r.body)?r.body.advisory:false;route();});p.appendChild(txt("p","busy","Reading advisory "+id+"…"));return;}
   if(a===false){p.appendChild(txt("p","hint","The service knows no advisory "+id+"."));return;}
   if(a){var kv=txt("dl","kv");
     [["Package",a.ecosystem+" "+a.package],["Severity",String(a.severity)],["Likelihood",String(a.likelihood)],["Published","day "+a.published_day],
@@ -348,11 +362,12 @@ function advisory(v,id){
 }
 function pkg(v,eco,name){
   v.appendChild(txt("h2",null,"Package "+eco+" "+name));
-  var p=txt("div","panel");v.appendChild(p);
+  var p=txt("div","panel");p.id="detail";v.appendChild(p);
   if(loadingNote(p))return;
   exposuresOf(p,all.rows.filter(function(x){return x.ecosystem===eco&&x.package===name;}));
 }
 $("form").addEventListener("submit",function(e){e.preventDefault();read();});
+$("find").addEventListener("submit",function(e){e.preventDefault();var t=$("findinput").value.trim();if(t)location.hash="#/deployment/"+enc(t);});
 $("refresh").addEventListener("click",read);
 $("retry").addEventListener("click",read);
 $("eco").addEventListener("change",function(){if(opened)read();});
