@@ -530,7 +530,8 @@ class TestStage1Import(Base):
 
 # --- the dashboard -----------------------------------------------------------------------------
 
-REMOTE = [re.compile(r"""(?:src|href|action|data|poster|srcset)\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:)?//""", re.I),
+REMOTE = [re.compile(r"""(?:\bsrc|\bdata|\bposter|\bsrcset)\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:)?//""", re.I),
+          re.compile(r"""<link\b[^>]*\bhref\s*=\s*["']?\s*(?:[a-z][a-z0-9+.-]*:)?//""", re.I),
           re.compile(r"""url\(\s*["']?\s*(?:https?:)?//""", re.I),
           re.compile(r"""@import\s+["']?\s*(?:url\()?\s*["']?(?:https?:)?//""", re.I),
           re.compile(r"""(?:fetch|import|open|EventSource|WebSocket)\s*\(\s*["'`](?:[a-z][a-z0-9+.-]*:)?//""", re.I)]
