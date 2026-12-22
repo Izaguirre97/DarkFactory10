@@ -129,8 +129,6 @@ class Journal:
                 data = f.read()
         except FileNotFoundError:
             return stored, b""
-        if stored.get("v") != 2:           # a stage 1 data folder: one entry per line, answer inside
-            return stored, stage1_text(data)
         good = whole_records(data)
         if good < len(data):           # a torn last record: its answer was never sent
             with open(path, "r+b") as f:
@@ -158,7 +156,7 @@ class Journal:
             os.fsync(f.fileno())
         tmpb = self.base + ".tmp"
         with open(tmpb, "wb") as f:
-            f.write(canon({"reset": reset, "journal": name, "v": 2}).encode())
+            f.write(canon({"reset": reset, "journal": name}).encode())
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmpb, self.base)
@@ -201,18 +199,6 @@ def whole_records(data: bytes) -> int:
     return end
 
 
-def stage1_entry(e) -> bytes:
-    """A stage 1 journal entry (the answer inside it) as a record of this journal."""
-    h = {k: v for k, v in e.items() if k != "a"}
-    return canon(h).encode() + b"\n" + canon(e["a"]).encode() + b"\n"
-
-
-def stage1_text(data: bytes) -> bytes:
-    """The records of a stage 1 journal file (whole lines only: a torn last line was never
-    answered)."""
-    return b"".join(stage1_entry(loads(line)) for line in data.split(b"\n")[:-1])
-
-
 def records(text: bytes):
     """(header dict, answer bytes) of each record of a journal text."""
     lines = text.split(b"\n")
@@ -236,8 +222,6 @@ class Service:
         else:
             self.reset_body = stored["reset"]
             self.state = self.replay(self.reset_body, text)
-            if stored.get("v") != 2:       # taken over from stage 1 in place: now this format
-                self.journal.rebase(self.reset_body, text)
         self.start_export(self.reset_body, text)
 
     # ---- what an export carries ----
@@ -507,7 +491,11 @@ class Service:
                 or not hmac.compare_digest(doc["tag"], tag_of(doc["reset"], doc["entries"])):
             raise Invalid("not a document this service produced")
         core.validate_reset(doc["reset"])
-        return doc["reset"], b"".join(stage1_entry(e) for e in doc["entries"]), None, None
+        parts = []
+        for e in doc["entries"]:
+            h = {k: v for k, v in e.items() if k != "a"}
+            parts.append(canon(h).encode() + b"\n" + canon(e["a"]).encode() + b"\n")
+        return doc["reset"], b"".join(parts), None, None
 
 class RawJSON(bytes):
     """An answer already encoded as JSON."""

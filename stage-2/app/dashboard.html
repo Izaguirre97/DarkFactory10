@@ -37,7 +37,6 @@ h2{font-size:1.05rem;margin:20px 0 8px}
 .card .k{font-size:.85rem;color:var(--muted)}
 .card .v{font-size:1.4rem;font-weight:700;font-variant-numeric:tabular-nums}
 .g{white-space:nowrap}
-a.more{font-size:.85rem}
 .g:not(:first-child){margin-left:.18em}
 .nw{white-space:nowrap}
 a.l{display:inline-flex;align-items:center;min-height:44px;min-width:44px;color:var(--accent);overflow-wrap:anywhere}
@@ -58,8 +57,6 @@ ol.rank{margin:0;padding-left:1.4rem}
 ol.rank li{padding:4px 0;border-top:1px solid var(--line);overflow-wrap:break-word}
 ol.rank li:first-child{border-top:0}
 .why{color:var(--muted);font-size:.92rem}
-table.teams{width:100%;border-collapse:collapse}table.teams th,table.teams td{text-align:left;vertical-align:top;padding:8px 6px;border-top:1px solid var(--line);font-variant-numeric:tabular-nums;white-space:nowrap}table.teams th:first-child,table.teams td:first-child{white-space:normal;overflow-wrap:anywhere;width:40%}table.teams .sub{display:block;overflow-wrap:normal;word-break:normal}table.teams tfoot th,table.teams tfoot td{font-weight:700;border-top:2px solid var(--line)}.tablewrap{overflow-x:auto}
-@media (max-width:640px){table.teams thead{display:none}table.teams tr{display:block;border-top:1px solid var(--line);padding:6px 0}table.teams th,table.teams td{display:inline-block;border:0;padding:2px 0;width:50%;box-sizing:border-box}table.teams th:first-child,table.teams td:first-child{display:block;width:100%}table.teams td[data-l]::before{content:attr(data-l);display:block;color:var(--muted);font-size:.85rem}}
 ol.rank .pv{overflow-wrap:break-word}
 .find{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 8px}
 .find input{flex:1 1 200px;min-width:0}
@@ -76,7 +73,7 @@ ul.pk{margin:0;padding-left:1.1rem}
  .card .v{font-size:1.25rem}
  .row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
  .row.head{display:none}
- .row .id,.row>span:nth-child(2),.row>span:nth-child(3){grid-column:1 / -1}
+ .row .id{grid-column:1 / -1}
  .row>span[data-l]::before{content:attr(data-l) ": ";color:var(--muted);font-size:.85rem}
  .btns{flex:1 1 100%}
  .btns button{flex:1}
@@ -103,8 +100,8 @@ ul.pk{margin:0;padding-left:1.1rem}
   <div class="cards">
    <div class="card"><div class="k">Day</div><div class="v" data-testid="summary-day" id="s-day"></div></div>
    <div class="card"><div class="k">Open exposures</div><div class="v" data-testid="summary-open-exposures" id="s-open"></div></div>
-   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div><a class="l more" href="#/overdue">Which ones</a></div>
-   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div><a class="l more" href="#/exploited">Which ones</a></div>
+   <div class="card"><div class="k">Overdue</div><div class="v" data-testid="summary-overdue" id="s-overdue"></div></div>
+   <div class="card"><div class="k">Exploited and open</div><div class="v" data-testid="summary-exploited-open" id="s-xo"></div></div>
    <div class="card"><div class="k">Risk (weight today)</div><div class="v" data-testid="summary-risk" id="s-risk"></div></div>
   </div>
   <p class="cmp" id="compare" data-job="compare"></p>
@@ -294,7 +291,7 @@ function item(ol,x,advFirst){
   li.appendChild(document.createElement("br"));
   li.appendChild(txt("div","why",why(x)));ol.appendChild(li);
 }
-var VIEWS=[["#/","Today"],["#/teams","Teams"],["#/deployments","Deployments"],["#/advisories","Advisories"],["#/packages","Packages"]];
+var VIEWS=[["#/","Today"],["#/deployments","Deployments"],["#/advisories","Advisories"],["#/packages","Packages"]];
 function nav(cur){
   var n=$("nav");n.textContent="";
   VIEWS.forEach(function(v){var a=link(v[0],v[1]);if(v[0]===cur)a.setAttribute("aria-current","page");n.appendChild(a);});
@@ -303,22 +300,13 @@ function route(){
   if(!opened)return;
   var h=location.hash||"#/",v=$("view");v.textContent="";
   var m;
-  if((m=/^#\/team\/(.+)$/.exec(h))){nav("#/teams");return team(v,decodeURIComponent(m[1]));}
-  if(h==="#/teams"){nav(h);return teams(v);}
   if((m=/^#\/deployment\/(.+)$/.exec(h))){nav("#/deployments");return deployment(v,decodeURIComponent(m[1]));}
   if((m=/^#\/advisory\/(.+)$/.exec(h))){nav("#/advisories");return advisory(v,decodeURIComponent(m[1]));}
   if((m=/^#\/package\/([^/]+)\/(.+)$/.exec(h))){nav("#/packages");return pkg(v,decodeURIComponent(m[1]),decodeURIComponent(m[2]));}
-  if(h==="#/exploited"||h==="#/overdue"){nav("#/");return marked(v,h.slice(2));}
   if(h==="#/deployments"){nav(h);return listOf(v,"Deployments","deployment",function(x){return [x.deployment_id,x.deployment_id];});}
   if(h==="#/advisories"){nav(h);return listOf(v,"Advisories","advisory",function(x){return [x.advisory_id,x.advisory_id];});}
   if(h==="#/packages"){nav(h);return listOf(v,"Packages","package",function(x){return [x.ecosystem+"/"+x.package,x.ecosystem+" "+x.package];});}
   nav("#/");today(v);
-}
-function marked(v,kind){ // every exploited (or overdue) open exposure, heaviest first
-  v.appendChild(txt("h2",null,kind==="exploited"?"Exploited and open":"Overdue"));
-  var p=txt("div","panel");p.id="detail";v.appendChild(p);
-  if(loadingNote(p))return;
-  exposuresOf(p,all.rows.filter(function(x){return kind==="exploited"?x.exploited:x.overdue;}));
 }
 function today(v){
   v.appendChild(txt("h2",null,"Fix first"));
@@ -335,52 +323,6 @@ function today(v){
     if(!soon.length)p2.appendChild(txt("p","hint","No open exposure is still within its fix-by day."));
     else{var ol2=txt("ol","rank");soon.slice(0,5).forEach(function(x){item(ol2,x);});p2.appendChild(ol2);}
   }
-}
-function teamOf(x){var d=deps[x.deployment_id];return d?d.team_id:null;}
-function teamRows(){ // every exposure read, grouped by the team of its deployment
-  var agg={},unknown=0;
-  all.rows.forEach(function(x){var t=teamOf(x);if(t==null){unknown++;return;}
-    var g=agg[t]||(agg[t]={k:t,n:0,o:0,x:0,w:0,deps:{}});g.n++;if(x.overdue)g.o++;if(x.exploited)g.x++;g.w+=weight(x);g.deps[x.deployment_id]=1;});
-  return {list:Object.keys(agg).map(function(k){return agg[k];}).sort(function(a,b){return b.w-a.w||b.o-a.o||(a.k<b.k?-1:1);}),unknown:unknown};
-}
-function teams(v){
-  v.appendChild(txt("h2",null,"Teams by risk today"));
-  var p=txt("div","panel");v.appendChild(p);
-  if(loadingNote(p))return;
-  var r=teamRows();
-  if(r.unknown)p.appendChild(txt("p","busy","Reading the deployments of "+r.unknown+" exposure"+(r.unknown===1?"":"s")+"…"));
-  if(!r.list.length){p.appendChild(txt("p","hint","No team has an open exposure."));return;}
-  p.appendChild(txt("p","why","Each team's open, overdue and exploited exposures and their summed weight, highest first. The last line adds them up against the summary."));
-  var tb=txt("table","teams"),hd=document.createElement("tr");
-  ["Team","Open","Overdue","Exploited","Weight"].forEach(function(h){hd.appendChild(txt("th",null,h));});
-  var th=document.createElement("thead");th.appendChild(hd);tb.appendChild(th);var body=document.createElement("tbody");
-  var tot={n:0,o:0,x:0,w:0};
-  r.list.forEach(function(g){var tr=document.createElement("tr");var c=document.createElement("td");c.appendChild(link("#/team/"+enc(g.k),g.k));
-    var nd=Object.keys(g.deps).length,risk=last&&last.s.risk?Math.round(100*g.w/last.s.risk):0;
-    c.appendChild(txt("span","why sub",nd+" deployment"+(nd===1?"":"s")+", "+risk+"% of risk"));tr.appendChild(c);
-    [[g.n,"Open"],[g.o,"Overdue"],[g.x,"Exploited"],[g.w,"Weight"]].forEach(function(n){var td=document.createElement("td");td.setAttribute("data-l",n[1]);td.appendChild(num(n[0]));tr.appendChild(td);});
-    tot.n+=g.n;tot.o+=g.o;tot.x+=g.x;tot.w+=g.w;body.appendChild(tr);});
-  tb.appendChild(body);
-  var ft=document.createElement("tfoot"),tr=document.createElement("tr");tr.appendChild(txt("th",null,"Total"));
-  [[tot.n,"Open"],[tot.o,"Overdue"],[tot.x,"Exploited"],[tot.w,"Weight"]].forEach(function(n){var td=document.createElement("td");td.setAttribute("data-l",n[1]);td.appendChild(num(n[0]));tr.appendChild(td);});
-  var s=last?last.s:null,ok=s&&!all.partial&&!r.unknown&&tot.n===s.open_exposures&&tot.o===s.overdue&&tot.x===s.exploited_open&&tot.w===s.risk;
-  ft.appendChild(tr);tb.appendChild(ft);
-  var wrap=txt("div","tablewrap");wrap.appendChild(tb);p.appendChild(wrap);
-  p.appendChild(txt("p","why",ok?"The totals match the summary above.":(r.unknown||all.partial?"Totals cover the exposures read so far.":"The totals differ from the summary: press Refresh.")));
-}
-function team(v,id){
-  v.appendChild(txt("h2",null,"Team "+id));
-  var p=txt("div","panel");v.appendChild(p);
-  if(loadingNote(p))return;
-  var mine=all.rows.filter(function(x){return teamOf(x)===id;});
-  var ds={};mine.forEach(function(x){ds[x.deployment_id]=(ds[x.deployment_id]||0)+weight(x);});
-  var o=mine.filter(function(x){return x.overdue;}).length,xx=mine.filter(function(x){return x.exploited;}).length,w=mine.reduce(function(a,x){return a+weight(x);},0);
-  var line=txt("p","why",mine.length+" open exposure"+(mine.length===1?"":"s")+", "+o+" overdue, "+xx+" exploited, weight ");line.appendChild(num(w));p.appendChild(line);
-  var keys=Object.keys(ds).sort(function(a,b){return ds[b]-ds[a]||(a<b?-1:1);});
-  if(keys.length){p.appendChild(txt("h2",null,"Its deployments, by weight"));var ol=txt("ol","rank");
-    keys.forEach(function(k){var li=document.createElement("li");li.appendChild(link("#/deployment/"+enc(k),k));var s2=txt("span","why"," weight ");s2.appendChild(num(ds[k]));li.appendChild(s2);ol.appendChild(li);});p.appendChild(ol);}
-  p.appendChild(txt("h2",null,"Its open exposures"));
-  exposuresOf(p,mine);
 }
 function listOf(v,title,kind,keyf){
   v.appendChild(txt("h2",null,title+" with open exposures"));
@@ -444,10 +386,7 @@ $("find").addEventListener("submit",function(e){e.preventDefault();var t=$("find
 $("refresh").addEventListener("click",read);
 $("retry").addEventListener("click",read);
 $("eco").addEventListener("change",function(){if(opened)read();});
-window.addEventListener("hashchange",function(){ // a followed link shows its view, in sight
-  route();
-  if(opened)$("views").scrollIntoView({block:"start"});
-});
+window.addEventListener("hashchange",route);
 })();
 </script>
 </body>
