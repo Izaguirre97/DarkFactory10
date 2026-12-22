@@ -159,6 +159,7 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
               for p in pk for k in range(RELS_PER)])
     print("BOUND packages", PKGS, flush=True)
     print("BOUND releases", PKGS * RELS_PER, flush=True)
+    print("BOUND requires", max(len(needs(p, 0)) for p in hot), flush=True)
     # every deployment runs the 30 advised packages at 1.0.0
     scan = [P(p, 0) for p in hot]
     parallel([lambda cc, d=d: expect(cc.call("POST", f"/deployments/dep-{d:03}/scans", {"day": 0, "packages": scan}, "tok-scan"), 200)
