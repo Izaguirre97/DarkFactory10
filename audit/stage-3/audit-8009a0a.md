@@ -44,7 +44,9 @@ Against my references: the product loses less than my group3 reference on every 
 
 So group3 does not show an avoidable share. The product values the expected exploit, which group3 does not. A reference that knows the whole case (the true exploit days and later releases) is my next step for the diagnosis. Until then I name no avoidable share.
 
-Quick reading of this READY (receipt of the message tool): quoted below once signed.
+Quick reading of this READY (receipt of the message tool):
+
+STATUS ok ACCEPTABLE cases 2 direction min limit 1s
 
 ## Interface
 
