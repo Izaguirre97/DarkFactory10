@@ -179,34 +179,6 @@ class Plan:
                 out.append(k)
         return out
 
-    def skey(self, dep, ch: dict):
-        """What a partial set leaves for the search: the packages it moves, each version's cell
-        among the bounds of every range on its package (what any holder's range sees), its
-        covering advisories and slot cost, and per package it does not move the one interval
-        its moved packages' requirements leave (a requirement every version meets leaves
-        none). Partial sets alike in all of it extend the same ways, so a level keeps one of
-        them: the oldest package by package."""
-        bounds = req_bounds(self.state)
-        moved, cons = [], {}
-        for q, k in ch.items():
-            px = self.px(q)
-            v = px.vers[k]
-            moved.append((q, bisect.bisect_right(bounds.get(q, ()), v), self.cost(q, k),
-                          frozenset(px.covering(k))))
-            for d, lo, hi in self.reqs(q, v):
-                if d in ch:
-                    continue
-                if lo is None and hi is None and d in dep.packages:
-                    continue
-                c = cons.get(d)
-                if c is None:
-                    cons[d] = (lo, hi)
-                else:
-                    clo, chi = c
-                    cons[d] = (lo if clo is None or (lo is not None and lo > clo) else clo,
-                               hi if chi is None or (hi is not None and hi < chi) else chi)
-        return frozenset(moved), frozenset(cons.items())
-
     def problem(self, dep, ch: dict):
         """The first requirement of or on a package of `ch` ({pkg: index}) that would not hold
         with dep's plan and ch carried out, as (holder, required, lo, hi), or None."""
@@ -237,11 +209,11 @@ class Plan:
         to any newer release), each package once: every valid set is reached that way."""
         room = self.slots - self.used
         level = [{pkg: j} for j in targets]
-        seen = {self.skey(dep, c) for c in level}
+        seen = {frozenset(c.items()) for c in level}
         tried = 0
         # a set moves each package of the deployment at most once: no size cap below that
         for _size in range(len(dep.packages) if max_size is None else max_size):
-            valid, nxt = [], {}
+            valid, nxt = [], []
             for ch in level:
                 if self.ch_cost(ch) > room:
                     continue
@@ -262,21 +234,16 @@ class Plan:
                 for q, k in opts:
                     n = dict(ch)
                     n[q] = k
-                    f = self.skey(dep, n)
-                    if f in seen:
-                        continue
-                    old = nxt.get(f)
-                    if old is None:
+                    f = frozenset(n.items())
+                    if f not in seen:
+                        seen.add(f)
                         tried += 1
-                        nxt[f] = n
-                    elif sorted(n.items()) < sorted(old.items()):
-                        nxt[f] = n          # alike: keep the oldest package by package
+                        nxt.append(n)
             if valid:
                 return valid
             if not nxt:
                 return []
-            seen.update(nxt)
-            level = list(nxt.values())
+            level = nxt
         return []
 
     def add_set(self, dep, ch: dict):
