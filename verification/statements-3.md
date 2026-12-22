@@ -47,6 +47,8 @@ S-3.7 | implied | A requirement on a package the deployment does not run does no
 S-3.8 | open | A requirement entry carrying "ecosystem" (equal to the release's, or another): accepted or 422 validation_failed. The text says each names a package "of the same ecosystem"; it shows no ecosystem field in an entry.
 S-3.9 | implied | A release with requires is answered with the requires as given (ranges as written, in the order given); a repeat of it with the same Idempotency-Key answers the same.
 
+S-3.41 | open | "requires": null on a release: the same as absent (201, requires []) or a wrong type (422 validation_failed). The text says only "A release without requires requires nothing".
+S-3.42 | implied | A field other than package and range in a requirement, or other than introduced and fixed in its range, or a missing package or range, is 422 validation_failed (§4, unknown or missing field); the release record keeps requires in the order given with each bound as written.
 area: top-level packages
 new via: the "via" field of every exposure (top-level packages that reach the exposure's package)
 S-3.10 | explicit | A package a deployment runs is top-level when no other package the deployment runs requires it (whether or not the requirement holds).
@@ -54,6 +56,7 @@ S-3.11 | explicit | Every exposure gains "via": the top-level packages from whic
 S-3.12 | explicit | via names each by package name, in package order (as a string), without repeats; it is [] when no top-level package reaches it (as in a cycle of requirements with nothing above it).
 S-3.13 | implied | Requirements follow within one ecosystem only: a wren app requiring libz reaches wren libz, never crane libz on the same deployment; via follows what the deployment's latest scan reports it runs.
 
+S-3.43 | implied | A change of via (a later scan adds or drops a requiring package) neither opens nor closes the exposure: its opened_day and fix_by stay.
 area: plans
 new requirement_sets: plans keep requirements: a deployment's upgrades are carried out together and every requirement of or on an upgraded package holds after
 S-3.14 | explicit | Rule 3 gains: after a deployment's upgrades in a plan are carried out together, every requirement of an upgraded package holds, and so does every requirement on an upgraded package (of a package the deployment runs whose release lists the upgraded package).
@@ -63,6 +66,7 @@ S-3.17 | implied | Rule 3's other parts still hold with requirements: slots coun
 S-3.18 | explicit | The example: libz, api, worker at 1.0.0; both require libz below 1.1.0; an advisory covers libz below 1.1.0; api 2.0.0 requires libz >= 1.1.0, worker 2.0.0 requires libz in [1.1.0, 2.0.0); with a window and three slots, api 2.0.0, worker 2.0.0 and libz 1.1.0 together close the exposure, so a plan taking fewer than three slots must close it; libz 2.0.0 would break the worker; with two slots no set fits and the exposure may stay open.
 S-3.19 | implied | Requirements that do not involve an upgraded package are not constrained: a requirement that already fails before the plan and touches no upgraded package does not stop the plan.
 
+S-3.44 | implied | Rule 4's set is counted on top of the plan: one upgrade per deployment and package across the plan and the set, the slots of the set added to the plan's within slots (shared slots counted as in stage 2), on a window of a deployment not frozen that day, targets released, newer and not yanked; a set may hold upgrades that close nothing; sets across deployments are never required.
 area: reading the past
 new as_of: the as_of query parameter of GET /exposures and GET /summary
 new deployment_as_of: the as_of query parameter of GET /deployments/{deployment_id}
@@ -85,11 +89,14 @@ S-3.33 | implied | A stage-1 document still imports (stage 2 continues to apply)
 S-3.34 | open | After the import of a stage-1 document, as_of earlier than the highest day the document records: 422 as after a stage-2 import, or answered from the history the document carries. The text states the bound for a stage-2 document only.
 S-3.35 | implied | After an import of a document this stage-3 service exported, as_of reads every earlier day as the exporting service would (§13: after an import the service behaves as the exporting one would have).
 
+S-3.45 | implied | After a stage-2 import, a repeat of a release completed before the export answers exactly as it was (without requires), and every package of an imported deployment is top-level: each exposure's via is [its package].
+S-3.46 | open | "the highest day the document records": the highest accepted day of the exporting service, or any day the document holds (the day of a refused request recorded in a stored answer may be higher). Read as the highest accepted day unless read otherwise; checks send no refused request of a higher day before an export.
 area: starting policy
 S-3.36 | explicit | The policy of §14 applies with one change: an upgrade is added only when rule 3 allows it to be added to the plan; the version it moves to is the oldest that closes the exposure and that rule 3 allows; an exposure no such version closes is passed over.
 S-3.37 | explicit | When a walk adds an upgrade, walk the list again; when a walk adds nothing, take the first exposure on the list that a set of upgrades of its deployment, which rule 3 allows together, would close; add such a set with the fewest upgrades and walk again; stop when there is none.
 S-3.38 | open | The starting policy's set with the fewest upgrades when several sets tie (which versions, which packages); and whether the set's versions are the oldest. The text names only the fewest upgrades.
 
+S-3.47 | open | Where the walk starts again after an upgrade is added: at the end of the list (stage 2: the walk goes on to the end of the list) and then from the top, or at the top at once. The two can give different plans; baseline checks accept either unless read.
 area: limits
 limit bound requires: 10 | source: a list of up to 10 requirements
 S-3.39 | implied | Every stated count at its upper bound together, each release with 10 requires, keeps every request within the 1 s limit, as_of reads of any day included, and an import within its limit.
