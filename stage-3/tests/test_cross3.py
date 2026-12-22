@@ -8,14 +8,11 @@ from __future__ import annotations
 import gzip
 import json
 import os
-import subprocess
 import threading
-import time
 import unittest
-import urllib.parse
 
-import kit
-from kit import FEED, OPS, SCANNER, exposures, get, key, ok, post, request, reset, world
+import test_cross
+from kit import FEED, OPS, SCANNER, exposures, get, key, post, request, reset, world
 from kit2 import entries, plan
 from kit3 import exposures_at, read, release3, req
 
@@ -225,28 +222,8 @@ class TestCross3(unittest.TestCase):
         self.assertEqual(len(plan(4, 3)["upgrades"]), 3)
 
     # --- state transfer and restart -----------------------------------------------------------------
-    def interrupt(self):
-        name = os.environ.get("KILL_CONTAINER")
-        if name:
-            subprocess.run(["dfserve", "--kill", name], check=True, capture_output=True)
-            st = subprocess.run(["dfserve", "--start", name], check=True, capture_output=True, text=True)
-            for line in st.stdout.splitlines():
-                if line.startswith("STATUS ok url "):
-                    u = urllib.parse.urlsplit(line.split()[3])
-                    kit.HOST, kit.PORT = u.hostname, u.port or 80
-            kit._local.conn = None
-            for _ in range(240):
-                try:
-                    if request("GET", "/health").status == 200:
-                        return
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(0.25)
-            raise AssertionError("no health after restart")
-        doc = request("GET", "/_test/export")
-        self.assertEqual(doc.status, 200)
-        reset()
-        self.assertEqual(request("POST", "/_test/import", raw=doc.raw).status, 204)
+    # the same interruption as the stage-2 cross pass: a kill and start, or a transfer
+    interrupt = test_cross.TestCross.interrupt
 
     def history(self, top):
         out = []
