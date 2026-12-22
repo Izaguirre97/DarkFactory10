@@ -25,7 +25,7 @@ Closed: stage 1 at rev 438e7b65ba0d6cea659e04422c10cd905d49295e
 Start: 2026-12-21T23:57Z
 Define box: stage 2, 10 min
 First READY target: stage 2, 45 min
-Stage ends: stage 2 at 2026-12-22T05:56:00Z
+Stage ends: stage 2 at 2026-12-22T02:35:41Z
 Interface lane: stage 2 ends at most 60 min after its first PASS (dfspec 2 --lane gives the time)
 PLAN stage 2: 360 of the 895 min left; held for stages 3..4: 535 min (A13)
 Close: -
