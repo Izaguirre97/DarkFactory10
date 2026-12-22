@@ -45,6 +45,8 @@ S-2.41 | where: dashboard.html: row cells package 'eco pkg', version, due, state
 S-2.42 | where: dashboard.html: fleet section hidden (display none / not rendered) until open succeeds
 S-2.43 | where: server.py KEYED table entries for /yanks and /freezes; journal replay; import
 S-2.44 | where: server.py journal entries for yank/freeze ops replay through the same ops; export includes them
+S-2.45 | where: core.v_eco: "ecosystem": null is 422 validation_failed (reading S-2.45 leaves null open; null is not one of the four values)
+S-2.46 | where: core.vb_yank -> parse_version: a yank version that is not a version of its ecosystem or over 64 characters is 422 in the body check, before stale_time and unknown_release (reading S-2.46)
 ## Assumptions
 <!-- Assumption: S-N.k | the default reading applied to an open id that has no reading -->
 (none: open ids S-2.7 and S-2.31 have the Lead's readings in STATUS.md)
