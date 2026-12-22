@@ -6,6 +6,7 @@ slots only when no set of upgrades of one deployment that rule 3 allows would cl
 exposure."""
 from __future__ import annotations
 
+import bisect
 import heapq
 import math
 import os
@@ -43,6 +44,26 @@ def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
     return default(state, day, slots)
 
 
+def req_bounds(state) -> dict:
+    """pkg -> sorted bounds of every range some release places on it; kept on the state until
+    a release is added."""
+    n = sum(len(r) for r in state.releases.values())
+    got = getattr(state, "_req_bounds", None)
+    if got is None or got[0] != n:
+        acc: dict = {}
+        for rels in state.releases.values():
+            for r in rels.values():
+                for d, lo, hi in r[3]:
+                    b = acc.setdefault(d, set())
+                    if lo is not None:
+                        b.add(lo)
+                    if hi is not None:
+                        b.add(hi)
+        got = (n, {d: sorted(b) for d, b in acc.items()})
+        state._req_bounds = got  # pylint: disable=protected-access
+    return got[1]
+
+
 def in_window(dep, day: int) -> bool:
     return day % 7 in dep.windows and not (dep.freezes and dep.frozen(day))
 
@@ -66,7 +87,7 @@ class Plan:
         self.out: list = []
         self._px: dict = {}
         self.fresh: list = []         # shared slots taken since last drained: (pkg, index)
-        self._ranges = None           # pkg -> ranges some release places on it (built when needed)
+        self._cls: dict = {}          # (pkg, index) -> what rule 3 and the plan see of that version
 
     def px(self, pkg):
         got = self._px.get(pkg)
@@ -137,25 +158,22 @@ class Plan:
 
     def reps(self, pkg, ks: list) -> list:
         """The oldest of each group of versions in `ks` that rule 3 and the plan cannot tell
-        apart: the same requirements, inside the same ranges that any release places on pkg,
-        covered by the same advisories, and taking a slot or not alike. A set valid with one of
-        a group is valid with its oldest, so a search tries one of each."""
+        apart: the same requirements, inside the same ranges that any release places on pkg
+        (the same number of those ranges' bounds at or below them), covered by the same
+        advisories, and taking a slot or not alike. A set valid with one of a group is valid
+        with its oldest, so a search tries one of each."""
         if len(ks) < 2:
             return ks
-        if self._ranges is None:
-            rng: dict = {}
-            for rels in self.state.releases.values():
-                for r in rels.values():
-                    for d, lo, hi in r[3]:
-                        rng.setdefault(d, set()).add((lo, hi))
-            self._ranges = {d: tuple(sorted(v, key=repr)) for d, v in rng.items()}
         px = self.px(pkg)
-        ranges = self._ranges.get(pkg, ())
         seen, out = set(), []
         for k in ks:
-            v = px.vers[k]
-            g = (self.reqs(pkg, v), tuple(inr(v, lo, hi) for lo, hi in ranges),
-                 frozenset(px.covering(k)), self.cost(pkg, k))
+            g = self._cls.get((pkg, k))
+            if g is None:
+                v = px.vers[k]
+                bounds = req_bounds(self.state).get(pkg, ())
+                g = self._cls[(pkg, k)] = (self.reqs(pkg, v), bisect.bisect_right(bounds, v),
+                                           frozenset(px.covering(k)))
+            g = (g, self.cost(pkg, k))
             if g not in seen:
                 seen.add(g)
                 out.append(k)
