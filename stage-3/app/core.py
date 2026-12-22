@@ -161,14 +161,36 @@ def validate_reset(body) -> None:
 
 # ---- body validators per route (raise Invalid) --------------------------------------------
 
+def v_requires(x, eco: str, own: str) -> tuple:
+    """((ecosystem, name), lo key|None, hi key|None) per requirement, in the order given."""
+    if not isinstance(x, list) or len(x) > 10:
+        raise Invalid("requires must be a list of at most 10 requirements")
+    out, seen = [], set()
+    for r in x:
+        exact_keys(r, {"package", "range"})
+        name = v_name(r["package"])
+        if name == own:
+            raise Invalid("a release cannot require its own package")
+        if name in seen:
+            raise Invalid("a package is required at most once per release")
+        seen.add(name)
+        (lo, hi), = v_ranges([r["range"]], eco)
+        out.append(((eco, name), lo, hi))
+    return tuple(out)
+
+
 def vb_release(b):
-    exact_keys(b, {"package", "version", "day"}, {"ecosystem"})
+    exact_keys(b, {"package", "version", "day"}, {"ecosystem", "requires"})
     eco = v_eco(b)
     v_name(b["package"]); parse_version(eco, b["version"]); v_day(b["day"])
+    if "requires" in b:
+        v_requires(b["requires"], eco, b["package"])
 
 
 def vb_yank(b):
-    vb_release(b)
+    exact_keys(b, {"package", "version", "day"}, {"ecosystem"})
+    eco = v_eco(b)
+    v_name(b["package"]); parse_version(eco, b["version"]); v_day(b["day"])
 
 
 def vb_freeze(b):
@@ -254,7 +276,7 @@ class Exposure:
 
 class Deployment:
     __slots__ = ("id", "team", "crit", "windows", "packages", "last_scan", "exp",
-                 "exp_ids", "exp_by_pkg", "exp_eco", "freezes")
+                 "exp_ids", "exp_by_pkg", "exp_eco", "freezes", "via", "hist", "hist_days")
 
     def __init__(self, did, team, crit, windows):
         self.id, self.team, self.crit, self.windows = did, team, crit, list(windows)
@@ -265,12 +287,27 @@ class Deployment:
         self.exp_by_pkg: dict = {}    # pkg -> {adv: Exposure}
         self.exp_eco: dict = {}       # ecosystem -> sorted adv ids
         self.freezes: list = []       # (from, until)
+        self.via: dict = {}           # (ecosystem, name) -> tuple of top-level names reaching it
+        self.hist: list = []          # snapshots at the end of each day it changed (Snap)
+        self.hist_days: list = []     # their days, for bisect
 
     def frozen(self, day: int) -> bool:
         for frm, until in self.freezes:
             if frm <= day <= until:
                 return True
         return False
+
+
+class Snap:  # pylint: disable=too-few-public-methods
+    """A deployment as it stood at the end of a day: its record parts and its open exposures
+    (sorted by advisory id) as (advisory, package, version text, via, opened_day, fix_by)."""
+    __slots__ = ("crit", "windows", "packages", "last_scan", "exps")
+
+    def __init__(self, dep: "Deployment"):
+        self.crit, self.windows, self.last_scan = dep.crit, tuple(dep.windows), dep.last_scan
+        self.packages = tuple((p[0], p[1], dep.packages[p][1]) for p in sorted(dep.packages))
+        self.exps = tuple((aid, e.pkg, e.version, dep.via.get(e.pkg, ()), e.opened, e.fix_by)
+                          for aid in dep.exp_ids for e in (dep.exp[aid],))
 
 
 class Advisory:
@@ -296,6 +333,7 @@ class PkgIndex:
         n = len(vers)
         # yanked releases are never a target: blocked like a covered version for "free"
         self.yanked = [i for i, v in enumerate(vers) if rel[v][2] is not None]
+        self.yset = set(self.yanked)
         blocked = [(i, i + 1) for i in self.yanked]
         self.fcov: dict = {}          # adv -> merged intervals of versions that do not close it
         self.cov: dict = {}           # adv -> merged [(lo, hi)] covered index intervals
@@ -444,6 +482,12 @@ class State:  # pylint: disable=too-many-instance-attributes
         for lst in self.teams.values():
             lst.sort()
         self.all_deps = sorted(self.deps)
+        for dep in self.deps.values():
+            dep.hist.append(Snap(dep))
+            dep.hist_days.append(-1)
+        self.dirty: set = set()                # deployments changed since the last day end
+        self.floor = 0                         # lowest as_of (a stage-2 import sets it)
+        self._past: dict = {}                  # as_of -> summary of that past day
         self.day = 0
         self.releases: dict = {}               # pkg -> {version key: [text, day, yank day]}
         self.advisories: dict = {}
@@ -459,6 +503,111 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.n_xo = 0
         self.bucket_w: dict = {}               # fix_by -> sum of crit*sev*(10 if flagged)
         self.bucket_n: dict = {}               # fix_by -> count of open exposures
+
+    # ---- the past ----
+    def touch(self, day: int):
+        """Before a request of `day` changes anything: a later day ends the current one, so the
+        deployments changed during it keep a snapshot of how they stood at its end."""
+        if day > self.day and self.dirty:
+            d = self.day
+            for did in self.dirty:
+                dep = self.deps[did]
+                if dep.hist_days[-1] == d:
+                    dep.hist[-1] = Snap(dep)
+                else:
+                    dep.hist.append(Snap(dep))
+                    dep.hist_days.append(d)
+            self.dirty.clear()
+
+    def as_of_ok(self, d: int) -> bool:
+        return self.floor <= d <= self.day
+
+    def snap_at(self, dep: "Deployment", d: int):
+        """The deployment's snapshot at the end of day d < self.day."""
+        return dep.hist[bisect.bisect_right(dep.hist_days, d) - 1]
+
+    def dep_record_at(self, dep: "Deployment", d: int) -> dict:
+        if d >= self.day:
+            return self.dep_record(dep)
+        sn = self.snap_at(dep, d)
+        return {"deployment_id": dep.id, "team_id": dep.team, "criticality": sn.crit,
+                "windows": list(sn.windows),
+                "packages": [{"ecosystem": e, "package": n, "version": v}
+                             for e, n, v in sn.packages],
+                "last_scan_day": sn.last_scan}
+
+    def _past_record(self, did: str, t, d: int) -> dict:
+        aid, pkg, v, via, opened, due = t
+        x = self.advisories[aid].exploited
+        return {"deployment_id": did, "advisory_id": aid, "ecosystem": pkg[0],
+                "package": pkg[1], "version": v, "via": list(via), "opened_day": opened,
+                "fix_by": due, "exploited": x is not None and x <= d, "overdue": d > due}
+
+    def list_exposures_at(self, dep_ids: list, limit: int, after, eco, d: int):
+        if d >= self.day:
+            return self.list_exposures(dep_ids, limit, after, eco)
+        out = []
+        start = 0 if after is None else bisect.bisect_left(dep_ids, after[0])
+        for k in range(start, len(dep_ids)):
+            dep = self.deps[dep_ids[k]]
+            skip = after[1] if after is not None and dep.id == after[0] else None
+            for t in self.snap_at(dep, d).exps:
+                if (eco is not None and t[1][0] != eco) or (skip is not None and t[0] <= skip):
+                    continue
+                if len(out) == limit:
+                    return out, True
+                out.append(self._past_record(dep.id, t, d))
+        return out, False
+
+    def summary_at(self, d: int) -> dict:
+        if d >= self.day:
+            return self.summary()
+        got = self._past.get(d)
+        if got is not None:
+            return got
+        n = overdue = xo = risk = 0
+        advs = self.advisories
+        for did in self.all_deps:
+            sn = self.snap_at(self.deps[did], d)
+            crit = sn.crit
+            for t in sn.exps:
+                a = advs[t[0]]
+                w = crit * a.severity
+                n += 1
+                if a.exploited is not None and a.exploited <= d:
+                    w *= 10
+                    xo += 1
+                if d > t[5]:
+                    w *= 5
+                    overdue += 1
+                risk += w
+        got = {"day": d, "open_exposures": n, "overdue": overdue, "exploited_open": xo,
+               "risk": risk}
+        if len(self._past) >= 64:
+            self._past.pop(next(iter(self._past)))
+        self._past[d] = got
+        return got
+
+    def compute_via(self, dep: "Deployment"):
+        """Each run package's top-level packages: those no other run package requires, followed
+        down the requirements between run packages."""
+        run = dep.packages
+        rels = self.releases
+        edges, required = {}, set()
+        for p, (k, _t) in run.items():
+            es = [q for q, _lo, _hi in rels[p][k][3] if q in run]
+            edges[p] = es
+            required.update(es)
+        via = {p: set() for p in run}
+        for top in sorted(set(run) - required):
+            seen, stack = set(), [top]
+            while stack:
+                q = stack.pop()
+                if q not in seen:
+                    seen.add(q)
+                    via[q].add(top[1])
+                    stack.extend(edges[q])
+        dep.via = {p: tuple(sorted(v)) for p, v in via.items()}
 
     # ---- helpers ----
     def bump(self, pkg: str | None = None):
@@ -500,6 +649,7 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def _open(self, dep: Deployment, a: Advisory, v: str, day: int):
         e = Exposure(dep.id, a.id, a.pkg, v, day, fix_by(day, a.severity))
+        self.dirty.add(dep.id)
         dep.exp[a.id] = e
         bisect.insort(dep.exp_ids, a.id)
         bisect.insort(dep.exp_eco.setdefault(a.pkg[0], []), a.id)
@@ -548,7 +698,8 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def exp_record(self, e: Exposure) -> dict:
         return {"deployment_id": e.dep, "advisory_id": e.adv, "ecosystem": e.pkg[0],
-                "package": e.pkg[1], "version": e.version, "opened_day": e.opened,
+                "package": e.pkg[1], "version": e.version,
+                "via": list(self.deps[e.dep].via.get(e.pkg, ())), "opened_day": e.opened,
                 "fix_by": e.fix_by,
                 "exploited": self.advisories[e.adv].exploited is not None,
                 "overdue": self.day > e.fix_by}
@@ -560,10 +711,15 @@ class State:  # pylint: disable=too-many-instance-attributes
         rel = self.releases.setdefault(pkg, {})
         if v in rel:
             raise Refusal(409, "already_released", "the same version is already released")
-        rel[v] = [b["version"], b["day"], None]
+        given = b.get("requires", [])
+        reqs = v_requires(given, eco, pkg[1])
+        rel[v] = [b["version"], b["day"], None, reqs]
         self.bump(pkg)
+        shown = [{"package": r["package"], "range": {"introduced": r["range"]["introduced"],
+                                                     "fixed": r["range"]["fixed"]}}
+                 for r in given]
         return 201, {"release": {"ecosystem": eco, "package": pkg[1], "version": b["version"],
-                                 "day": b["day"]}}
+                                 "day": b["day"], "requires": shown}}
 
     def op_yank(self, b, _ids):
         eco = v_eco(b)
@@ -637,6 +793,8 @@ class State:  # pylint: disable=too-many-instance-attributes
         old = dep.packages
         changed = [p for p in set(old) | set(new) if old.get(p) != new.get(p)]
         dep.packages = new
+        self.compute_via(dep)
+        self.dirty.add(dep.id)
         for p in changed:
             if p in new:
                 self.dep_by_pkg.setdefault(p, set()).add(dep.id)
@@ -661,6 +819,7 @@ class State:  # pylint: disable=too-many-instance-attributes
                 self._account(dep.crit, advs[e.adv], e.fix_by, 1)
         if "windows" in b:
             dep.windows = list(b["windows"])
+        self.dirty.add(dep.id)
         self.bump()
         return 200, {"deployment": self.dep_record(dep)}
 

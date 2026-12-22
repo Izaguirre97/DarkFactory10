@@ -22,8 +22,8 @@ from core import Invalid, Refusal, State  # noqa: E402  pylint: disable=wrong-im
 DATA = os.environ.get("DATA_DIR", "/data")
 POLICY = "baseline" if os.environ.get("POLICY", "").strip().lower() == "baseline" else "default"
 SELFCHECK = os.environ.get("SELFCHECK") == "1"
-EXPORT_FORMAT = "exposure-state-2"
-IMPORT_FORMATS = ("exposure-state-1", "exposure-state-2")   # stage 1 documents are accepted
+EXPORT_FORMAT = "exposure-state-3"
+IMPORT_FORMATS = ("exposure-state-1", "exposure-state-2", "exposure-state-3")  # earlier stages' too
 DASHBOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 TAG_KEY = b"exposure-service-export-v1"
 EMPTY_RESET = {"teams": [], "deployments": [], "feed_token": "\0feed", "scanner_token":
@@ -129,7 +129,7 @@ class Journal:
                 data = f.read()
         except FileNotFoundError:
             return stored, b""
-        if stored.get("v") != 2:           # a stage 1 data folder: one entry per line, answer inside
+        if stored.get("v") not in (2, 3):  # a stage 1 data folder: one entry per line, answer inside
             return stored, stage1_text(data)
         good = whole_records(data)
         if good < len(data):           # a torn last record: its answer was never sent
@@ -146,7 +146,7 @@ class Journal:
         finally:
             os.close(fd)
 
-    def rebase(self, reset, text: bytes):
+    def rebase(self, reset, text: bytes, floor: int = 0):
         if self.fh:
             self.fh.close()
             self.fh = None
@@ -158,7 +158,7 @@ class Journal:
             os.fsync(f.fileno())
         tmpb = self.base + ".tmp"
         with open(tmpb, "wb") as f:
-            f.write(canon({"reset": reset, "journal": name, "v": 2}).encode())
+            f.write(canon({"reset": reset, "journal": name, "v": 3, "floor": floor}).encode())
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmpb, self.base)
@@ -189,6 +189,12 @@ class Journal:
             except (OSError, ValueError):
                 return                # the file was replaced by a rebase, which syncs itself
             self.synced_fh, self.synced = fh, seq
+
+
+def floored(mac, floor: int):
+    """The export tag of this stage: the running tag of the reset and journal, then the floor."""
+    mac.update(b"\0floor=%d" % floor)
+    return mac
 
 
 def whole_records(data: bytes) -> int:
@@ -236,8 +242,9 @@ class Service:
         else:
             self.reset_body = stored["reset"]
             self.state = self.replay(self.reset_body, text)
-            if stored.get("v") != 2:       # taken over from stage 1 in place: now this format
-                self.journal.rebase(self.reset_body, text)
+            self.state.floor = stored.get("floor", 0)
+            if stored.get("v") != 3:       # taken over from stage 1 or 2 in place: now this format
+                self.journal.rebase(self.reset_body, text, self.state.floor)
         self.start_export(self.reset_body, text)
 
     # ---- what an export carries ----
@@ -282,6 +289,7 @@ class Service:
             return
         if status in (200, 201):
             op = getattr(st, opname)
+            st.touch(body["day"])
             if opname == "op_plan":
                 got = op(body, ids, stored=True)
             elif opname == "op_freeze":
@@ -368,6 +376,7 @@ class Service:
                 status, answer = err(409, "stale_time", "day is before the highest accepted")
             else:
                 op = getattr(st, opname)
+                st.touch(body["day"])
                 try:
                     if opname == "op_plan":
                         status, answer = op(body, ids, policy=POLICY)
@@ -396,8 +405,16 @@ class Service:
         st.keys[(entry["c"], entry["k"])] = (entry["p"], cbody, entry["s"], sent)
         return fh, seq, sent
 
-    def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
+    def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements,too-many-branches
+        q = {}
+        for k, v in query:
+            q.setdefault(k, v)
         if pattern == "summary":
+            day = as_of(st, q)
+            if day is False:
+                return bad_as_of(st)
+            if day is not None:
+                return 200, st.summary_at(day)
             got = st.summary()
             if SELFCHECK and got != st.summary_slow():
                 raise AssertionError(f"summary drift {got} {st.summary_slow()}")
@@ -412,11 +429,13 @@ class Service:
             dep = st.deps.get(ids[0])
             if dep is None or (team is not None and dep.team != team):
                 return err(404, "not_found", "unknown deployment")
+            day = as_of(st, q)
+            if day is False:
+                return bad_as_of(st)
+            if day is not None:
+                return 200, {"deployment": st.dep_record_at(dep, day)}
             return 200, {"deployment": st.dep_record(dep)}
         # exposures
-        q = {}
-        for k, v in query:
-            q.setdefault(k, v)
         if "deployment_id" in q:
             dep = st.deps.get(q["deployment_id"])
             if dep is None or (team is not None and dep.team != team):
@@ -439,6 +458,12 @@ class Service:
             if len(parts) != 2 or not all(core.ok_id(p) for p in parts):
                 return err(422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        day = as_of(st, q)
+        if day is False:
+            return bad_as_of(st)
+        if day is not None:
+            rows, more = st.list_exposures_at(dep_ids, limit, after, eco, day)
+            return 200, {"exposures": rows, "has_more": more}
         rows, more = st.list_exposures(dep_ids, limit, after, eco)
         return 200, {"exposures": rows, "has_more": more}
 
@@ -458,9 +483,11 @@ class Service:
         if method == "GET" and segs == ["_test", "export"]:
             with self.lock:
                 reset = canon(self.reset_body)
-                tag = self.mac.copy().hexdigest()
+                floor = self.state.floor
+                tag = floored(self.mac.copy(), floor).hexdigest()
                 chunks = self.zchunks + [bytes(self.zcur) + self.z.copy().flush()]
-            text = ('{"format":"' + EXPORT_FORMAT + '","reset":' + reset + ',"tag":"' + tag +
+            text = ('{"floor":' + str(floor) + ',"format":"' + EXPORT_FORMAT + '","reset":' +
+                    reset + ',"tag":"' + tag +
                     '","z":[' + ",".join('"' + base64.b64encode(c).decode() + '"' for c in chunks)
                     + ']}')
             return 200, RawJSON(text.encode())
@@ -471,29 +498,39 @@ class Service:
                     raise Invalid("not a document this service produced")
                 if doc["format"] == "exposure-state-1":
                     reset, text, chunks, mac = self.from_stage1(doc)
-                else:
+                    floor = 0                 # its journal carries the past (reading S-3.34)
+                elif doc["format"] == "exposure-state-2":
                     reset, text, chunks, mac = self.from_stage2(doc)
+                    floor = None              # the past before it is not read (S-3.32)
+                else:
+                    reset, text, chunks, mac = self.from_stage2(doc, with_floor=True)
+                    floor = doc["floor"]
                 st = self.replay(reset, text)
+                st.floor = st.day if floor is None else floor
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 return err(422, "validation_failed", str(exc)[:200] or "invalid document")
             with self.lock:
-                self.journal.rebase(reset, text)
+                self.journal.rebase(reset, text, st.floor)
                 self.state, self.reset_body = st, reset
                 self.start_export(reset, text, chunks, mac)
             return 204, None
         return err(404, "not_found", "no such route")
 
     @staticmethod
-    def from_stage2(doc):
-        core.exact_keys(doc, {"format", "reset", "tag", "z"})
+    def from_stage2(doc, with_floor=False):
+        """A journal document: of the stage 2 service, or of this one (with its floor)."""
+        core.exact_keys(doc, {"format", "reset", "tag", "z"} | ({"floor"} if with_floor else set()))
         if not isinstance(doc["z"], list) or not isinstance(doc["tag"], str):
+            raise Invalid("not a document this service produced")
+        if with_floor and (not core.is_int(doc["floor"]) or doc["floor"] < 0):
             raise Invalid("not a document this service produced")
         core.validate_reset(doc["reset"])
         chunks = [base64.b64decode(c, validate=True) for c in doc["z"]]
         text = b"".join(zlib.decompress(c) for c in chunks)
         mac = hmac.new(TAG_KEY, canon(doc["reset"]).encode() + b"\n", hashlib.sha256)
         mac.update(text)
-        if not hmac.compare_digest(doc["tag"], mac.hexdigest()):
+        tagged = floored(mac.copy(), doc["floor"]) if with_floor else mac
+        if not hmac.compare_digest(doc["tag"], tagged.hexdigest()):
             raise Invalid("not a document this service produced")
         if whole_records(text) != len(text):
             raise Invalid("not a document this service produced")
@@ -519,6 +556,23 @@ class Page(bytes):
 
 with open(DASHBOARD, "rb") as _f:
     PAGE = _f.read()
+
+
+def as_of(st, q):
+    """The as_of day of a read: None when absent, False when it is not a day the past can be
+    read for (an integer from the floor to the highest accepted day)."""
+    if "as_of" not in q:
+        return None
+    s = q["as_of"]
+    if not (s.isascii() and s.isdigit()) or len(s) > 18:
+        return False
+    d = int(s)
+    return d if st.as_of_ok(d) else False
+
+
+def bad_as_of(st):
+    return err(422, "validation_failed",
+               f"as_of must be an integer from {st.floor} to {st.day}")
 
 
 def err(status, code, message):
