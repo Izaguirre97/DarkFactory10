@@ -117,3 +117,7 @@ closed package_entry_fields: ecosystem, package, version | source: "packages": [
 closed upgrade_fields_2: deployment_id, ecosystem, package, version | source: "upgrades": [{"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "2.0"}]
 closed exposure_row_state: exploited, overdue, open | source: `exploited` when the exposure is exploited, else `overdue` when it is overdue, else `open`
 closed ecosystem_options: (empty), plain, wren, heron, crane | source: `select` with five options, whose values are the empty string (every ecosystem) and the four ecosystems
+closed error_codes: validation_failed, not_found, unauthenticated, forbidden, stale_time, token_taken, already_released, already_exists, already_exploited, unknown_release, already_planned, idempotency_key_reuse, already_yanked | source: a release already yanked is `409 already_yanked`
+closed exposure_fields: deployment_id, advisory_id, ecosystem, package, version, opened_day, fix_by, exploited, overdue | source: Every record that names a package carries its ecosystem beside it
+closed advisory_fields: advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day | source: Every record that names a package carries its ecosystem beside it
+closed upgrade_fields: deployment_id, ecosystem, package, version | source: Every record that names a package carries its ecosystem beside it
