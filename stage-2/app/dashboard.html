@@ -6,7 +6,8 @@
 <title>Exposure — operations dashboard</title>
 <style>
 :root{--ink:#14213d;--muted:#4a5568;--line:#cbd2dc;--bg:#f5f7fa;--card:#fff;--accent:#1d4ed8;
---bad:#9b1c1c;--badbg:#fde8e8;--warn:#8a4b00;--warnbg:#fdf0d5;--ok:#1f5130;--okbg:#e3f3e8}
+--bad:#9b1c1c;--badbg:#fde8e8;--warn:#8a4b00;--warnbg:#fdf0d5;--ok:#1f5130;--okbg:#e3f3e8;
+--msg:#3b2a7a;--msgbg:#efeafc;--note:#243b53;--notebg:#e6edf5;--sp:8px;--sp2:12px;--sp3:16px;--r:8px}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg)}
@@ -22,16 +23,16 @@ button.second{background:#fff;color:var(--accent)}
 button:disabled,select:disabled{opacity:.6;cursor:progress}
 :focus-visible{outline:3px solid #f59e0b;outline-offset:2px}
 .btns{display:flex;gap:8px;flex:0 0 auto}
-.err{margin-top:12px;border:1px solid var(--bad);background:var(--badbg);color:var(--bad);padding:12px;border-radius:8px}
-.note{margin-top:12px;border:1px solid var(--warn);background:var(--warnbg);color:var(--warn);padding:12px;border-radius:8px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-.note button{background:var(--warn);border-color:var(--warn)}
+.err{margin-top:var(--sp2);border:2px solid var(--msg);border-left-width:8px;background:var(--msgbg);color:var(--msg);padding:var(--sp2);border-radius:var(--r);font-weight:600}
+.note{margin-top:var(--sp2);border:2px dashed var(--note);background:var(--notebg);color:var(--note);padding:var(--sp2);border-radius:var(--r);display:flex;gap:var(--sp2);align-items:center;flex-wrap:wrap}
+.note button{background:var(--note);border-color:var(--note)}
 .hint{margin-top:12px;color:var(--muted)}
 .busy{margin-top:12px;color:var(--muted);font-style:italic}
 nav{display:flex;flex-wrap:wrap;gap:4px 16px;margin:16px 0 8px}
 nav a{color:var(--accent);font-weight:600;min-height:44px;display:inline-flex;align-items:center;padding:0 4px}
 nav a[aria-current=page]{color:var(--ink);text-decoration:none;border-bottom:3px solid var(--accent)}
 h2{font-size:1.05rem;margin:20px 0 8px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0}
 .card .k{font-size:.85rem;color:var(--muted)}
 .card .v{font-size:1.4rem;font-weight:700;font-variant-numeric:tabular-nums}
@@ -44,6 +45,7 @@ a.l{display:inline-flex;align-items:center;min-height:44px;min-width:44px;color:
 [data-testid=exposures]:empty{padding:10px 0;border-top:1px solid var(--line)}
 [data-testid=exposures]:empty::before{content:"Open the fleet to list its exposures.";color:var(--muted)}
 [data-testid=exposures].none:empty::before{content:"No open exposures in this ecosystem."}
+.panel:has([data-testid=exposures]:empty) .row.head{display:none}
 .row.head{border-top:0;font-size:.85rem;color:var(--muted);font-weight:600}
 .row>span{min-width:0;overflow-wrap:break-word}
 .row .id a{color:var(--accent)}
@@ -65,6 +67,10 @@ ul.pk{margin:0;padding-left:1.1rem}
 .cmp{font-size:1.05rem}
 .up{color:var(--bad);font-weight:700}.down{color:var(--ok);font-weight:700}
 @media (max-width:640px){
+ header p{display:none}
+ .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .cards .card:last-child{grid-column:1 / -1}
+ .card .v{font-size:1.25rem}
  .row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
  .row.head{display:none}
  .row .id{grid-column:1 / -1}
@@ -138,7 +144,7 @@ function api(path,token){
   });
 }
 function setBusy(on){
-  reading=on;$("main").setAttribute("aria-busy",on?"true":"false");$("busy").hidden=!on;
+  reading=on;$("main").setAttribute("aria-busy",on?"true":"false");$("busy").hidden=!on;if(on)$("hint").hidden=true;
   $("open").disabled=on;$("refresh").disabled=on;$("eco").disabled=on;
 }
 function showError(msg){
@@ -148,7 +154,10 @@ function showError(msg){
   ["s-day","s-open","s-overdue","s-xo","s-risk"].forEach(function(i){$(i).textContent="";});
   $("error").textContent=msg;$("error").hidden=false;$("fail").hidden=true;$("hint").hidden=true;
 }
-function showFail(msg){$("failtext").textContent=msg;$("fail").hidden=false;}
+function showFail(msg){
+  if(last&&opened){var t=last.at;msg+=" The figures below are from the reading at "+("0"+t.getHours()).slice(-2)+":"+("0"+t.getMinutes()).slice(-2)+" (day "+last.s.day+").";}
+  else{$("hint").hidden=false;}
+  $("failtext").textContent=msg;$("fail").hidden=false;}
 function read(){
   var token=$("token").value, eco=$("eco").value, my=++seq;
   $("fail").hidden=true;
@@ -164,7 +173,7 @@ function read(){
         :"That token is not the operations token (it belongs to a team, the feed or the scanner). Use the operations token.");
       return;
     }
-    if(s.status!==200||x.status!==200||!s.body||!x.body){showFail("The service did not answer the reading (status "+(s.status!==200?s.status:x.status)+"). What is shown is from the last good reading.");return;}
+    if(s.status!==200||x.status!==200||!s.body||!x.body){showFail("The service did not answer the reading (status "+(s.status!==200?s.status:x.status)+").");return;}
     $("error").hidden=true;$("hint").hidden=true;
     var prev=last; last={s:s.body,at:new Date()};
     render(s.body,x.body.exposures,eco,prev);
@@ -174,7 +183,7 @@ function read(){
   },function(){
     if(my!==seq)return;
     setBusy(false);
-    showFail("The service could not be reached. What is shown is from the last good reading.");
+    showFail("The service could not be reached.");
   });
 }
 function render(s,rows,eco,prev){

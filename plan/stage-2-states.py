@@ -161,11 +161,21 @@ brief = {
                     "items": "#detail ol li"}},
     ],
 }
+LOOK = [{"round": "L1-85e6", "answers": [
+    {"q": "first", "at": "opened-many@375", "see": "the five summary cards stack one per row, so the first screen shows only three figures under a two-line header", "do": "fix"},
+    {"q": "figures", "at": "largest@1280", "see": "figures are grouped by spacing the same way in every card and list; each value appears once", "do": "keep", "why": "the contract fixes the text as a plain integer; spacing groups it without a second copy"},
+    {"q": "edges", "at": "opened-many@768", "see": "the summary wraps four cards and leaves the fifth alone on a row, a hole beside it", "do": "fix"},
+    {"q": "states", "at": "waiting@375", "see": "while reading, the 'paste the token' hint still shows under 'Reading the fleet'; a failed re-read does not say how old the kept figures are; an empty list keeps its column headings", "do": "fix"},
+    {"q": "meaning", "at": "error-team-token@375", "see": "the refusal message uses the red of the exploited pill and the failure note the amber of overdue", "do": "fix"},
+    {"q": "extremes", "at": "longest@375", "see": "64-character ids, package and version wrap inside their own cells; nothing runs into the next part", "do": "keep", "why": "same layout, only fuller; the values cannot be shortened"},
+    {"q": "kit", "at": "refresh-failed@768", "see": "the note, the error and the panels used literal spaces of their own", "do": "fix"},
+    {"q": "source", "at": "app/dashboard.html:1", "see": "one file; styles by class and data-testid, no inline styles, no copied blocks", "do": "keep", "why": "spacing and radius now come from named variables"},
+]}]
 for x in states + brief["jobs"]:
     x["path"] = "/dashboard"
 doc = {"states": states,
        "closed": [{"selector": "[data-testid$='-state']", "values": ["exploited", "overdue", "open"]}],
-       "named": named, "accept": [], "brief": brief, "look": [], "review": [],
+       "named": named, "accept": [], "brief": brief, "look": LOOK, "review": [],
        "files": ["app/dashboard.html", "app/server.py"]}
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stage-2", "states.json")
 with open(out, "w", encoding="utf-8") as f:
