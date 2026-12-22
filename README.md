@@ -18,7 +18,7 @@ mandates the seats' names in the room.
 | Public checks (isolated mode, fresh clone) | every folder claims its own stage; all public checks of stages 1–3 pass |
 | Run | job 2026-12-21 21:21Z; last seat commit 2026-12-22 09:31Z; run clock ended 14:51Z |
 | Room | the Band room, full export in `room.json` |
-| Spend | tokens per model in `usage.json` |
+| Spend | claude-opus-5-5 only: 1.62 M output, 422 M cache read, 5.07 M cache write tokens; about 142 USD at API list price (`usage.json`) |
 
 `FACTORY.md` is the main document: how the factory works, what it caught, what it cost, and what went wrong in this
 run and why.

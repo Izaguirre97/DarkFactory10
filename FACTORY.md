@@ -176,8 +176,21 @@ we deliver this one because its product scored higher on our own quality measure
 
 ## Cost and time
 
-**This run:** tokens per model in `usage.json`; all four seats run claude-opus-5-5. Room time: 21:21Z to 09:31Z, 12 h
-10 min of work; the run clock ended at 14:51Z.
+**This run** (`usage.json`, from `harness usage` on the run machine): one model, claude-opus-5-5, 8 sessions (the
+four seats and their relaunches) from 21:21Z to 09:35Z.
+
+| Tokens | Count | At API list price |
+|---|---|---|
+| output | 1.62 M | 32.5 USD |
+| cache read | 422.4 M | 84.5 USD |
+| cache write | 5.07 M | 25.3 USD |
+| input (uncached) | 4.4 k | 0.02 USD |
+| **total** | | **about 142 USD** |
+
+The seats ran on a Claude subscription, so the dollars are what the same tokens would cost at the API's list price
+(input 4, output 20, cache read 0.20 and cache write 5 USD per million tokens). Cache reads are 99 % of the tokens:
+each seat rereads its long context every turn, which is what a four-seat room with full handoffs costs. Room time:
+21:21Z to 09:31Z, 12 h 10 min; the run clock ended at 14:51Z.
 
 **Rehearsals before the event:**
 
