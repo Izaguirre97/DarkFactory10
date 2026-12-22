@@ -69,6 +69,8 @@ Same architecture as stage 1 (Python stdlib, ThreadingHTTPServer, one state lock
 - Edge inputs by hand script (work/s2/edge2.py): each ecosystem's versions at 64/65 chars, leading zeros, 10-digit numbers, same version written differently (1.0 vs 1.0.0 heron, 1.0.0+b wren), ranges with equal bounds, yank twice / unknown, freeze from<day, until<from, foreign team, stale day, repeats with keys, restart with kill -9.
 - Limits: dflimit 2 --folder stage-2 under dflock (every bound at once, 50 in flight), with versions at 64 characters.
 - World: world_2 via dfquality --clamp on default and POLICY=baseline; dfcheck isolated; dfui for the dashboard.
+edge-ecosystems | python3 plan/stage-2-edge.py http://localhost:18102 | rc=0
+export-roundtrip | python3 plan/stage-2-roundtrip.py http://localhost:18102 | rc=0
 ## Measure
 <!-- only when the stage has a measure: where the starting behaviour loses value, and the case sizes to measure -->
 Same loss as stage 1. The starting policy loses where it moves to the oldest closing version (often inside another range of the package), ranks by today's weight only, and ignores coming exploit/overdue factors; stage 2 adds shared slots: a version that several deployments of one wren/heron/crane package can share closes many exposures for one slot, so the default groups candidates by target version and scores a group by the sum of its members. Measure on the tuning cases t1-t4 (default, largest, small), default vs POLICY=baseline.
