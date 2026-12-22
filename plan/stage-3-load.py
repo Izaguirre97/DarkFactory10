@@ -123,6 +123,7 @@ def P(p, k):
 
 
 def main():  # pylint: disable=too-many-locals,too-many-statements
+    T0 = time.monotonic()
     reset = {"teams": [{"team_id": f"team-{t:02}", "token": f"tok-team-{t:02}"} for t in range(TEAMS)],
              "deployments": [{"deployment_id": f"dep-{d:03}", "team_id": f"team-{d % TEAMS:02}",
                               "criticality": 1 + d % 5, "windows": [0, 1, 2, 3, 4, 5, 6]}
@@ -207,7 +208,6 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
                 gate.wait(timeout=30)
             except threading.BrokenBarrierError:
                 return
-            time.sleep(0.12)
             one(cc, i)
             i += 7
 
@@ -258,6 +258,8 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         else:
             expect(cc.call("GET", "/dashboard", key=False), 200)
 
+    print("setup seconds", round(time.monotonic() - T0, 1), flush=True)
+    T1 = time.monotonic()
     workers = [threading.Thread(target=lambda w=w: background(Conn(), w)) for w in range(INFLIGHT - 1)]
     for t in workers:
         t.start()
@@ -272,11 +274,11 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
                 expect(c.call("POST", f"/advisories/ADV-{flagged:04}/exploited", {"day": d}, "tok-feed"), 200)
                 flagged += 1
         gate.wait(timeout=30)
-        time.sleep(0.12)
         t0 = time.monotonic()
         expect(c.call("POST", "/plans", {"day": d, "slots": 1000}, "tok-ops"), 201)
         worst = max(worst, time.monotonic() - t0)
     print("BOUND days", DAYS_RUN if not QUICK else DAYS_RUN, flush=True)
+    print("mixed load seconds", round(time.monotonic() - T1, 1), flush=True)
     stop.set()
     gate.abort()
     for t in workers:
