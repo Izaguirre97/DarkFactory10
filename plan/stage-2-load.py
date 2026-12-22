@@ -28,6 +28,7 @@ DAYS_RUN = 20 if QUICK else DAYS
 KEYN = [0]
 LOCK = threading.Lock()
 FAILS = []
+SEQ = [0]
 
 
 class Conn:
@@ -208,11 +209,15 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
             expect(cc.call("POST", f"/deployments/dep-{i % DEPS:03}/changes",
                            {"day": d, "criticality": 1 + i % 5}, "tok-ops"), 200, 409)
         elif kind == 7:
-            p = pk[PER_DEP + i % (PKGS - PER_DEP)]
+            with LOCK:                  # a fresh target for each: every answer is accepted
+                SEQ[0] += 1
+                q = SEQ[0]
+            p = pk[PER_DEP + q % (PKGS - PER_DEP)]
             if i % 3:
-                expect(cc.call("POST", "/releases", {**P(p, RELS_PER + i), "day": d}, "tok-feed"), 201, 409)
-            else:
-                expect(cc.call("POST", "/yanks", {**P(p, i % RELS_PER), "day": d}, "tok-feed"), 200, 409)
+                expect(cc.call("POST", "/releases", {**P(p, RELS_PER + q), "day": d}, "tok-feed"), 201)
+            else:               # yank one of the first releases of the cold packages, never twice
+                k = q // (PKGS - PER_DEP)
+                expect(cc.call("POST", "/yanks", {**P(p, k % RELS_PER), "day": d}, "tok-feed"), 200, 409)
         elif kind == 9 and i % 2:
             expect(cc.call("POST", "/freezes", {"deployment_id": f"dep-{i % DEPS:03}", "from": d + 1,
                                                 "until": d + 1 + i % 3, "day": d}, "tok-ops"), 201, 409)
