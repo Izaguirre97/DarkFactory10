@@ -19779,6 +19779,67 @@
      "why": "The fixes are text and a hidden attribute, with no copied blocks."
     }
    ]
+  },
+  {
+   "round": "L2-cf40",
+   "answers": [
+    {
+     "q": "first",
+     "at": "opened-many@375",
+     "see": "header, the five figures two by two and risk across the width fill the first screen; the list starts just below",
+     "do": "keep",
+     "why": "A reader sees the day, the open count, what is overdue and the risk before scrolling, which is what they came to decide."
+    },
+    {
+     "q": "figures",
+     "at": "empty-fleet@375",
+     "see": "zero counts no longer carry a Which ones link; numbers group by thin spaces the same way in every card",
+     "do": "keep",
+     "why": "The link now appears only where the list it leads to has rows, and no value is said twice."
+    },
+    {
+     "q": "edges",
+     "at": "filter-heron@1280",
+     "see": "toolbar, summary cards and the list share the same left and right edges; the five cards fill one row at 1280",
+     "do": "keep",
+     "why": "The longer two-line summary title sits over its cards without pushing anything out of line."
+    },
+    {
+     "q": "states",
+     "at": "empty-fleet@1280",
+     "see": "the unfiltered empty fleet now says 'Exposures, every ecosystem: none open' and 'No open exposures in the fleet.', with no column headings left",
+     "do": "keep",
+     "why": "Empty, filtered-empty, waiting and refused each read differently and each names the next action."
+    },
+    {
+     "q": "meaning",
+     "at": "filter-heron@375",
+     "see": "the summary title says the figures cover every ecosystem while the list shows heron only",
+     "do": "keep",
+     "why": "The scope of each block is now said where it is read, and the state colours keep one meaning per row."
+    },
+    {
+     "q": "extremes",
+     "at": "longest@1280",
+     "see": "64-character ids, package names and versions wrap inside their own cells",
+     "do": "keep",
+     "why": "Values with no break point must wrap somewhere, and they stay inside their own column without overlapping the next one."
+    },
+    {
+     "q": "kit",
+     "at": "waiting@375",
+     "see": "disabled Open and Refresh use the same size and radius as the enabled ones, only paler",
+     "do": "keep",
+     "why": "Every control and panel takes its spacing and radius from the same named scale."
+    },
+    {
+     "q": "source",
+     "at": "app/dashboard.html:1",
+     "see": "one file; the new rules are one empty-state message and two hidden attributes",
+     "do": "keep",
+     "why": "The changes add no copied markup and no literal size beside the named ones."
+    }
+   ]
   }
  ],
  "review": [],
