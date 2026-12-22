@@ -254,6 +254,12 @@ function details(token,my){ // severity of each advisory and criticality of each
   }
   if(!need.length){$("view").setAttribute("aria-busy","false");route();}else pump();
 }
+function scanAge(s){ // how old the scan the exposures come from is, against today's day
+  if(s==null)return "never scanned: its exposures are not known";
+  var day=last?last.s.day:s,age=day-s;
+  if(age<=0)return "day "+s+", today";
+  return "day "+s+", "+age+" day"+(age===1?"":"s")+" ago"+(age>7?" — older than a week: what it runs may have changed":"");
+}
 function weight(x){
   var a=advs[x.advisory_id],d=deps[x.deployment_id];
   var w=(a?a.severity:1)*(d?d.criticality:1);
@@ -346,7 +352,7 @@ function deployment(v,id){
   if(d===false){p.appendChild(txt("p","hint","The service knows no deployment "+id+"."));return;}
   if(d){var kv=txt("dl","kv");
     [["Team",d.team_id],["Criticality",String(d.criticality)],["Windows",d.windows.slice().sort().map(function(w){return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][w]+" ("+w+")";}).join(", ")],
-     ["Last scan",d.last_scan_day==null?"never":"day "+d.last_scan_day],["Packages",null]]
+     ["Last scan",scanAge(d.last_scan_day)],["Packages",null]]
      .forEach(function(r){kv.appendChild(txt("dt",null,r[0]));var dd=txt("dd",null,r[1]);
        if(r[1]===null){if(!d.packages.length)dd.textContent="none";else{d.packages.forEach(function(q){var li=txt("div","pkl");li.appendChild(word("span",q.ecosystem+" "+q.package));li.appendChild(document.createTextNode(" at "));li.appendChild(word("span",q.version));dd.appendChild(li);});}}
        kv.appendChild(dd);});p.appendChild(kv);}
@@ -362,7 +368,7 @@ function advisory(v,id){
   if(!a&&a!==false&&!asked["a"+id]){asked["a"+id]=1;api("/advisories/"+enc(id),$("token").value).then(function(r){advs[id]=(r.status===200&&r.body)?r.body.advisory:false;route();});p.appendChild(txt("p","busy","Reading advisory "+id+"…"));return;}
   if(a===false){p.appendChild(txt("p","hint","The service knows no advisory "+id+"."));return;}
   if(a){var kv=txt("dl","kv");
-    [["Package",a.ecosystem+" "+a.package],["Severity",String(a.severity)],["Likelihood",String(a.likelihood)],["Published","day "+a.published_day],
+    [["Package",a.ecosystem+" "+a.package],["Severity",String(a.severity)],["Likelihood of exploitation",a.likelihood+" in 1000 ("+(a.likelihood/10)+" %)"],["Published","day "+a.published_day],
      ["Exploited",a.exploited_day==null?"not flagged":"since day "+a.exploited_day],["Ranges",a.ranges.map(function(r){return "from "+(r.introduced==null?"the first":r.introduced)+" until "+(r.fixed==null?"no fix":r.fixed);}).join("; ")]]
      .forEach(function(r){kv.appendChild(txt("dt",null,r[0]));kv.appendChild(txt("dd",null,r[1]));});p.appendChild(kv);}
   if(loadingNote(p))return;
