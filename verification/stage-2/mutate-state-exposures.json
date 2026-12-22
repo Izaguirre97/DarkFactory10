@@ -1,0 +1,1 @@
+{"method": "GET", "path": "/exposures?limit=500", "headers": {"Authorization": "Bearer ops-tok"}}

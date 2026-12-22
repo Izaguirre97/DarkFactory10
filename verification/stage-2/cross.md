@@ -3,7 +3,7 @@
 # One line per earlier area; every new element goes on it once, under meets or under apart:
 #   cross AREA | meets: NEW = TEST; NEW = TEST | apart: NEW = REASON; NEW = REASON
 # Tests are in stage-2/tests. test_cross.py was written after the seal: its findings go through the case tool.
-# test_restart_* kill and start the container when DF_SERVE_NAME is set (the judging run).
+# test_restart_* kill and start the container when KILL_CONTAINER is set (the judging run).
 # test_dashboard_browser.py drives the page in a headless Chrome (it skips without one); dfui and dfwalk
 # check the page again at judging.
 cross scope | meets: ecosystem = test_same_name_two_ecosystems; exposures_ecosystem_param = test_exposures_filter; wren_order = test_wren_order; heron_order = test_heron_order; crane_order = test_crane_order; shared_slot = test_shared_slot_non_plain; yanks = test_plan_skips_yanked; freezes = test_frozen_days_no_upgrade; stage1_import = test_import_stage1_document | apart: dashboard = the page only reads state and rules one to four govern state
@@ -23,3 +23,7 @@ cross risk and summary | meets: ecosystem = test_hard_search_ecosystems_full_vol
 cross repeats | meets: ecosystem = test_eco_body_repeat; wren_order = test_restart_new_elements; heron_order = test_version_text_repeat; crane_order = test_restart_new_elements; yanks = test_yank_freeze_repeats; freezes = test_concurrent_freeze_key; stage1_import = test_import_stage1_document | apart: exposures_ecosystem_param = a read carries no Idempotency-Key; shared_slot = slot counting has no request of its own; dashboard = a page read carries no Idempotency-Key
 cross state transfer | meets: ecosystem = test_transfer_keeps_yanks_freezes; exposures_ecosystem_param = test_restart_new_elements; wren_order = test_restart_new_elements; heron_order = test_transfer_keeps_yanks_freezes; crane_order = test_restart_new_elements; shared_slot = test_restart_new_elements; yanks = test_transfer_keeps_yanks_freezes; freezes = test_transfer_keeps_yanks_freezes; stage1_import = test_import_stage1_document | apart: dashboard = the page holds no state to transfer
 cross concurrency | meets: ecosystem = test_concurrent_yanks; exposures_ecosystem_param = test_limits_import_and_dashboard; shared_slot = test_concurrent_shared_slot_plans; yanks = test_concurrent_yanks; freezes = test_concurrent_freeze_key; dashboard = test_limits_import_and_dashboard | apart: wren_order = a pure comparison with no shared state; heron_order = a pure comparison with no shared state; crane_order = a pure comparison with no shared state; stage1_import = a test route the harness runs alone
+change RUN.md | hunks 5 | touches: none | case: none
+change app/core.py | hunks 45 | touches: versions, releases, advisories, deployments and scans, exposures, plans, access, days, risk and summary | case: test_record_and_scan_replace
+change app/planner.py | hunks 20 | touches: plans, days, limits | case: test_hard_search_full_volume
+change app/server.py | hunks 49 | touches: access, delivery, restart, days, repeats, state transfer, exposures, plans, concurrency, limits, runtime contract | case: test_export_import_roundtrip

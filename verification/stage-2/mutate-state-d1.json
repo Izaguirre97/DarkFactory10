@@ -1,0 +1,1 @@
+{"method": "GET", "path": "/deployments/d1", "headers": {"Authorization": "Bearer ops-tok"}}

@@ -2,7 +2,7 @@
 not run on it (verification/stage-2/cross.md names the meetings; each docstring names its ids).
 
 A restart cannot be made from inside a test: test_restart_* kill and start the container through
-dfserve when DF_SERVE_NAME names it (the judging run), and otherwise transfer the state through
+dfserve when KILL_CONTAINER names it (the judging run), and otherwise transfer the state through
 export and import, the nearest interruption a test can make alone."""
 from __future__ import annotations
 
@@ -209,7 +209,7 @@ class TestCross(unittest.TestCase):
 
     # --- restart and limits on the new elements ------------------------------------------------
     def interrupt(self):
-        name = os.environ.get("DF_SERVE_NAME")
+        name = os.environ.get("KILL_CONTAINER")
         if name:
             subprocess.run(["dfserve", "--kill", name], check=True, capture_output=True)
             st = subprocess.run(["dfserve", "--start", name], check=True, capture_output=True, text=True)
