@@ -22,7 +22,6 @@ SETS = os.environ.get("PLAN_SETS", "1") == "1"             # value requirement s
 GAP_CAP = 60                                                # days looked ahead for a window
 SEARCH_CAP = 4000                                           # sets tried per search (rule 4)
 VALUE_CAP = 300                                             # sets tried per search (valuing)
-MAX_SET = 8                                                 # upgrades in one set at most
 STOP = float(os.environ.get("PLAN_STOP", "0.7"))            # seconds after which rule 4 stops
 
 # The guards count from the request's arrival (set by the server for each request), so the time a
@@ -158,7 +157,7 @@ class Plan:
     def ch_cost(self, ch: dict) -> int:
         return sum(self.cost(p, j) for p, j in ch.items())
 
-    def sets(self, dep, pkg, targets, cap: int, max_size: int = MAX_SET) -> list:
+    def sets(self, dep, pkg, targets, cap: int, max_size: int | None = None) -> list:
         """Every set with the fewest upgrades of dep, moving pkg to one of `targets`, that rule 3
         lets join the plan together (within slots), or []. Breadth first over the sets that mend
         the first broken requirement (move the required package into the range, or the holder
@@ -167,7 +166,8 @@ class Plan:
         level = [{pkg: j} for j in targets]
         seen = {frozenset(c.items()) for c in level}
         tried = 0
-        for _size in range(max_size):
+        # a set moves each package of the deployment at most once: no size cap below that
+        for _size in range(len(dep.packages) if max_size is None else max_size):
             valid, nxt = [], []
             for ch in level:
                 if self.ch_cost(ch) > room:
@@ -359,8 +359,9 @@ def baseline(state, day: int, slots: int) -> list:  # pylint: disable=too-many-l
 
 
 def complete(plan, state, day: int, stop_at: float | None = None):
-    """Rule 4 (stage 3): while slots remain, add a set of upgrades of one deployment that rule 3
-    allows and that closes an open exposure, until none is left. Searched per (deployment,
+    """Rule 4 (stage 3): add a set of upgrades of one deployment that rule 3 allows, that fits in
+    the slots left (a set of versions the plan holds takes none) and that closes an open
+    exposure, until none is left. Searched per (deployment,
     package) over every version that closes one of its open exposures; deployments that run the
     same versions after the plan share one search (cached on their versions, the slots held and
     the room left). Past `stop_at` (the plan's own guard) the completion ends."""
@@ -397,14 +398,17 @@ def complete(plan, state, day: int, stop_at: float | None = None):
         g = plan.gen.get(dep.id, 0)
         got = sigs.get(dep.id)
         if got is None or got[0] != g:
-            vs = tuple((q, plan.key(dep, q)) for q in sorted(dep.packages))
+            # the versions after the plan and which packages the plan already moves: a package
+            # the plan moves cannot move again, so equal versions alone do not make equal searches
+            vs = tuple((q, plan.key(dep, q), plan.done(dep, q)) for q in sorted(dep.packages))
             got = (g, sig_ids.setdefault(vs, len(sig_ids)))
             sigs[dep.id] = got
         return got[1]
-    while plan.used < plan.slots:
+    # once the slots are taken, a set whose versions the plan already holds still joins (no slot)
+    while True:
         progress = False
         for dep, pkg, targets in todo:
-            if plan.used >= plan.slots or (stop_at is not None and time.perf_counter() > stop_at):
+            if stop_at is not None and time.perf_counter() > stop_at:
                 return
             if plan.done(dep, pkg):
                 continue
@@ -426,7 +430,7 @@ def complete(plan, state, day: int, stop_at: float | None = None):
                     if got:
                         ch = min(got, key=lambda c: (plan.ch_cost(c), sorted(c.items())))
                 found[ck] = (plan.ggen, room, ch)
-            if ch is None:
+            if ch is None or any(plan.done(dep, q) for q in ch):
                 continue
             plan.add_set(dep, ch)
             progress = True

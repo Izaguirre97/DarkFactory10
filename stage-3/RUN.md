@@ -88,4 +88,7 @@ Stage 1:
   min(slots, candidates). Readings: windows kept as given; upgrades in rank order; role answer
   `{"token": {"role", "day"}}`.
 - Experiment switches (not needed to run): `PLAN_MODE` (avg, smith, gap), `PLAN_OPENED`, `PLAN_EXTRA`,
-  `PLAN_TAU`, `PLAN_DEADLINE`, `SELFCHECK=1` (summary checked against a full pass).
+  `PLAN_TAU`, `PLAN_DEADLINE` (seconds from a plan request's arrival after which the default
+  stops valuing, 0.25), `PLAN_STOP` (seconds from the arrival after which rule 4's completion
+  stops, 0.7), `PLAN_SETS` (1: the default values requirement sets as units; 0: only rule 4's
+  completion adds sets), `SELFCHECK=1` (summary checked against a full pass).
