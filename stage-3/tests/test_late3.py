@@ -33,6 +33,22 @@ class TestLate3(Base):
         p = self.plan_ok(0, 9)
         self.assertEqual(len(p["upgrades"]), 9, p)
 
+    def test_rule4_set_with_choices(self):
+        """S-3.15 S-3.14: 12 packages require libz below 2.0.0, each with two newer releases that need libz 2.0.0;
+        any set moving libz and all 12 (to either release) closes the exposure"""
+        self.fleet(["d1"])
+        cl = [f"c{i:02d}" for i in range(1, 13)]
+        self.rel("wren", "libz", "1.0.0", 0)
+        self.rel("wren", "libz", "2.0.0", 0)
+        for c in cl:
+            self.rel("wren", c, "1.0.0", 0, [req("libz", None, "2.0.0")])
+            for v in ("2.0.0", "2.1.0"):
+                self.rel("wren", c, v, 0, [req("libz", "2.0.0", None)])
+        self.scan("d1", [("wren", "libz", "1.0.0")] + [("wren", c, "1.0.0") for c in cl], 0)
+        self.advise("A", "wren", "libz", [(None, "2.0.0")], 90, 0)
+        p = self.plan_ok(0, 13)
+        self.assertEqual(len(p["upgrades"]), 13, p)
+
     def equal_after(self, ids):
         self.fleet(ids)
         self.rel("wren", "app", "1.0.0", 0)
