@@ -119,6 +119,25 @@ for clients in (12, 29):
        and all(v in ("2.0.0", "2.1.0", "2.2.0") for d, p, v in got if p != "libz"),
        f"choices: {size} slots: a set of {size} upgrades {sorted(got)}")
 
+# ---- the largest set where each client's newer releases differ only in what holds anyway ----
+for clients in (12, 28):
+    reset(["d1"])
+    for p, v in (("libz", "1.0.0"), ("libz", "2.0.0"), ("xx", "1.0.0"), ("yy", "1.0.0")):
+        rel(p, v)
+    names = [f"c{i:02}" for i in range(clients)]
+    for c in names:
+        rel(c, "1.0.0", [rq("libz", None, "2.0.0")])
+        rel(c, "2.0.0", [rq("libz", "2.0.0", None)])
+        rel(c, "2.1.0", [rq("libz", "2.0.0", None), rq("xx", None, None)])
+        rel(c, "2.2.0", [rq("libz", "2.0.0", None), rq("yy", "1.0.0", "2.0.0")])
+    scan("d1", [("libz", "1.0.0"), ("xx", "1.0.0"), ("yy", "1.0.0")] + [(c, "1.0.0") for c in names])
+    adv("A", "libz", None, "2.0.0", 90)
+    size = clients + 1
+    ok(plan(0, size - 1) == [], f"distinct: {size - 1} slots: no set of {size} fits")
+    got = plan(1, size)
+    ok(len(got) == size and ("d1", "libz", "2.0.0") in got,
+       f"distinct: {size} slots: a set of {size} upgrades {sorted(got)}")
+
 # ---- equal versions once the plan moves one deployment, in every reset order ----
 for order in itertools.permutations(["da", "db", "dc"]):
     reset(list(order))
