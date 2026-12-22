@@ -3,3 +3,4 @@ run: DF_URL={url} BASE_URL={url} python3 -W ignore::ResourceWarning -m unittest 
 transfer: GET /_test/export POST /_test/import
 precedence: on | "A request is checked in this order, and the first failure is the response: the token, what the caller may do, the ids in the path, the body"
 free: GET /_test/export $ | "The format of the document is the service's own."
+free: POST /plans $.plan.upgrades | "Which upgrades go on the plan is the service's decision."
