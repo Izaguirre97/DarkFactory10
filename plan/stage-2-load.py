@@ -168,57 +168,61 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
     day = [0]
     flip = [0]
 
-    gate = threading.Barrier(INFLIGHT - 1)
+    gate = threading.Barrier(INFLIGHT)     # the 49 workers and the day's plan: 50 in flight
 
     def background(cc, w):
-        # bursts: the 49 workers send together (49 in flight beside the day's plan), then pause,
-        # so the run stays far below the measuring proxy's connection churn (a new connection
-        # per request)
+        # bursts: once a day the 49 workers and the day's plan are sent together (50 in flight),
+        # each worker then sends three more; the run stays far below the measuring proxy's
+        # connection churn (a new connection per request)
         i = w
         while not stop.is_set():
             try:
-                gate.wait(timeout=5)
+                gate.wait(timeout=30)
             except threading.BrokenBarrierError:
                 return
             time.sleep(0.12)
-            d = day[0]
-            kind = i % 10
-            i += 7
-            if kind == 0:
-                k = 1 if (flip[0] + i) % 2 else 0
-                st = cc.call("POST", f"/deployments/dep-{i % DEPS:03}/scans",
-                             {"day": d, "packages": [P(p, k) for p in hot]}, "tok-scan")
-                expect(st, 200, 409)
-            elif kind == 1:
-                expect(cc.call("GET", "/exposures?limit=500", token="tok-ops"), 200)
-            elif kind == 2:
-                expect(cc.call("GET", "/summary", token="tok-ops"), 200)
-            elif kind == 3:
-                expect(cc.call("GET", f"/deployments/dep-{i % DEPS:03}", token="tok-ops"), 200)
-            elif kind == 4:
-                expect(cc.call("GET", f"/advisories/ADV-{i % ADVS:04}", token="tok-ops"), 200)
-            elif kind == 5:
-                t = (i % DEPS) % TEAMS
-                expect(cc.call("GET", f"/exposures?limit=500&after=dep-{i % DEPS:03}/ADV-0100",
-                               token=f"tok-team-{t:02}"), 200, 401)
-            elif kind == 6:
-                expect(cc.call("POST", f"/deployments/dep-{i % DEPS:03}/changes",
-                               {"day": d, "criticality": 1 + i % 5}, "tok-ops"), 200, 409)
-            elif kind == 7:
-                p = pk[PER_DEP + i % (PKGS - PER_DEP)]
-                if i % 3:
-                    expect(cc.call("POST", "/releases", {**P(p, RELS_PER + i), "day": d}, "tok-feed"), 201, 409)
-                else:
-                    expect(cc.call("POST", "/yanks", {**P(p, i % RELS_PER), "day": d}, "tok-feed"), 200, 409)
-            elif kind == 9 and i % 2:
-                expect(cc.call("POST", "/freezes", {"deployment_id": f"dep-{i % DEPS:03}", "from": d + 1,
-                                                    "until": d + 1 + i % 3, "day": d}, "tok-ops"), 201, 409)
-            elif kind == 9:
-                expect(cc.call("GET", "/exposures?ecosystem=" + ECOS[i % 4] + "&limit=500", token="tok-ops"), 200)
-            elif kind == 8:
-                expect(cc.call("GET", f"/exposures?deployment_id=dep-{i % DEPS:03}&limit=500", token="tok-ops"), 200)
+            for _ in range(4):
+                one(cc, i)
+                i += 7
+
+    def one(cc, i):
+        d = day[0]
+        kind = i % 10
+        if kind == 0:
+            k = 1 if (flip[0] + i) % 2 else 0
+            st = cc.call("POST", f"/deployments/dep-{i % DEPS:03}/scans",
+                         {"day": d, "packages": [P(p, k) for p in hot]}, "tok-scan")
+            expect(st, 200, 409)
+        elif kind == 1:
+            expect(cc.call("GET", "/exposures?limit=500", token="tok-ops"), 200)
+        elif kind == 2:
+            expect(cc.call("GET", "/summary", token="tok-ops"), 200)
+        elif kind == 3:
+            expect(cc.call("GET", f"/deployments/dep-{i % DEPS:03}", token="tok-ops"), 200)
+        elif kind == 4:
+            expect(cc.call("GET", f"/advisories/ADV-{i % ADVS:04}", token="tok-ops"), 200)
+        elif kind == 5:
+            t = (i % DEPS) % TEAMS
+            expect(cc.call("GET", f"/exposures?limit=500&after=dep-{i % DEPS:03}/ADV-0100",
+                           token=f"tok-team-{t:02}"), 200, 401)
+        elif kind == 6:
+            expect(cc.call("POST", f"/deployments/dep-{i % DEPS:03}/changes",
+                           {"day": d, "criticality": 1 + i % 5}, "tok-ops"), 200, 409)
+        elif kind == 7:
+            p = pk[PER_DEP + i % (PKGS - PER_DEP)]
+            if i % 3:
+                expect(cc.call("POST", "/releases", {**P(p, RELS_PER + i), "day": d}, "tok-feed"), 201, 409)
             else:
-                expect(cc.call("GET", "/dashboard", key=False), 200)
+                expect(cc.call("POST", "/yanks", {**P(p, i % RELS_PER), "day": d}, "tok-feed"), 200, 409)
+        elif kind == 9 and i % 2:
+            expect(cc.call("POST", "/freezes", {"deployment_id": f"dep-{i % DEPS:03}", "from": d + 1,
+                                                "until": d + 1 + i % 3, "day": d}, "tok-ops"), 201, 409)
+        elif kind == 9:
+            expect(cc.call("GET", "/exposures?ecosystem=" + ECOS[i % 4] + "&limit=500", token="tok-ops"), 200)
+        elif kind == 8:
+            expect(cc.call("GET", f"/exposures?deployment_id=dep-{i % DEPS:03}&limit=500", token="tok-ops"), 200)
+        else:
+            expect(cc.call("GET", "/dashboard", key=False), 200)
 
     workers = [threading.Thread(target=lambda w=w: background(Conn(), w)) for w in range(INFLIGHT - 1)]
     for t in workers:
@@ -233,6 +237,8 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
             if flagged < ADVS:
                 expect(c.call("POST", f"/advisories/ADV-{flagged:04}/exploited", {"day": d}, "tok-feed"), 200)
                 flagged += 1
+        gate.wait(timeout=30)
+        time.sleep(0.12)
         t0 = time.monotonic()
         expect(c.call("POST", "/plans", {"day": d, "slots": 1000}, "tok-ops"), 201)
         worst = max(worst, time.monotonic() - t0)
