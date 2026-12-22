@@ -267,16 +267,18 @@ def vb_plan(b):
 # ---- state ------------------------------------------------------------------------------
 
 class Exposure:
-    __slots__ = ("dep", "adv", "pkg", "version", "opened", "fix_by")
+    __slots__ = ("dep", "adv", "pkg", "version", "opened", "fix_by", "snap")
 
     def __init__(self, dep, adv, pkg, version, opened, due):
         self.dep, self.adv, self.pkg, self.version = dep, adv, pkg, version
         self.opened, self.fix_by = opened, due
+        self.snap = None
 
 
 class Deployment:
     __slots__ = ("id", "team", "crit", "windows", "packages", "last_scan", "exp",
-                 "exp_ids", "exp_by_pkg", "exp_eco", "freezes", "via", "hist", "hist_days")
+                 "exp_ids", "exp_by_pkg", "exp_eco", "freezes", "via", "hist", "hist_days",
+                 "pk_snap")
 
     def __init__(self, did, team, crit, windows):
         self.id, self.team, self.crit, self.windows = did, team, crit, list(windows)
@@ -290,6 +292,7 @@ class Deployment:
         self.via: dict = {}           # (ecosystem, name) -> tuple of top-level names reaching it
         self.hist: list = []          # snapshots at the end of each day it changed (Snap)
         self.hist_days: list = []     # their days, for bisect
+        self.pk_snap = None           # the packages as a snapshot holds them (until a scan)
 
     def frozen(self, day: int) -> bool:
         for frm, until in self.freezes:
@@ -305,9 +308,19 @@ class Snap:  # pylint: disable=too-few-public-methods
 
     def __init__(self, dep: "Deployment"):
         self.crit, self.windows, self.last_scan = dep.crit, tuple(dep.windows), dep.last_scan
-        self.packages = tuple((p[0], p[1], dep.packages[p][1]) for p in sorted(dep.packages))
-        self.exps = tuple((aid, e.pkg, e.version, dep.via.get(e.pkg, ()), e.opened, e.fix_by)
-                          for aid in dep.exp_ids for e in (dep.exp[aid],))
+        pk = dep.pk_snap
+        if pk is None:
+            pk = dep.pk_snap = tuple((p[0], p[1], dep.packages[p][1]) for p in sorted(dep.packages))
+        self.packages = pk
+        out = []
+        for aid in dep.exp_ids:         # an unchanged exposure shares its tuple across days
+            e = dep.exp[aid]
+            via = dep.via.get(e.pkg, ())
+            t = e.snap
+            if t is None or t[2] != e.version or t[3] != via:
+                t = e.snap = (aid, e.pkg, e.version, via, e.opened, e.fix_by)
+            out.append(t)
+        self.exps = tuple(out)
 
 
 class Advisory:
@@ -793,6 +806,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         old = dep.packages
         changed = [p for p in set(old) | set(new) if old.get(p) != new.get(p)]
         dep.packages = new
+        dep.pk_snap = None
         self.compute_via(dep)
         self.dirty.add(dep.id)
         for p in changed:
