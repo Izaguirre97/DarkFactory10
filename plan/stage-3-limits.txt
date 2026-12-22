@@ -1,0 +1,1 @@
+run bounds: python3 /root/df-ops/oficial10/run/product/plan/stage-3-load.py {url}

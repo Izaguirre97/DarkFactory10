@@ -22,6 +22,7 @@ GAP_CAP = 60                                                # days looked ahead 
 SEARCH_CAP = 4000                                           # sets tried per search (rule 4)
 VALUE_CAP = 300                                             # sets tried per search (valuing)
 MAX_SET = 8                                                 # upgrades in one set at most
+STOP = float(os.environ.get("PLAN_STOP", "0.6"))            # seconds after which rule 4 stops
 
 
 def make_plan(state, day: int, slots: int, policy: str = "default") -> list:
@@ -346,46 +347,71 @@ def baseline(state, day: int, slots: int) -> list:  # pylint: disable=too-many-l
     return plan.out
 
 
-def complete(plan, state, day: int):
+def complete(plan, state, day: int, stop_at: float | None = None):
     """Rule 4 (stage 3): while slots remain, add a set of upgrades of one deployment that rule 3
-    allows and that closes an open exposure, until none is left."""
+    allows and that closes an open exposure, until none is left. Searched per (deployment,
+    package) over every version that closes one of its open exposures; deployments that run the
+    same versions after the plan share one search (cached on their versions, the slots held and
+    the room left). Past `stop_at` (the plan's own guard) the completion ends."""
     deps = state.deps
-    neg: dict = {}
-    while plan.used < plan.slots:
-        progress = False
-        for _w, did, aid, pkg, i in rows_of(state, day):
-            if plan.used >= plan.slots:
-                break
-            dep = deps[did]
+    todo = []
+    for dep in deps.values():
+        if not dep.exp or not in_window(dep, day):
+            continue
+        for pkg, exps in dep.exp_by_pkg.items():
             if plan.done(dep, pkg):
                 continue
-            stamp = (plan.gen.get(did, 0), plan.ggen)
-            if neg.get((did, aid)) == stamp:
-                continue
             px = plan.px(pkg)
-            targets = closing(px, aid, i)
+            i = px.idx[dep.packages[pkg][0]]
+            mf = px.max_free
+            tg = set()
+            for aid in exps:
+                if mf[aid] > i:
+                    tg.update(closing(px, aid, i))
+            if tg:
+                todo.append((dep, pkg, tuple(sorted(tg))))
+    sigs: dict = {}                  # did -> (its upgrades, versions after the plan)
+    found: dict = {}                 # (versions, pkg, targets) -> (slots held, room, set or None)
+
+    def sig(dep):
+        g = plan.gen.get(dep.id, 0)
+        got = sigs.get(dep.id)
+        if got is None or got[0] != g:
+            got = (g, tuple((q, plan.key(dep, q)) for q in sorted(dep.packages)))
+            sigs[dep.id] = got
+        return got[1]
+    while plan.used < plan.slots:
+        progress = False
+        for dep, pkg, targets in todo:
+            if plan.used >= plan.slots or (stop_at is not None and time.perf_counter() > stop_at):
+                return
+            if plan.done(dep, pkg):
+                continue
             room = plan.slots - plan.used
-            single = None
-            for j in targets:
-                if plan.cost(pkg, j) <= room and plan.fits(dep, pkg, j):
-                    single = j
-                    break
-            if single is not None:
-                plan.add(dep, pkg, single)
-                progress = True
+            ck = (sig(dep), pkg, targets)
+            hit = found.get(ck)
+            if hit is not None and hit[0] == plan.ggen and (
+                    (hit[2] is None and room <= hit[1]) or
+                    (hit[2] is not None and plan.ch_cost(hit[2]) <= room)):
+                ch = hit[2]
+            else:
+                ch = None
+                for j in targets:
+                    if plan.cost(pkg, j) <= room and plan.fits(dep, pkg, j):
+                        ch = {pkg: j}
+                        break
+                if ch is None:
+                    got = plan.sets(dep, pkg, list(targets), SEARCH_CAP)
+                    if got:
+                        ch = min(got, key=lambda c: (plan.ch_cost(c), sorted(c.items())))
+                found[ck] = (plan.ggen, room, ch)
+            if ch is None:
                 continue
-            got = plan.sets(dep, pkg, targets, SEARCH_CAP)
-            if not got:
-                neg[(did, aid)] = stamp
-                continue
-            best = min(got, key=lambda ch: (plan.ch_cost(ch), sorted(ch.items())))
-            plan.add_set(dep, best)
+            plan.add_set(dep, ch)
             progress = True
         if not progress:
             break
 
-
-# ---- the default policy ------------------------------------------------------------------
 
 def next_gap(dep, day: int) -> int:
     """Days from `day` to the next day after it the deployment may be upgraded."""
@@ -564,19 +590,31 @@ def default(state, day: int, slots: int):  # pylint: disable=too-many-locals,too
             u.members.append((p, best))
             u.vals[id(p)] = best_v
 
+    checked: dict = {}           # (id(unit), did) -> (its upgrades then, still valid)
+
     def evaluate(u):
         live = []
         total = 0.0
+        gen = plan.gen
         for p, ch in u.members:
-            dep = deps[p.did]
-            if any(plan.done(dep, q) for q in ch):
-                continue
-            if len(ch) == 1:
-                q, j = next(iter(ch.items()))
-                if not plan.fits(dep, q, j):
+            did = p.did
+            g = gen.get(did, 0)
+            hit = checked.get((id(u), did))
+            if hit is not None and hit[0] == g:
+                if not hit[1]:
                     continue
-            elif plan.problem(dep, ch) is not None:
-                continue
+            else:
+                dep = deps[did]
+                good = not (g and any(plan.done(dep, q) for q in ch))
+                if good:
+                    if len(ch) == 1:
+                        q, j = next(iter(ch.items()))
+                        good = plan.fits(dep, q, j)
+                    else:
+                        good = plan.problem(dep, ch) is None
+                checked[(id(u), did)] = (g, good)
+                if not good:
+                    continue
             live.append((p, ch))
             total += u.vals[id(p)]
         cost = 0
@@ -626,7 +664,7 @@ def default(state, day: int, slots: int):  # pylint: disable=too-many-locals,too
                     u2.stamp += 1
                     heapq.heappush(heap, (prio(total2, cost2), u2.tie, u2.stamp, u2))
         plan.fresh.clear()
-    complete(plan, state, day)
+    complete(plan, state, day, started + STOP)
     return plan.out
 
 
