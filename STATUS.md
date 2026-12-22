@@ -50,7 +50,7 @@ Closing revision: -
 BLOCKs: 0
 Quality vs baseline: -
 Interface score: n/a
-Open risks: -
+Open risks: builder seat permission check refuses timed or load runs (ready 3, dflimit 3) since ~02:45Z; reading sent: retry the plain forms, no workaround through other seats
 
 ## Readings
 - Reading S-1.40 (stage 1): the POST /tokens body is `token`, `day`, and exactly one of `role` (value "feed" or "scanner") or `team_id`; both, neither, another role value or another field is 422 validation_failed. The 200 answer for a team is {"token": {"team_id", "day"}}; for a role it is {"token": {"role", "day"}}; checks require only the status and that the token is not repeated for a role answer (its exact shape stays open and unchecked).
