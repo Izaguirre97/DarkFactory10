@@ -49,7 +49,8 @@ S-3.46 | where: server.py import: floor = the highest accepted day of the replay
 S-3.47 | where: planner.py baseline(): pass order per the Lead's reading (default: finish the pass, then from the top)
 ## Assumptions
 <!-- Assumption: S-N.k | the default reading applied to an open id that has no reading -->
-(none: open ids S-3.8, S-3.28, S-3.29, S-3.34 and S-3.38 have the Lead's readings in STATUS.md)
+Assumption: S-3.41 | "requires": null is 422 validation_failed: requires is "a list of up to 10 requirements" and null is not a list (nearest explicit statement; absent means none).
+(open ids S-3.8, S-3.28, S-3.29, S-3.34 and S-3.38 have the Lead's readings in STATUS.md)
 ## Design
 <!-- the design against the stated limits: the guard of each element and its own caps, independent of the load; no budget or cap shared by every element (the sealed battery tries an element with no fix next to K = 1, 10 and 100 with one) -->
 Stage 2's design (stdlib, one state lock, journal of keyed answers with group commit, compressed export) with these additions against §2 (300 deployments, 30 packages each, 3,000 releases with up to 10 requirements, 600 advisories, 180 days, 1 s per request):
@@ -77,3 +78,4 @@ past-roundtrip | python3 plan/stage-3-past.py http://localhost:18103 | rc=0
 The starting policy moves each exposure to the oldest version rule 3 allows and only reaches multi-package fixes one set at a time, after every single upgrade; it ranks by today's weight only. The default keeps stage 2's valued, shared-slot groups and adds requirement sets as units: a set (e.g. library plus the clients that require it) shared by many deployments of a wren/heron/crane bundle costs its distinct versions once. Measure on world_3 profiles standard, shared and staggered, at small, default and largest sizes, default vs POLICY=baseline.
 ## Gates
 <!-- written by the gate tool; do not edit -->
+Defined: stage 3 at 2026-12-22T02:26:01Z box statements 8c391d6a2033e9a8330c61eada76725ead3d801d evaluation none
