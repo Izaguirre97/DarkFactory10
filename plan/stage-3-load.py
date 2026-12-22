@@ -20,6 +20,7 @@ import json
 import queue
 import sys
 import threading
+import os
 import time
 import urllib.parse
 
@@ -33,6 +34,18 @@ KEYN = [0]
 LOCK = threading.Lock()
 FAILS = []
 SEQ = [0]
+START = time.monotonic()
+PROGRESS = os.path.join(os.environ.get("TMPDIR", "/tmp"), "stage-3-load.progress")
+
+
+def say(*a):
+    # each line also goes to a progress file with the seconds since the start, kept if the run is cut short
+    print(*a, flush=True)
+    try:
+        with open(PROGRESS, "a") as f:
+            f.write("%7.1f %s\n" % (time.monotonic() - START, " ".join(str(x) for x in a)))
+    except OSError:
+        pass
 
 
 class Conn:
@@ -159,16 +172,16 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
                                                                          **({"requires": needs(p, k)} if p in hot else {})},
                                                   "tok-feed"), 201)
               for p in pk for k in range(RELS_PER)])
-    print("BOUND packages", PKGS, flush=True)
-    print("BOUND releases", PKGS * RELS_PER, flush=True)
-    print("BOUND requires", max(len(needs(p, 0)) for p in hot), flush=True)
+    say("BOUND packages", PKGS)
+    say("BOUND releases", PKGS * RELS_PER)
+    say("BOUND requires", max(len(needs(p, 0)) for p in hot))
     # every deployment runs the 30 advised packages at 1.0.0
     scan = [P(p, 0) for p in hot]
     parallel([lambda cc, d=d: expect(cc.call("POST", f"/deployments/dep-{d:03}/scans", {"day": 0, "packages": scan}, "tok-scan"), 200)
               for d in range(DEPS)])
-    print("BOUND teams", TEAMS, flush=True)
-    print("BOUND deployments", DEPS, flush=True)
-    print("BOUND packages_per_deployment", PER_DEP, flush=True)
+    say("BOUND teams", TEAMS)
+    say("BOUND deployments", DEPS)
+    say("BOUND packages_per_deployment", PER_DEP)
     # 600 advisories, 20 per hot package, all covering 1.0.0 and 1.1.0; on the odd packages the
     # ranges together cover every version, so no version is outside every range
     advs = []
@@ -188,9 +201,9 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         advs.append({"advisory_id": f"ADV-{n:04}", "ecosystem": e, "package": p, "ranges": ranges,
                      "severity": (n * 37) % 101, "likelihood": (n * 53) % 1001, "day": 0})
     parallel([lambda cc, a=a: expect(cc.call("POST", "/advisories", a, "tok-feed"), 201) for a in advs])
-    print("BOUND advisories", ADVS, flush=True)
+    say("BOUND advisories", ADVS)
     s = c.call("GET", "/summary", token="tok-ops")
-    print("open exposures", s[1].get("open_exposures"), flush=True)
+    say("open exposures", s[1].get("open_exposures"))
 
     # mixed load, 50 in flight, day by day
     stop = threading.Event()
@@ -259,7 +272,7 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         else:
             expect(cc.call("GET", "/dashboard", key=False), 200)
 
-    print("setup seconds", round(time.monotonic() - T0, 1), flush=True)
+    say("setup seconds", round(time.monotonic() - T0, 1))
     T1 = time.monotonic()
     workers = [threading.Thread(target=lambda w=w: background(Conn(), w)) for w in range(INFLIGHT - 1)]
     for t in workers:
@@ -276,6 +289,8 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
                 flagged += 1
         # every day changes the state (history for the past reads); the 50-in-flight burst with the day's
         # plan runs every BURST_EVERY days and on the last day, on the fullest state (the limit job's take is capped)
+        if d % 30 == 0:
+            say("day", d, "worst plan so far", round(worst, 3))
         if d % BURST_EVERY and d != DAYS_RUN - 1:
             expect(c.call("POST", f"/deployments/dep-{d % DEPS:03}/changes",
                           {"day": d, "criticality": 1 + d % 5}, "tok-ops"), 200, 409)
@@ -284,24 +299,24 @@ def main():  # pylint: disable=too-many-locals,too-many-statements
         t0 = time.monotonic()
         expect(c.call("POST", "/plans", {"day": d, "slots": 1000}, "tok-ops"), 201)
         worst = max(worst, time.monotonic() - t0)
-    print("BOUND days", DAYS_RUN if not QUICK else DAYS_RUN, flush=True)
-    print("mixed load seconds", round(time.monotonic() - T1, 1), flush=True)
+    say("BOUND days", DAYS_RUN if not QUICK else DAYS_RUN)
+    say("mixed load seconds", round(time.monotonic() - T1, 1))
     stop.set()
     gate.abort()
     for t in workers:
         t.join()
-    print("worst plan seen by the client", round(worst, 3), flush=True)
+    say("worst plan seen by the client", round(worst, 3))
     expect(c.call("POST", "/tokens", {"team_id": "team-00", "token": "tok-new-00", "day": DAYS_RUN - 1}, "tok-ops"), 200)
     t0 = time.monotonic()
     st, doc = c.call("GET", "/_test/export")
-    print("export seconds", round(time.monotonic() - t0, 3), flush=True)
+    say("export seconds", round(time.monotonic() - t0, 3))
     t0 = time.monotonic()
     expect(c.call("POST", "/_test/import", doc, key=False), 204)
-    print("import seconds", round(time.monotonic() - t0, 3), flush=True)
+    say("import seconds", round(time.monotonic() - t0, 3))
     s2 = c.call("GET", "/summary", token="tok-ops")
     if s2[1] != c.call("GET", "/summary", token="tok-ops")[1]:
         FAILS.append("summary unstable")
-    print("FAILS", len(FAILS), FAILS[:5], flush=True)
+    say("FAILS", len(FAILS), FAILS[:5])
 
 
 if __name__ == "__main__":
