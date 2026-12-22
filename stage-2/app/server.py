@@ -1,6 +1,7 @@
 """Exposure HTTP service: routing, the order of checks, retries, durability."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import socket
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -97,9 +99,11 @@ def match(segs):
 
 
 class Journal:
-    """base.json names the reset body and the journal file of its generation; the journal
-    holds one keyed answer per line, fsync'd before the answer is sent. A rebase writes the
-    new journal under a new name first and replaces base.json last (atomic rename)."""
+    """base.json names the reset body and the journal file of its generation. The journal holds
+    one keyed answer per record: a header line (caller, key, path, body, status) and the answer
+    line as sent; a record is written in one write before the answer is sent and fsync'd by a
+    group commit. A rebase writes the new journal under a new name first and replaces base.json
+    last (atomic rename)."""
 
     def __init__(self, folder: str):
         self.folder = folder
@@ -112,22 +116,26 @@ class Journal:
         self.synced_fh, self.synced = None, 0
 
     def load(self):
+        """(stored base, journal bytes of whole records), or (None, b"")."""
         try:
             with open(self.base, "rb") as f:
                 stored = loads(f.read())
         except FileNotFoundError:
-            return None, []
+            return None, b""
         self.name = stored["journal"]
-        entries = []
+        path = os.path.join(self.folder, self.name)
         try:
-            with open(os.path.join(self.folder, self.name), "rb") as f:
-                for line in f:
-                    if not line.endswith(b"\n"):
-                        break          # torn write: its answer was never sent
-                    entries.append(loads(line))
+            with open(path, "rb") as f:
+                data = f.read()
         except FileNotFoundError:
-            pass
-        return stored, entries
+            return stored, b""
+        good = whole_records(data)
+        if good < len(data):           # a torn last record: its answer was never sent
+            with open(path, "r+b") as f:
+                f.truncate(good)
+                f.flush()
+                os.fsync(f.fileno())
+        return stored, data[:good]
 
     def _fsync_dir(self):
         fd = os.open(self.folder, os.O_RDONLY)
@@ -136,15 +144,14 @@ class Journal:
         finally:
             os.close(fd)
 
-    def rebase(self, reset, entries):
+    def rebase(self, reset, text: bytes):
         if self.fh:
             self.fh.close()
             self.fh = None
         old = self.name
         name = f"journal-{time.time_ns()}.jsonl"
         with open(os.path.join(self.folder, name), "wb") as f:
-            for e in entries:
-                f.write(canon(e).encode() + b"\n")
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         tmpb = self.base + ".tmp"
@@ -161,16 +168,16 @@ class Journal:
             except FileNotFoundError:
                 pass
 
-    def append_line(self, line: str):
+    def append(self, data: bytes):
         if self.fh is None:
             self.fh = open(os.path.join(self.folder, self.name), "ab")  # pylint: disable=consider-using-with
-        self.fh.write(line.encode() + b"\n")
+        self.fh.write(data)
         self.fh.flush()               # in the kernel now: a killed process loses nothing
         self.written += 1
         return self.fh, self.written
 
     def sync(self, fh, seq: int):
-        """Group commit, outside the state lock: one fsync covers every line written before
+        """Group commit, outside the state lock: one fsync covers every record written before
         it, so concurrent writers share it and a slow disk never queues the state lock."""
         with self.sync_lock:
             if self.synced_fh is fh and self.synced >= seq:
@@ -182,66 +189,85 @@ class Journal:
             self.synced_fh, self.synced = fh, seq
 
 
+def whole_records(data: bytes) -> int:
+    """Length of the prefix of `data` made of whole records (pairs of complete lines)."""
+    end = data.rfind(b"\n") + 1
+    if end == 0:
+        return 0
+    if data.count(b"\n", 0, end) % 2:
+        end = data.rfind(b"\n", 0, end - 1) + 1
+    return end
+
+
+def records(text: bytes):
+    """(header dict, answer bytes) of each record of a journal text."""
+    lines = text.split(b"\n")
+    for k in range(0, len(lines) - 1, 2):
+        yield loads(lines[k]), lines[k + 1]
+
+
 class Service:
+    """The state, its journal and what an export carries: the reset and the journal text,
+    compressed as it grows (zlib streams, one per generation) and tagged with a running HMAC
+    over the reset and that text."""
+
     def __init__(self, folder: str):
         self.lock = threading.Lock()
         self.journal = Journal(folder)
-        self.entries: list = []        # canonical text of each journal entry
-        self.mac = None
-        stored, entries = self.journal.load()
+        stored, text = self.journal.load()
         if stored is None:
             self.reset_body = EMPTY_RESET
             self.state = State(EMPTY_RESET)
-            self.journal.rebase(EMPTY_RESET, [])
+            self.journal.rebase(EMPTY_RESET, b"")
         else:
             self.reset_body = stored["reset"]
-            self.state = self.replay(self.reset_body, entries)
-        self.set_entries([canon(e) for e in entries] if stored is not None else [])
+            self.state = self.replay(self.reset_body, text)
+        self.start_export(self.reset_body, text)
 
-    # ---- the export's running tag: HMAC over canon({"entries": [...], "reset": ...}) ----
-    def set_entries(self, lines):
-        self.entries = []
-        self.mac = hmac.new(TAG_KEY, b'{"entries":[', hashlib.sha256)
-        for line in lines:
-            self.add_entry(line)
+    # ---- what an export carries ----
+    def start_export(self, reset, text: bytes, chunks=None, mac=None):
+        if mac is None:
+            mac = hmac.new(TAG_KEY, canon(reset).encode() + b"\n", hashlib.sha256)
+            mac.update(text)
+        self.mac = mac
+        self.zchunks = list(chunks) if chunks is not None else []
+        self.z = zlib.compressobj(1)
+        self.zcur = bytearray()
+        if chunks is None and text:
+            self.zcur += self.z.compress(text)
 
-    def add_entry(self, line: str):
-        if self.entries:
-            self.mac.update(b",")
-        self.mac.update(line.encode())
-        self.entries.append(line)
+    def add_export(self, data: bytes):
+        self.mac.update(data)
+        self.zcur += self.z.compress(data)
 
     # ---- replay ----
     @staticmethod
-    def replay(reset, entries) -> State:
+    def replay(reset, text: bytes) -> State:
         st = State(reset)
-        for e in entries:
-            Service.apply_entry(st, e)
+        for h, answer in records(text):
+            Service.apply_entry(st, h, answer)
         return st
 
     @staticmethod
-    def apply_entry(st: State, e):
-        caller, key, path, body = e["c"], e["k"], e["p"], e["b"]
-        status, answer = e["s"], e["a"]
+    def apply_entry(st: State, h, answer: bytes):
+        caller, key, path, body, status = h["c"], h["k"], h["p"], h["b"], h["s"]
         segs = split_path(path)
         path = "/" + "/".join(segs)
         pattern, ids = match(segs)
         _perm, _val, opname = KEYED[("POST", pattern)]
         if status == 422:
-            if isinstance(e.get("rc"), str):
-                cb = e["rc"]               # the comparison text as first computed
-            elif isinstance(e.get("r"), str):
-                cb = body_canon(e["r"].encode())     # a stage 1 document
+            if isinstance(h.get("rc"), str):
+                cb = h["rc"]               # the comparison text as first computed
+            elif isinstance(h.get("r"), str):
+                cb = body_canon(h["r"].encode())     # a stage 1 document
             else:
                 raise ValueError("a stored refusal without its body")
-            st.keys[(caller, key)] = (path, cb, status, answer)
+            st.keys[(caller, key)] = (path, cb, status, RawJSON(answer))
             return
         if status in (200, 201):
             op = getattr(st, opname)
             if opname == "op_plan":
-                got = op(body, ids, stored=[
-                    u if "ecosystem" in u else {"ecosystem": "plain", **u}   # stage 1 plans
-                    for u in answer["plan"]["upgrades"]])
+                got = op(body, ids, stored=True)
             elif opname == "op_freeze":
                 got = op(body, ids, team=caller[5:] if caller.startswith("team:") else None)
             else:
@@ -249,8 +275,7 @@ class Service:
             if got[0] != status:
                 raise ValueError("replay diverged")
             st.day = max(st.day, body["day"])
-        cbody = ("raw:" + e["r"]) if status == 422 else canon(body)
-        st.keys[(caller, key)] = (path, cbody, status, answer)
+        st.keys[(caller, key)] = (path, canon(body), status, RawJSON(answer))
 
     # ---- the request ----
     def handle(self, method, path, query, headers, raw):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-arguments,too-many-positional-arguments
@@ -308,11 +333,11 @@ class Service:
                         return prior[2], prior[3]
                     return err(422, "validation_failed", bad)   # §4: body before repeated key
                 status, answer = err(422, "validation_failed", bad)
-                entry = {"c": caller, "k": key, "p": path, "b": None, "s": status, "a": answer,
+                entry = {"c": caller, "k": key, "p": path, "b": None, "s": status,
                          "r": raw.decode("utf-8", "replace"), "rc": cbody}
-                fh, seq = self.record(st, entry, caller, key, path, cbody)
+                fh, seq, sent = self.record(st, entry, answer, cbody)
                 self.journal.sync(fh, seq)      # rare: synced under the lock
-                return status, answer
+                return status, sent
             if not key_ok:
                 return err(422, "validation_failed", "Idempotency-Key of 1 to 200 characters")
             # repeated key
@@ -337,22 +362,23 @@ class Service:
                         status, answer = op(body, ids)
                 except Refusal as r:
                     status, answer = err(r.status, r.code, r.message)
-            entry = {"c": caller, "k": key, "p": path, "b": body, "s": status, "a": answer}
-            fh, seq = self.record(st, entry, caller, key, path, cbody)
+            entry = {"c": caller, "k": key, "p": path, "b": body, "s": status}
+            fh, seq, sent = self.record(st, entry, answer, cbody)
             if status in (200, 201):
                 if body["day"] > st.day:
                     st.day = body["day"]
                     st.bump()
         self.journal.sync(fh, seq)
-        return status, answer
+        return status, sent
 
-    def record(self, st, entry, caller, key, path, cbody):  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        """Journal a keyed answer and keep it for repeats (under the state lock)."""
-        line = canon(entry)
-        fh, seq = self.journal.append_line(line)
-        self.add_entry(line)
-        st.keys[(caller, key)] = (path, cbody, entry["s"], entry["a"])
-        return fh, seq
+    def record(self, st, entry, answer, cbody):
+        """Journal a keyed answer and keep it, as sent, for repeats (under the state lock)."""
+        sent = RawJSON(canon(answer).encode())
+        data = canon(entry).encode() + b"\n" + sent + b"\n"
+        fh, seq = self.journal.append(data)
+        self.add_export(data)
+        st.keys[(entry["c"], entry["k"])] = (entry["p"], cbody, entry["s"], sent)
+        return fh, seq, sent
 
     def read(self, st, pattern, ids, caller, kind, query):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
         if pattern == "summary":
@@ -409,39 +435,67 @@ class Service:
                 return err(422, "validation_failed", str(exc)[:200] or "invalid body")
             with self.lock:
                 st = State(body)
-                self.journal.rebase(body, [])
+                self.journal.rebase(body, b"")
                 self.state, self.reset_body = st, body
-                self.set_entries([])
+                self.start_export(body, b"")
             return 204, None
         if method == "GET" and segs == ["_test", "export"]:
             with self.lock:
                 reset = canon(self.reset_body)
-                mac = self.mac.copy()
-                lines = list(self.entries)
-            mac.update(('],"reset":' + reset + '}').encode())
-            text = ('{"entries":[' + ",".join(lines) + '],"format":"' + EXPORT_FORMAT +
-                    '","reset":' + reset + ',"tag":"' + mac.hexdigest() + '"}')
+                tag = self.mac.copy().hexdigest()
+                chunks = self.zchunks + [bytes(self.zcur) + self.z.copy().flush()]
+            text = ('{"format":"' + EXPORT_FORMAT + '","reset":' + reset + ',"tag":"' + tag +
+                    '","z":[' + ",".join('"' + base64.b64encode(c).decode() + '"' for c in chunks)
+                    + ']}')
             return 200, RawJSON(text.encode())
         if method == "POST" and segs == ["_test", "import"]:
             try:
                 doc = loads(raw)
-                core.exact_keys(doc, {"format", "reset", "entries", "tag"})
-                if doc["format"] not in IMPORT_FORMATS or not isinstance(doc["entries"], list) \
-                        or not isinstance(doc["tag"], str) \
-                        or not hmac.compare_digest(doc["tag"], tag_of(doc["reset"],
-                                                                      doc["entries"])):
+                if not isinstance(doc, dict) or doc.get("format") not in IMPORT_FORMATS:
                     raise Invalid("not a document this service produced")
-                core.validate_reset(doc["reset"])
-                st = self.replay(doc["reset"], doc["entries"])
+                if doc["format"] == "exposure-state-1":
+                    reset, text, chunks, mac = self.from_stage1(doc)
+                else:
+                    reset, text, chunks, mac = self.from_stage2(doc)
+                st = self.replay(reset, text)
             except Exception as exc:  # pylint: disable=broad-exception-caught
                 return err(422, "validation_failed", str(exc)[:200] or "invalid document")
             with self.lock:
-                self.journal.rebase(doc["reset"], doc["entries"])
-                self.state, self.reset_body = st, doc["reset"]
-                self.set_entries([canon(e) for e in doc["entries"]])
+                self.journal.rebase(reset, text)
+                self.state, self.reset_body = st, reset
+                self.start_export(reset, text, chunks, mac)
             return 204, None
         return err(404, "not_found", "no such route")
 
+    @staticmethod
+    def from_stage2(doc):
+        core.exact_keys(doc, {"format", "reset", "tag", "z"})
+        if not isinstance(doc["z"], list) or not isinstance(doc["tag"], str):
+            raise Invalid("not a document this service produced")
+        core.validate_reset(doc["reset"])
+        chunks = [base64.b64decode(c, validate=True) for c in doc["z"]]
+        text = b"".join(zlib.decompress(c) for c in chunks)
+        mac = hmac.new(TAG_KEY, canon(doc["reset"]).encode() + b"\n", hashlib.sha256)
+        mac.update(text)
+        if not hmac.compare_digest(doc["tag"], mac.hexdigest()):
+            raise Invalid("not a document this service produced")
+        if whole_records(text) != len(text):
+            raise Invalid("not a document this service produced")
+        return doc["reset"], text, chunks, mac
+
+    @staticmethod
+    def from_stage1(doc):
+        """A document of the stage 1 service: one entry per keyed answer, the answer inside."""
+        core.exact_keys(doc, {"format", "reset", "entries", "tag"})
+        if not isinstance(doc["entries"], list) or not isinstance(doc["tag"], str) \
+                or not hmac.compare_digest(doc["tag"], tag_of(doc["reset"], doc["entries"])):
+            raise Invalid("not a document this service produced")
+        core.validate_reset(doc["reset"])
+        parts = []
+        for e in doc["entries"]:
+            h = {k: v for k, v in e.items() if k != "a"}
+            parts.append(canon(h).encode() + b"\n" + canon(e["a"]).encode() + b"\n")
+        return doc["reset"], b"".join(parts), None, None
 
 class RawJSON(bytes):
     """An answer already encoded as JSON."""
@@ -539,7 +593,7 @@ def main():
     except OSError:
         httpd = Server(("0.0.0.0", port), Handler)
     print(f"exposure listening on {port} policy={POLICY} "
-          f"replayed={len(SERVICE.entries)} in {time.time() - started:.2f}s", flush=True)
+          f"replayed={len(SERVICE.state.keys)} keys in {time.time() - started:.2f}s", flush=True)
     httpd.serve_forever()
 
 

@@ -449,7 +449,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.advisories: dict = {}
         self.adv_by_pkg: dict = {}             # pkg -> [adv ids]
         self.dep_by_pkg: dict = {}             # pkg -> set of dep ids running it
-        self.plans: dict = {}                  # day -> plan record
+        self.plans: dict = {}                  # day -> slots (days that have a plan)
         self.keys: dict = {}                   # (caller, key) -> (path, canon, status, body)
         self.version = 0
         self.pkg_gen: dict = {}                # pkg -> generation
@@ -688,14 +688,12 @@ class State:  # pylint: disable=too-many-instance-attributes
         day, slots = b["day"], b["slots"]
         if day in self.plans:
             raise Refusal(409, "already_planned", "this day already has a plan")
-        if stored is None:
-            ups = make_plan(self, day, slots, policy)
-        else:
-            ups = stored
-        rec = {"day": day, "slots": slots, "upgrades": ups}
-        self.plans[day] = rec
+        self.plans[day] = slots       # its answer is kept, as sent, with its key
         self.bump()
-        return 201, {"plan": rec}
+        if stored:
+            return 201, None            # replay: the stored answer stands
+        ups = make_plan(self, day, slots, policy)
+        return 201, {"plan": {"day": day, "slots": slots, "upgrades": ups}}
 
     # ---- reads ----
     def summary(self) -> dict:
