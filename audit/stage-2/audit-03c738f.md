@@ -18,7 +18,7 @@ No finding against a statement.
 
 Quick reading of this READY (audit/stage-2/quick.txt, 2 cases), signed:
 
-QUICK_RECEIPT
+STATUS ok ACCEPTABLE cases 2 direction min limit 1s
 
 Full run on the auditor's 8 private acceptance cases, `--clamp --limit 1 --base-ref` (auditor reference stage-2 baseline):
 
