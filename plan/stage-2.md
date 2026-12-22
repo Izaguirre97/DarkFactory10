@@ -79,3 +79,4 @@ Same loss as stage 1. The starting policy loses where it moves to the oldest clo
 ## Gates
 <!-- written by the gate tool; do not edit -->
 Defined: stage 2 at 2026-12-21T23:58:55Z ok statements 3234b1c850961603d83b64246383f27c5606295f evaluation a68e0e2e85fd973e313c0fd8fc6f147d8c689baa
+Ready: stage 2 rev 4e6cf088e64e37c08692628e3ebdd09a6293d893 check claimed 2 | quality not run | interface pass look 2 fixed 5 later 0 states 17 widths 3 overflow 0 sm... | limit pass (pass worst request 0.236/1 reset_import 2.655/10 start 3.450/60 at 2026-12-22T01:15:18Z) | self test 2 lines
