@@ -70,3 +70,5 @@ Open risks: -
 - Reading S-3.29 (stage 3): GET /deployments/{id}?as_of=x with an unknown or another team's id is 404 not_found (§4: ids in the path come before the rest). For GET /exposures?deployment_id=zz&as_of=x the order stays open and unchecked.
 - Reading S-3.34 (stage 3): as_of earlier than the highest day of an imported stage-1 document stays open and unchecked (422 or an answer from the carried history are both allowed).
 - Reading S-3.38 (stage 3): in the starting policy, among the sets with the fewest upgrades, take the one whose versions are oldest, compared package by package in package order; each upgrade names the release as released. Only the base mode follows this; the default planner is free.
+- Reading S-3.46 (stage 3): "the highest day the document records" is the highest accepted day of the exporting service.
+- Reading S-3.47 (stage 3): in the starting policy a walk goes on to the end of the list (stage 2); once a walk that added an upgrade ends, the next walk starts from the top. Only the base mode follows this.
