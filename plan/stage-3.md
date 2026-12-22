@@ -77,8 +77,9 @@ sets-rule4 | python3 plan/stage-3-sets.py http://localhost:18103 | rc=0
 <!-- only when the stage has a measure: where the starting behaviour loses value, and the case sizes to measure -->
 The starting policy moves each exposure to the oldest version rule 3 allows and only reaches multi-package fixes one set at a time, after every single upgrade; it ranks by today's weight only. The default keeps stage 2's valued, shared-slot groups and adds requirement sets as units: a set (e.g. library plus the clients that require it) shared by many deployments of a wren/heron/crane bundle costs its distinct versions once. Measure on world_3 profiles standard, shared and staggered, at small, default and largest sizes, default vs POLICY=baseline.
 ## Gates
-Answers: F1 F2 F3
+Answers: F4
 <!-- written by the gate tool; do not edit -->
 Defined: stage 3 at 2026-12-22T02:26:01Z box statements 8c391d6a2033e9a8330c61eada76725ead3d801d evaluation none
 Ready: stage 3 rev ccb846e1d326ad64629677278338e364ebc2f71d check claimed 3 | quality not run | interface pass look 2 fixed 3 later 0 states 17 widths 3 overflow 0 sm... | limit pass (pass worst request 0.344/1 reset_import 2.069/10 start 2.779/60 at 2026-12-22T05:14:33Z) | self test 2 lines
 Ready: stage 3 rev f426da1d9d2ba149f3e9de775e568321cbf8c926 check claimed 3 | quality not run | interface pass look 2 fixed 3 later 0 states 17 widths 3 overflow 0 sm... | limit pass (pass worst request 0.518/1 reset_import 3.749/10 start 3.578/60 at 2026-12-22T06:38:10Z) | self test 3 lines
+Ready: stage 3 rev 4114af009fdc7a1017ee7fa0a66df1815d2d730a check claimed 3 | quality not run | interface pass look 2 fixed 3 later 0 states 17 widths 3 overflow 0 sm... | limit pass (pass worst request 0.355/1 reset_import 2.113/10 start 2.714/60 at 2026-12-22T08:30:06Z) | self test 3 lines
