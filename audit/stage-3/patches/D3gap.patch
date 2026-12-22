@@ -1,0 +1,11 @@
+--- a/stage-3/app/planner.py
++++ b/stage-3/app/planner.py
+@@ -17,7 +17,7 @@
+ TAU = float(os.environ.get("PLAN_TAU", "10"))               # mean days to exploitation
+ HORIZON_EXTRA = int(os.environ.get("PLAN_EXTRA", "0"))      # days added to the scoring window
+ OPENED = os.environ.get("PLAN_OPENED", "1") == "1"         # count what a target opens
+-MODE = os.environ.get("PLAN_MODE", "avg")                   # smith | gap | avg (experiment)
++MODE = os.environ.get("PLAN_MODE", "gap")                   # smith | gap | avg (experiment)
+ SETS = os.environ.get("PLAN_SETS", "1") == "1"             # value requirement sets as units
+ 
+ GAP_CAP = 60                                                # days looked ahead for a window
